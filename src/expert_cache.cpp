@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -1311,32 +1312,118 @@ void ExpertCache::sort_by_disk_offset(std::vector<int>& expert_ids) const {
   }
 }
 
-uint8_t* ExpertCache::acquire_prefill_ring(size_t& out_bytes) {
+uint8_t* ExpertCache::acquire_prefill_ring(size_t& out_bytes, int& out_ring_slots, bool& out_borrowed) {
   if (!ring_base_) {
-    ring_bytes_ = align_up(static_cast<size_t>(kPrefillRingSlots) * ring_slot_stride_, 2ULL << 20);
-    void* mem = ::mmap(nullptr, ring_bytes_, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mem == MAP_FAILED) {
-      ring_bytes_ = 0;
-      throw std::runtime_error("ExpertCache: mmap failed for prefill ring");
+    const bool force_mmap = (std::getenv("DSV41_MMAP_PREFILL_RING") != nullptr);
+    const int want_borrow = force_mmap ? 0 : ((num_raw_slots_ >= 128) ? 80 : ((num_raw_slots_ >= 96) ? 64 : 0));
+    if (want_borrow > 0 && base_) {
+      std::lock_guard<std::mutex> lk(mu_);
+      std::vector<int> picked;
+      picked.reserve(static_cast<size_t>(want_borrow));
+      // 1. Prefer already-free raw slots (0 evictions on cold boot!)
+      while (static_cast<int>(picked.size()) < want_borrow && !free_list_raw_.empty()) {
+        int sid = free_list_raw_.back();
+        free_list_raw_.pop_back();
+        picked.push_back(sid);
+      }
+      // 2. Borrow coldest unpinned raw slots (demoted -> A1in -> lowest lru_tick)
+      if (static_cast<int>(picked.size()) < want_borrow) {
+        const int raw_begin = packed_compact_ ? num_2bit_slots_ : 0;
+        struct Cand { int sid; int tier; uint64_t tick; };
+        std::vector<Cand> cands;
+        cands.reserve(static_cast<size_t>(num_raw_slots_));
+        for (int i = raw_begin; i < num_slots_; ++i) {
+          const auto& sl = slots_[i];
+          if (sl.state == SlotState::Landed && sl.pin_count == 0) {
+            int tier = sl.demoted ? 0 : (!sl.promoted ? 1 : 2);
+            cands.push_back({i, tier, sl.lru_tick});
+          }
+        }
+        const int need = want_borrow - static_cast<int>(picked.size());
+        if (static_cast<int>(cands.size()) >= need) {
+          std::nth_element(cands.begin(), cands.begin() + need, cands.end(),
+                           [](const Cand& a, const Cand& b) {
+                             if (a.tier != b.tier) return a.tier < b.tier;
+                             return a.tick < b.tick;
+                           });
+          for (int k = 0; k < need; ++k) picked.push_back(cands[k].sid);
+        } else {
+          // Not enough unpinned raw slots -> restore popped free_list_raw_ and fall back to mmap
+          for (int sid : picked) free_list_raw_.push_back(sid);
+          picked.clear();
+        }
+      }
+      if (static_cast<int>(picked.size()) == want_borrow) {
+        for (int sid : picked) {
+          auto& sl = slots_[sid];
+          if (sl.expert_id >= 0) {
+            auto eit = expert_to_slot_.find(sl.expert_id);
+            if (eit != expert_to_slot_.end() && eit->second == sid) expert_to_slot_.erase(eit);
+          }
+          sl.expert_id = -1;
+          sl.state = SlotState::Free;
+          sl.pin_count = 1; // Pinned so alloc_slot_locked NEVER evicts a borrowed ring slot!
+          sl.use_count = 0.0f;
+          sl.hit_count = 0;
+          sl.promoted = false;
+          sl.demoted = false;
+          sl.job.reset();
+        }
+        borrowed_ring_sids_ = std::move(picked);
+        ring_borrowed_ = true;
+        ring_base_ = base_;
+        ring_bytes_ = total_bytes_;
+      }
     }
-    ::madvise(mem, ring_bytes_, MADV_NOHUGEPAGE);
-    ring_base_ = static_cast<uint8_t*>(mem);
-    for (size_t off = 0; off < ring_bytes_; off += (2ULL << 20)) ring_base_[off] = 0;
-    std::lock_guard<std::mutex> lk(mu_);
-    for (int r = 0; r < kPrefillRingSlots; ++r) {
-      slots_[num_slots_ + r].byte_off = static_cast<size_t>(r) * ring_slot_stride_;
-      slots_[num_slots_ + r].is_raw_slot = true;
-      slots_[num_slots_ + r].state = SlotState::Free;
-      slots_[num_slots_ + r].job.reset();
+    if (!ring_base_) {
+      ring_bytes_ = align_up(static_cast<size_t>(kPrefillRingSlots) * ring_slot_stride_, 2ULL << 20);
+      void* mem = ::mmap(nullptr, ring_bytes_, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (mem == MAP_FAILED) {
+        ring_bytes_ = 0;
+        throw std::runtime_error("ExpertCache: mmap failed for prefill ring");
+      }
+      ::madvise(mem, ring_bytes_, MADV_NOHUGEPAGE);
+      ring_base_ = static_cast<uint8_t*>(mem);
+      ring_borrowed_ = false;
+      for (size_t off = 0; off < ring_bytes_; off += (2ULL << 20)) ring_base_[off] = 0;
+      std::lock_guard<std::mutex> lk(mu_);
+      for (int r = 0; r < kPrefillRingSlots; ++r) {
+        slots_[num_slots_ + r].byte_off = static_cast<size_t>(r) * ring_slot_stride_;
+        slots_[num_slots_ + r].is_raw_slot = true;
+        slots_[num_slots_ + r].state = SlotState::Free;
+        slots_[num_slots_ + r].job.reset();
+      }
     }
   }
   out_bytes = ring_bytes_;
+  out_ring_slots = ring_borrowed_ ? static_cast<int>(borrowed_ring_sids_.size()) : kPrefillRingSlots;
+  out_borrowed = ring_borrowed_;
   return ring_base_;
 }
 
 void ExpertCache::release_prefill_ring() {
   if (!ring_base_) return;
+  if (ring_borrowed_) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (int sid : borrowed_ring_sids_) {
+      auto& sl = slots_[sid];
+      sl.expert_id = -1;
+      sl.state = SlotState::Free;
+      sl.pin_count = 0;
+      sl.use_count = 0.0f;
+      sl.hit_count = 0;
+      sl.promoted = false;
+      sl.demoted = false;
+      sl.job.reset();
+      free_list_raw_.push_back(sid);
+    }
+    borrowed_ring_sids_.clear();
+    ring_borrowed_ = false;
+    ring_base_ = nullptr;
+    ring_bytes_ = 0;
+    return;
+  }
   {
     std::lock_guard<std::mutex> lk(mu_);
     for (int r = 0; r < kPrefillRingSlots; ++r) {
@@ -1407,7 +1494,7 @@ bool ExpertCache::promote_from_prefill_ring(int cur_layer, int expert_id, int ri
     dsl.state = SlotState::LoadingBg;
     dsl.pin_count = 1;
     dsl.job.reset();
-    src_ptr = ring_base_ + rsl.byte_off;
+    src_ptr = ((ring_sid >= num_slots_) ? ring_base_ : base_) + rsl.byte_off;
     dst_ptr = base_ + dsl.byte_off;
   }
   std::memcpy(dst_ptr, src_ptr, copy_bytes);

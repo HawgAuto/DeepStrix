@@ -572,6 +572,11 @@ void Dsv41EngineFB::init(const Options& opts) {
   if (!opts_.engram_meta_path.empty()) {
     engram_.init(ckpt_, opts_.engram_meta_path, opts_.engram_cache_mib);
   }
+  {
+    const double slab_gib = dspark_slab_ready_ ? (dspark_slab_.total_bytes / (1024.0 * 1024.0 * 1024.0)) : 0.0;
+    const double eng_gib  = engram_.ready() ? (static_cast<double>(opts_.engram_cache_mib) / 1024.0) : 0.0;
+    committed_headroom_gib_ = avail_gib - (cache_.cache_bytes() / (1024.0 * 1024.0 * 1024.0)) - slab_gib - eng_gib;
+  }
   if (opts_.enable_prefix_cache) {
     prefix_cache_.configure_ram_budget(opts_.prefix_cache_mib << 20);
     if (!opts_.kv_cache_dir.empty()) {
@@ -2148,93 +2153,184 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
   }();
   const int attn_tile = std::min(max_chunk, cfg_attn_tile);
   const int max_comp = init_pos + n_total; // Wave 36: size prefill buffers to ACTUAL prompt length, not --max-seq (1M safe!)
-  // Cap p_isc to <= 256 MiB via idx_tile sub-tiling (1-shot at <=16K, zero 16 GiB OOM at 1M!)
+  // Wave 37: Cap p_isc to <= 128 MiB via idx_tile sub-tiling (zero OOM at 1M, -128 MiB scratch!)
   const int idx_tile = std::max(1, std::min(attn_tile,
-      static_cast<int>((256ULL << 20) / std::max<size_t>(1ULL, static_cast<size_t>(max_comp) * 4ULL))));
+      static_cast<int>((128ULL << 20) / std::max<size_t>(1ULL, static_cast<size_t>(max_comp) * 4ULL))));
   const size_t cb_stride_max = (static_cast<size_t>(max_comp) + 63ULL) >> 6; // 1-bit-per-block-8 cand_bits (64x smaller!)
   const uint8_t* cbase = cache_.base_ptr();
   auto ptr_off = [&](const uint8_t* p) -> uint64_t { return static_cast<uint64_t>(p - cbase); };
-  // Wave 18A: Lazy-allocate the 128-slot (2.24 GiB) Prefill Streaming Ring ONLY for the duration of prefill_layerwise!
+  // Wave 37: Zero-Alloc Borrowed Prefill Streaming Ring inside ExpertCache (0 B extra mmap -> -2.24 GiB RAM!)
   size_t ring_bytes = 0;
-  uint8_t* ring_base = cache_.acquire_prefill_ring(ring_bytes);
-  FbBuf ring_buf = fb_.import_host_mmap(ring_base, ring_bytes);
-  auto rptr_off = [&](const uint8_t* p) -> uint64_t { return static_cast<uint64_t>(p - ring_base); };
+  int ring_slots = 0;
+  bool ring_borrowed = false;
+  uint8_t* ring_base = cache_.acquire_prefill_ring(ring_bytes, ring_slots, ring_borrowed);
+  FbBuf ring_buf = ring_borrowed ? cache_buf_ : fb_.import_host_mmap(ring_base, ring_bytes);
+  auto rptr_off = [&](const uint8_t* p) -> uint64_t {
+    return static_cast<uint64_t>(p - (ring_borrowed ? cbase : ring_base));
+  };
+  const size_t min_free_reserve = (ring_slots >= 96) ? 24 : 16;
+  const size_t max_ring_active  = std::min<size_t>(64, (ring_slots > 16) ? static_cast<size_t>(ring_slots - 16) : static_cast<size_t>(ring_slots));
 
   std::vector<FbBuf> tmp;
+  size_t tmp_bytes = 0;
   auto palloc = [&](size_t bytes) -> FbBuf {
     FbBuf b = fb_.alloc_gpu_host(bytes);
     tmp.push_back(b);
+    tmp_bytes += bytes;
     return b;
   };
+  auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
 
+  // Wave 25B: Default off for prefill mhc_post_mixes_nt; Wave 37 deletes p_hn (-640 MiB!) via in-place mhc_post!
+  static const bool use_mhc_post_pf = (std::getenv("DSV41_USE_MHC_POST_PF") != nullptr);
+  const bool no_mhc_post_pf = !use_mhc_post_pf;
+
+  // Persistent across-layer prefill buffers (~0.80 GiB at 16K, O(1) constant across 16K..1M!)
   FbBuf p_h     = palloc((size_t)max_chunk * 4 * D * 2);
-  FbBuf p_hn    = palloc((size_t)max_chunk * 4 * D * 2);
+  FbBuf p_hn    = use_mhc_post_pf ? palloc((size_t)max_chunk * 4 * D * 2) : FbBuf{};
   FbBuf p_x     = palloc((size_t)max_chunk * D * 2);
-  FbBuf p_qr    = palloc((size_t)max_chunk * QLR * 2);
-  // Wave 11B + 33A: Pad p_q (+128 BF16 = 32896), p_ao (+128 BF16 = 32896), p_oa (+128 BF16 = 8320) -> kills 64 KiB 2^N DRAM aliasing!
-  constexpr int q_stride  = H * HD + 128;
-  constexpr int ao_stride = H * HD + 128;
-  constexpr int oa_stride = OG * OLR + 128;
-  FbBuf p_q     = palloc((size_t)attn_tile * q_stride * 2);
-  FbBuf p_kv    = palloc((size_t)max_chunk * HD * 2);
-  FbBuf p_whist = palloc((size_t)(W + max_chunk) * HD * 2);
-  FbBuf p_ao    = palloc((size_t)attn_tile * ao_stride * 2);
-  // Wave 30A: Full [max_chunk, oa_stride] p_oa (~164 MiB at 16K) lets us hoist wo_b ONCE per layer (16x less weight DRAM!)
-  FbBuf p_oa    = palloc((size_t)max_chunk * oa_stride * 2);
-  FbBuf p_sub   = palloc((size_t)max_chunk * D * 2);
   FbBuf p_pre   = palloc((size_t)max_chunk * 4 * 4);
   FbBuf p_pren  = palloc((size_t)max_chunk * 4 * 4);
   FbBuf p_post  = palloc((size_t)max_chunk * 4 * 4);
   FbBuf p_comb  = palloc((size_t)max_chunk * 16 * 4);
-  FbBuf p_rlog  = palloc((size_t)max_chunk * Config::N_ROUTED_EXPERTS * 4);
   FbBuf p_ti    = palloc((size_t)max_chunk * Config::TOP_K * 4);
   FbBuf p_tw    = palloc((size_t)max_chunk * Config::TOP_K * 4);
   FbBuf p_tin   = palloc(512ULL * Config::TOP_K * 4);
   FbBuf p_twn   = palloc(512ULL * Config::TOP_K * 4);
-  FbBuf p_acc   = palloc((size_t)max_chunk * D * 4);
-  FbBuf p_xgath = palloc((size_t)max_chunk * D * 2);
-  // Wave 33D: Reclaim ~1.0+ GiB of unused prefill scratch RAM (compact p_g/p_u, lazy p_cmask, lazy p_mhd)!
-  const bool need_full_gu = (std::getenv("DSV41_NO_FUSED_SH") != nullptr) ||
-                            (std::getenv("DSV41_NO_FUSED128") != nullptr) ||
-                            (std::getenv("DSV41_PF_MEGA_NT") != nullptr);
-  const size_t gu_bytes = need_full_gu
-      ? ((size_t)max_chunk * INTER * 4)
-      : std::max((size_t)max_chunk * HD * 4, (size_t)std::min(max_chunk, 64) * INTER * 4);
-  FbBuf p_g     = palloc(gu_bytes);
-  FbBuf p_u     = palloc(gu_bytes);
-  FbBuf p_mid   = palloc((size_t)std::max(max_chunk, 96) * INTER * 2);
-  FbBuf p_eout  = palloc(8ULL * D * 4); // only needed for nt < 8 fallback; nt >= 8 uses fused WMMA W2 scatter-add!
   FbBuf p_ridxs = palloc((size_t)max_chunk * Config::TOP_K * 4);
   FbBuf p_rwts  = palloc((size_t)max_chunk * Config::TOP_K * 4);
-  FbBuf p_clat  = palloc((size_t)max_chunk * HD * 2);
-  FbBuf p_iq    = palloc((size_t)attn_tile * Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM * 2);
-  FbBuf p_ikt   = palloc((size_t)max_chunk * Config::INDEX_HEAD_DIM * 2);
-  FbBuf p_iw    = palloc((size_t)attn_tile * Config::INDEX_N_HEADS * 4);
-  FbBuf p_isc   = palloc((size_t)idx_tile * max_comp * 4);
-  FbBuf p_cidxs = palloc((size_t)max_chunk * Config::INDEX_TOPK * 4);
   const bool alloc_cmask = ((init_pos + n_total) > Config::CANDIDATE_TOPK_BLOCKS * Config::CANDIDATE_BLOCK_SIZE);
   FbBuf p_cmask = alloc_cmask ? palloc(std::max<size_t>(4096, (size_t)max_chunk * cb_stride_max)) : FbBuf{};
-  FbBuf p_engin = palloc((size_t)max_chunk * Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM * 2);
-  FbBuf p_engkv = palloc((size_t)max_chunk * (Config::HC_MULT + 1) * D * 2);
+  // Persistent across non-indexer layers (L3..7, L9..13, L15..19, L21..23, etc. reuse preceding indexer's p_cidxs!)
+  FbBuf p_cidxs = palloc((size_t)max_chunk * Config::INDEX_TOPK * 4);
   const bool has_dspark = (opts_.enable_dspark && weights_.dspark().loaded);
-  FbBuf p_mhd   = has_dspark ? palloc((size_t)max_chunk * 3 * D * 2) : FbBuf{};
-  FbBuf p_pfdesc = palloc(32ULL * 320 * 8); // Wave 21B: 32-slot ring for batched nt=1..3 VOPD descriptors!
-  // Wave 34A (Blueprint A): 8-slot ring for Multi-Expert Grouped Prefill MXFP4 WMMA descriptors (3.0 MiB)!
-  constexpr size_t kGdescCap = 6144; // max tiles per slot across (w1w3_body + w1w3_tail + w2_body + w2_tail)
-  FbBuf p_gdesc = palloc(8ULL * kGdescCap * sizeof(GroupedMoeTileDesc));
+  // Wave 37: DSpark sliding window only ever needs the final 2*W+1=257 rows (7.7 MiB vs 480 MiB = -472 MiB!)
+  constexpr int kMhdCap = 2 * W + 1;
+  FbBuf p_mhd   = has_dspark ? palloc((size_t)std::min(max_chunk, kMhdCap) * 3 * D * 2) : FbBuf{};
+  FbBuf p_pfdesc = palloc(32ULL * 320 * 8); // 32-slot async CPU->GPU ring (kept outside p_arena!)
+  constexpr size_t kGdescCap = 6144;
+  FbBuf p_gdesc = palloc(8ULL * kGdescCap * sizeof(GroupedMoeTileDesc)); // 3.0 MiB async ring
   FbBuf p_gspan = palloc(8ULL * 32 * sizeof(GroupedGatherSpan));
   uint64_t gdesc_sig[8] = {};
   int gdesc_idx = 0;
-  // Wave 25A: Zero-split mid-pass prefix snapshot buffer (5.44 MiB) — eliminates 5.6s tail split on 16K & 2.0s on 4K!
   FbBuf p_snap_win = (snap_pos > 0) ? palloc((size_t)Config::NUM_LAYERS * W * HD * 2) : FbBuf{};
   uint64_t pfdesc_sig[32] = {};
   int pfdesc_idx = 0;
 
-  // Persistent across layers: 64-slot zero-thrash Prefill Streaming Ring pool + GPU timeline marks!
+  // Wave 37: Unified Phase-Disjoint Aliased O(1) Prefill Arena (~1.00 GiB at 16K -> total scratch 1.80 GiB vs 6.54 GiB!)
+  constexpr int q_stride  = H * HD + 128;
+  constexpr int ao_stride = H * HD + 128;
+  constexpr int oa_stride = OG * OLR + 128;
+  const bool need_full_gu = (std::getenv("DSV41_NO_FUSED_SH") != nullptr) ||
+                            (std::getenv("DSV41_NO_FUSED128") != nullptr) ||
+                            (std::getenv("DSV41_PF_MEGA_NT") != nullptr);
+  // Phase A (Engram, l in {1, 14}, before Attention)
+  const size_t sz_engin = (size_t)max_chunk * Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM * 2;
+  const size_t sz_engkv = (size_t)max_chunk * (Config::HC_MULT + 1) * D * 2;
+  const size_t off_engin = 0;
+  const size_t off_engkv = align256(off_engin + sz_engin);
+  const size_t phaseA_bytes = align256(off_engkv + sz_engkv);
+
+  // Phase B (Attention): B.0 persistent across a0 loop; B.1 (pre-loop), B.2 (a0 loop), B.3 (wo_b -> mhc_post) alias at b0_end!
+  const size_t sz_qr    = (size_t)max_chunk * QLR * 2;
+  const size_t sz_whist = (size_t)(W + max_chunk) * HD * 2;
+  const size_t sz_oa    = (size_t)max_chunk * oa_stride * 2;
+  const size_t off_qr    = 0;
+  const size_t off_whist = align256(off_qr + sz_qr);
+  const size_t off_oa    = align256(off_whist + sz_whist);
+  const size_t b0_end    = align256(off_oa + sz_oa);
+
+  // B.1: pre_probe + wkv + compressor (dead before a0 loop)
+  const size_t sz_rlog_probe = 512ULL * Config::N_ROUTED_EXPERTS * 4;
+  const size_t sz_kv     = (size_t)max_chunk * HD * 2;
+  const size_t sz_clat   = (size_t)max_chunk * HD * 2;
+  const size_t sz_g_comp = (size_t)max_chunk * HD * 4;
+  const size_t sz_u_comp = (size_t)max_chunk * HD * 4;
+  const size_t sz_ikt    = (size_t)max_chunk * Config::INDEX_HEAD_DIM * 2;
+  const size_t off_rlog_probe = b0_end;
+  const size_t off_kv     = align256(off_rlog_probe + sz_rlog_probe);
+  const size_t off_clat   = align256(off_kv + sz_kv);
+  const size_t off_g_comp = align256(off_clat + sz_clat);
+  const size_t off_u_comp = align256(off_g_comp + sz_g_comp);
+  const size_t off_ikt    = align256(off_u_comp + sz_u_comp);
+  const size_t b1_end     = align256(off_ikt + sz_ikt);
+
+  // B.2: tiled attention + indexer (inside a0 loop, dead before wo_b)
+  const size_t sz_q     = (size_t)attn_tile * q_stride * 2;
+  const size_t sz_ao    = (size_t)attn_tile * ao_stride * 2;
+  const size_t sz_iq    = (size_t)attn_tile * Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM * 2;
+  const size_t sz_iw    = (size_t)attn_tile * Config::INDEX_N_HEADS * 4;
+  const size_t sz_isc   = (size_t)idx_tile * max_comp * 4;
+  const size_t off_q     = b0_end;
+  const size_t off_ao    = align256(off_q + sz_q);
+  const size_t off_iq    = align256(off_ao + sz_ao);
+  const size_t off_iw    = align256(off_iq + sz_iq);
+  const size_t off_isc   = align256(off_iw + sz_iw);
+  const size_t b2_end    = align256(off_isc + sz_isc);
+
+  // B.3: hoisted wo_b output (reads p_oa in B.0, dead after mhc_post)
+  const size_t sz_sub   = (size_t)max_chunk * D * 2;
+  const size_t off_sub  = b0_end;
+  const size_t b3_end   = align256(off_sub + sz_sub);
+  const size_t phaseB_bytes = std::max({b1_end, b2_end, b3_end});
+
+  // Phase C (Router + Shared Expert + Routed MoE, after mhc_post completes!)
+  const size_t sz_acc   = (size_t)max_chunk * D * 4;
+  const size_t sz_xgath = (size_t)max_chunk * D * 2;
+  const size_t sz_mid   = (size_t)std::max(max_chunk, 96) * INTER * 2;
+  const size_t sz_rlog  = (size_t)max_chunk * Config::N_ROUTED_EXPERTS * 4;
+  const size_t sz_g_moe = need_full_gu ? ((size_t)max_chunk * INTER * 4) : ((size_t)std::min(max_chunk, 64) * INTER * 4);
+  const size_t sz_u_moe = sz_g_moe;
+  const size_t sz_eout  = 8ULL * D * 4;
+  const size_t off_acc   = 0;
+  const size_t off_xgath = align256(off_acc + sz_acc);
+  const size_t off_mid   = align256(off_xgath + sz_xgath);
+  const size_t off_rlog  = align256(off_mid + sz_mid);
+  const size_t off_g_moe = align256(off_rlog + sz_rlog);
+  const size_t off_u_moe = align256(off_g_moe + sz_g_moe);
+  const size_t off_eout  = align256(off_u_moe + sz_u_moe);
+  const size_t phaseC_bytes = align256(off_eout + sz_eout);
+
+  const size_t arena_bytes = std::max({phaseA_bytes, phaseB_bytes, phaseC_bytes});
+  FbBuf p_arena = palloc(arena_bytes);
+
+  // Zero-copy sub-views into p_arena
+  FbBuf p_engin      = p_arena.view(off_engin, sz_engin);
+  FbBuf p_engkv      = p_arena.view(off_engkv, sz_engkv);
+  FbBuf p_qr         = p_arena.view(off_qr, sz_qr);
+  FbBuf p_whist      = p_arena.view(off_whist, sz_whist);
+  FbBuf p_oa         = p_arena.view(off_oa, sz_oa);
+  FbBuf p_rlog_probe = p_arena.view(off_rlog_probe, sz_rlog_probe);
+  FbBuf p_kv         = p_arena.view(off_kv, sz_kv);
+  FbBuf p_clat       = p_arena.view(off_clat, sz_clat);
+  FbBuf p_g_comp     = p_arena.view(off_g_comp, sz_g_comp);
+  FbBuf p_u_comp     = p_arena.view(off_u_comp, sz_u_comp);
+  FbBuf p_ikt        = p_arena.view(off_ikt, sz_ikt);
+  FbBuf p_q          = p_arena.view(off_q, sz_q);
+  FbBuf p_ao         = p_arena.view(off_ao, sz_ao);
+  FbBuf p_iq         = p_arena.view(off_iq, sz_iq);
+  FbBuf p_iw         = p_arena.view(off_iw, sz_iw);
+  FbBuf p_isc        = p_arena.view(off_isc, sz_isc);
+  FbBuf p_sub        = p_arena.view(off_sub, sz_sub);
+  FbBuf p_acc        = p_arena.view(off_acc, sz_acc);
+  FbBuf p_xgath      = p_arena.view(off_xgath, sz_xgath);
+  FbBuf p_mid        = p_arena.view(off_mid, sz_mid);
+  FbBuf p_rlog       = p_arena.view(off_rlog, sz_rlog);
+  FbBuf p_g          = p_arena.view(off_g_moe, sz_g_moe);
+  FbBuf p_u          = p_arena.view(off_u_moe, sz_u_moe);
+  FbBuf p_eout       = p_arena.view(off_eout, sz_eout);
+
+  std::fprintf(stderr,
+      "[DeepStrix O(1) Prefill] n_total=%d chunk=%d scratch=%.2f GiB (arena=%.2f GiB, ring=%d %s)\n",
+      n_total, max_chunk, tmp_bytes / (1024.0 * 1024.0 * 1024.0),
+      arena_bytes / (1024.0 * 1024.0 * 1024.0), ring_slots,
+      ring_borrowed ? "BORROWED 0B" : "mmap");
+
+  // Persistent across layers: zero-thrash Prefill Streaming Ring pool + GPU timeline marks!
   uint64_t ring_gpu_sig[ExpertCache::kPrefillRingSlots] = {};
   ExpertGpuPtrs ring_ptrs[ExpertCache::kPrefillRingSlots] = {};
   std::deque<int> free_ring;
-  for (int r = 0; r < ExpertCache::kPrefillRingSlots; ++r) free_ring.push_back(r);
+  for (int r = 0; r < ring_slots; ++r) free_ring.push_back(r);
 
   double pf_pre_ms = 0.0, pf_attn_ms = 0.0, pf_rtr_ms = 0.0, pf_sh_ms = 0.0;
   double pf_miss_ms = 0.0, pf_tail_ms = 0.0;
@@ -2247,11 +2343,9 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
   uint64_t pf_b_cnt[4] = {}, pf_b_tok[4] = {};
 
   int32_t final_tok = 0;
-  // Wave 25B: Default off for prefill mhc_post_mixes_nt (regressed +780 ms vs mhc_post+mhc_mixes on 8K!); opt-in via env.
-  static const bool use_mhc_post_pf = (std::getenv("DSV41_USE_MHC_POST_PF") != nullptr);
-  const bool no_mhc_post_pf = !use_mhc_post_pf;
   bool attn_mix_done = false;
   for (int tok_off = 0; tok_off < n_total; tok_off += max_chunk) {
+    if (tok_off > 0) fb_.sync_gpu();
     attn_mix_done = false;
     const int start_pos = init_pos + tok_off;
     const int M = std::min(max_chunk, n_total - tok_off);
@@ -2307,6 +2401,8 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       int ei = Config::engram_idx(l);
       if (ei >= 0 && lw.has_engram && engram_.ready()) {
         const auto& rows_bf16 = engram_.wait_and_get(ei);
+        // Sync previous layer's GPU ops before host-writing p_engin inside aliased p_arena (only L1 & L14!)
+        fb_.sync_gpu();
         p_engin.write(rows_bf16.data(), rows_bf16.size() * 2);
         kern_.act_quant_fp8_inplace(p_engin, 0, M, Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM);
         kern_.fp8_wmma_gemm(p_engkv, 0, p_engin, 0, lw.eng_wkv.w, lw.eng_wkv.s,
@@ -2314,11 +2410,13 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         kern_.engram_gate(p_h, p_engkv, lw.eng_q_w, lw.eng_k_w, M, D, Config::RMS_EPS);
       }
 
-      // 1-launch strided hc_mean (replaces 3*M serial launches; skipped when DSpark disabled!)
+      // Wave 37: Tail-window strided hc_mean (at most 2*W+1=257 rows = 7.7 MiB vs 480 MiB!)
+      const int mhd_start = std::max(0, M - kMhdCap);
+      const int mhd_len = M - mhd_start;
       if (has_dspark) {
         for (int ti = 0; ti < 3; ++ti) {
           if (l == Config::DSPARK_TARGET_LAYERS[ti]) {
-            kern_.hc_mean_strided(p_mhd, 0, p_h, 0, M, D, ti);
+            kern_.hc_mean_strided(p_mhd, 0, p_h, (size_t)mhd_start * 4 * D * 2, mhd_len, D, ti);
           }
         }
       }
@@ -2336,8 +2434,8 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       uint64_t pre_probe_sig = 0;
       const int pre_probe_M = (M >= 1024) ? std::min(M, 512) : 0;
       if (pre_probe_M > 0) {
-        kern_.bf16_linear(p_rlog, 0, p_x, 0, lw.gate_w, 0, pre_probe_M, Config::N_ROUTED_EXPERTS, D, false);
-        kern_.router_topk(p_ti, p_tw, FbBuf{}, p_rlog, lw.gate_bias,
+        kern_.bf16_linear(p_rlog_probe, 0, p_x, 0, lw.gate_w, 0, pre_probe_M, Config::N_ROUTED_EXPERTS, D, false);
+        kern_.router_topk(p_ti, p_tw, FbBuf{}, p_rlog_probe, lw.gate_bias,
                           pre_probe_M, Config::N_ROUTED_EXPERTS, Config::TOP_K, Config::TOP_K,
                           Config::ROUTED_SCALING_FACTOR);
         pre_probe_sig = fb_.mark_gpu();
@@ -2379,9 +2477,9 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         }
         std::sort(cold_cands.begin(), cold_cands.end(),
                   [](const auto& a, const auto& b) { return a.first > b.first; });
-        const size_t kPreMax = (M >= 6144) ? 96 : ((M >= 3072) ? 64 : 32);
+        const size_t kPreMax = std::min(max_ring_active, static_cast<size_t>((M >= 6144) ? 96 : ((M >= 3072) ? 64 : 32)));
         const size_t kWant = (kPreMax > pre_map.size()) ? (kPreMax - pre_map.size()) : 0;
-        const size_t take_pre = std::min({kWant, cold_cands.size(), free_ring.size() > 24 ? (free_ring.size() - 24) : 0});
+        const size_t take_pre = std::min({kWant, cold_cands.size(), free_ring.size() > min_free_reserve ? (free_ring.size() - min_free_reserve) : 0});
         std::vector<int> pre_gids;
         pre_gids.reserve(take_pre);
         for (size_t i = 0; i < take_pre; ++i) pre_gids.push_back(cold_cands[i].second);
@@ -2423,18 +2521,18 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
           kern_.rmsnorm(p_clat, p_clat, lw.comp_norm, M, HD, Config::RMS_EPS);
           lat_count = M;
         } else {
-          kern_.bf16_linear(p_g, 0, p_x, 0, lw.comp_wkv, 0, M, HD, D, false);
-          kern_.bf16_linear(p_u, 0, p_x, 0, lw.comp_wgate, 0, M, HD, D, false);
+          kern_.bf16_linear(p_g_comp, 0, p_x, 0, lw.comp_wkv, 0, M, HD, D, false);
+          kern_.bf16_linear(p_u_comp, 0, p_x, 0, lw.comp_wgate, 0, M, HD, D, false);
           int has_carry = comp_partial_len_[kv_src]; // 0 or 1
           lat_count = (has_carry + M) / 2;
           if (lat_count > 0) {
-            kern_.compressor_pool2_batch(p_clat, 0, p_g, 0, p_u, 0,
+            kern_.compressor_pool2_batch(p_clat, 0, p_g_comp, 0, p_u_comp, 0,
                                          b_comp_kv_state_[kv_src], b_comp_sc_state_[kv_src],
                                          lw.comp_norm, lat_count, has_carry != 0, HD, Config::RMS_EPS);
           }
           if ((has_carry + M) & 1) {
-            fb_.copy_gpu(b_comp_kv_state_[kv_src], 0, p_g, (size_t)(M - 1) * HD * 4, HD * 4);
-            fb_.copy_gpu(b_comp_sc_state_[kv_src], 0, p_u, (size_t)(M - 1) * HD * 4, HD * 4);
+            fb_.copy_gpu(b_comp_kv_state_[kv_src], 0, p_g_comp, (size_t)(M - 1) * HD * 4, HD * 4);
+            fb_.copy_gpu(b_comp_sc_state_[kv_src], 0, p_u_comp, (size_t)(M - 1) * HD * 4, HD * 4);
             comp_partial_len_[kv_src] = 1;
           } else {
             comp_partial_len_[kv_src] = 0;
@@ -2538,20 +2636,22 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       }
       const auto tpf2 = opts_.enable_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
+      FbBuf& h_mid = use_mhc_post_pf ? p_hn : p_h;
       if (!no_mhc_post_pf && M >= 16) {
-        // Wave 24C: Zero-Reread NT Fused mHC Post + FFN Mixes (eliminates 20+ GiB p_hn R/W DRAM!)
-        kern_.mhc_post_mixes_nt(p_hn, p_pre, p_post, p_comb, b_mhc_pmix_, b_mhc_pss_,
+        // Wave 24C: Zero-Reread NT Fused mHC Post + FFN Mixes (opt-in via DSV41_USE_MHC_POST_PF=1)
+        kern_.mhc_post_mixes_nt(h_mid, p_pre, p_post, p_comb, b_mhc_pmix_, b_mhc_pss_,
                                 p_sub, p_h, p_post, p_comb,
                                 lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
                                 M, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
                                 /*sub_is_f32=*/false);
       } else {
-        kern_.mhc_post(p_hn, p_sub, p_h, p_post, p_comb, M, D);
+        // Wave 37: In-place mhc_post (h_mid == p_h) eliminates 640 MiB p_hn buffer!
+        kern_.mhc_post(h_mid, p_sub, p_h, p_post, p_comb, M, D);
         kern_.mhc_mixes(p_pre, p_post, p_comb, b_mhc_pmix_, b_mhc_pss_,
-                        p_hn, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
+                        h_mid, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
                         M, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
       }
-      kern_.mhc_pre_rmsnorm(p_x, p_hn, 0, p_pren, 0, lw.ffn_norm, M, D, Config::RMS_EPS);
+      kern_.mhc_pre_rmsnorm(p_x, h_mid, 0, p_pren, 0, lw.ffn_norm, M, D, Config::RMS_EPS);
 
       // Run Router FIRST + tiny 0.20 ms next-layer probe + mark timeline (ZERO extra GPU wait!)
       kern_.bf16_linear(p_rlog, 0, p_x, 0, lw.gate_w, 0, M, Config::N_ROUTED_EXPERTS, D, false);
@@ -2686,9 +2786,9 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
           active_ring_q.push_back({gid, r});
         }
       };
-      // Fill ALL available free_ring slots (up to 64 beyond pre_hits) immediately while sh_ffn runs!
+      // Fill ALL available free_ring slots (up to max_ring_active beyond pre_hits) immediately while sh_ffn runs!
       {
-        size_t init_target = active_ring_q.size() + std::min<size_t>(64, free_ring.size());
+        size_t init_target = active_ring_q.size() + std::min<size_t>(max_ring_active, free_ring.size());
         submit_rem_up_to(init_target);
       }
       if (opts_.enable_profile) {
@@ -2994,7 +3094,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       size_t hi = 0;
       uint64_t hits_done_sig = 0;
       auto refill_ring = [&]() {
-        while (rem_sub_i < rem_misses.size() && !free_ring.empty() && active_ring_q.size() < 64) {
+        while (rem_sub_i < rem_misses.size() && !free_ring.empty() && active_ring_q.size() < max_ring_active) {
           int nr = free_ring.front();
           free_ring.pop_front();
           if (ring_gpu_sig[nr] != 0) {
@@ -3006,7 +3106,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
           active_ring_q.push_back({ngid, nr});
         }
         if (rem_sub_i == rem_misses.size() && next_cold_layer == l + 1 && next_sub_i < next_cold.size()) {
-          pump_next_pre(active_ring_q.size(), 64, 24);
+          pump_next_pre(active_ring_q.size(), max_ring_active, min_free_reserve);
         }
       };
       while (hi < hits.size() || !active_ring_q.empty() || rem_sub_i < rem_misses.size()) {
@@ -3198,20 +3298,20 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       const bool next_has_engram = (l + 1 < Config::NUM_LAYERS) &&
           (Config::engram_idx(l + 1) >= 0 && weights_.layer(l + 1).has_engram && engram_.ready());
       if (!no_mhc_post_pf && M >= 16 && l + 1 < Config::NUM_LAYERS && !next_has_engram) {
-        // Wave 24C: Zero-Reread NT Fused F32-Sub mHC Post + Next-Layer Attn Mixes (kills f32_to_bf16 + mhc_post + p_h re-read!)
+        // Wave 24C: Zero-Reread NT Fused F32-Sub mHC Post + Next-Layer Attn Mixes (opt-in)
         const auto& nlw = weights_.layer(l + 1);
         kern_.mhc_post_mixes_nt(p_h, p_pren, p_post, p_comb, b_mhc_pmix_, b_mhc_pss_,
-                                p_acc, p_hn, p_post, p_comb,
+                                p_acc, h_mid, p_post, p_comb,
                                 nlw.hc_attn_fn, nlw.hc_attn_scale, nlw.hc_attn_base,
                                 M, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
                                 /*sub_is_f32=*/true);
         attn_mix_done = true;
       } else {
-        // Wave 32C: Fused F32-sub mhc_post_f32 deletes k_f32_to_bf16 (-26.8 GiB DRAM + -40 launches on 16K!)
-        kern_.mhc_post_f32(p_h, p_acc, p_hn, p_post, p_comb, M, D);
+        // Wave 32C + 37: In-place F32-sub mhc_post_f32 (h_mid == p_h -> -640 MiB p_hn + -26.8 GiB DRAM!)
+        kern_.mhc_post_f32(p_h, p_acc, h_mid, p_post, p_comb, M, D);
       }
       if (next_cold_layer == l + 1 && next_sub_i < next_cold.size()) {
-        pump_next_pre(0, 64, 24);
+        pump_next_pre(0, max_ring_active, min_free_reserve);
       }
       if (opts_.enable_profile) {
         fb_.sync_gpu();
@@ -3219,8 +3319,9 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       }
     }
 
+    const int mhd_start_chunk = std::max(0, M - kMhdCap);
     if (snap_in_chunk) {
-      // Wave 25A: Save exact Block-128 prefix snapshot at snap_pos WITHOUT splitting prefill_layerwise!
+      // Wave 25A + 37: Save exact Block-128 prefix snapshot using tail-window p_mhd (7.7 MiB vs 480 MiB!)
       auto leaf = std::make_shared<PrefixLeafState>();
       leaf->prefix_len = snap_pos;
       leaf->next_tok = -1; // mid-pass snapshot (used when prompt_len > snap_pos)
@@ -3228,7 +3329,10 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       const size_t one_win = (size_t)W * HD * 2;
       if (leaf->has_mtp) {
         int pre_seed = snap_pos - 1 - start_pos;
-        if (pre_seed > 0) seed_dspark_kv(p_mhd, pre_seed, start_pos, 0);
+        if (pre_seed > 0) {
+          int pre_beg = std::max(mhd_start_chunk, pre_seed - W);
+          seed_dspark_kv(p_mhd, pre_seed - pre_beg, start_pos + pre_beg, pre_beg - mhd_start_chunk);
+        }
         fb_.sync_gpu();
         leaf->mtp_win_kv.resize((size_t)Config::NUM_DRAFT_LAYERS * one_win);
         for (int dl = 0; dl < Config::NUM_DRAFT_LAYERS; ++dl) {
@@ -3237,15 +3341,15 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         const size_t mh_sz = (size_t)3 * D * 2;
         leaf->last_main_hiddens.resize(mh_sz);
         std::memcpy(leaf->last_main_hiddens.data(),
-                    static_cast<const uint8_t*>(p_mhd.host_ptr) + (size_t)(snap_pos - 1 - start_pos) * mh_sz, mh_sz);
+                    static_cast<const uint8_t*>(p_mhd.host_ptr) + (size_t)(snap_pos - 1 - start_pos - mhd_start_chunk) * mh_sz, mh_sz);
         int seed_cnt = is_last_chunk ? (M - 1) : M;
         int post_seed = seed_cnt - std::max(0, pre_seed);
         if (post_seed > 0) {
           int off_r = std::max(0, pre_seed);
-          seed_dspark_kv(p_mhd, post_seed, start_pos + off_r, off_r);
+          seed_dspark_kv(p_mhd, post_seed, start_pos + off_r, off_r - mhd_start_chunk);
         }
         if (is_last_chunk) {
-          fb_.copy_gpu(b_main_hiddens_, 0, p_mhd, (size_t)(M - 1) * 3 * D * 2, (size_t)3 * D * 2);
+          fb_.copy_gpu(b_main_hiddens_, 0, p_mhd, (size_t)(M - 1 - mhd_start_chunk) * 3 * D * 2, (size_t)3 * D * 2);
         }
       } else {
         fb_.sync_gpu();
@@ -3276,9 +3380,12 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       prefix_cache_.save_leaf(*full_prompt_for_snap, snap_pos, std::move(leaf));
     } else if (opts_.enable_dspark && weights_.dspark().loaded) {
       int seed_cnt = is_last_chunk ? (M - 1) : M;
-      if (seed_cnt > 0) seed_dspark_kv(p_mhd, seed_cnt, start_pos);
+      if (seed_cnt > 0) {
+        int k_beg = std::max(mhd_start_chunk, seed_cnt - W);
+        seed_dspark_kv(p_mhd, seed_cnt - k_beg, start_pos + k_beg, k_beg - mhd_start_chunk);
+      }
       if (is_last_chunk) {
-        fb_.copy_gpu(b_main_hiddens_, 0, p_mhd, (size_t)(M - 1) * 3 * D * 2, (size_t)3 * D * 2);
+        fb_.copy_gpu(b_main_hiddens_, 0, p_mhd, (size_t)(M - 1 - mhd_start_chunk) * 3 * D * 2, (size_t)3 * D * 2);
       }
     }
 
@@ -3322,7 +3429,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         (unsigned long long)pf_cnt_lt8, (unsigned long long)pf_cnt_8_48, (unsigned long long)pf_cnt_ge49);
   }
   fb_.sync_gpu();
-  fb_.free_buf(ring_buf);
+  if (!ring_borrowed) fb_.free_buf(ring_buf);
   cache_.release_prefill_ring();
   engram_.shrink_staging();
   for (auto& b : tmp) fb_.free_buf(b);
@@ -3352,10 +3459,10 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
 
   const int cfg_super = [&]() {
     if (const char* e = std::getenv("DSV41_SUPER_CHUNK")) return std::max(16384, std::atoi(e));
-    // Auto-fit super-block to live free RAM so even 96-100 GiB ExpertCache + 1M KV runs Layer-First cleanly!
-    const double free_gib = read_mem_available_gib();
-    if (free_gib >= 12.0) return 65536;
-    if (free_gib >= 8.0)  return 32768;
+    // Wave 37: Size super-block against TRUE committed headroom (accounts for untouched ExpertCache/Engram pages!)
+    const double eff_free_gib = std::min(read_mem_available_gib(), committed_headroom_gib_);
+    if (eff_free_gib >= 7.5) return 65536;
+    if (eff_free_gib >= 5.0) return 32768;
     return 16384;
   }();
   const int C = std::max(1024, opts_.prefill_chunk_size); // 16384
@@ -3368,24 +3475,32 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
   const int attn_tile = std::min(max_M, cfg_attn_tile);
   const int max_comp = init_pos + n_total;
   const int idx_tile = std::max(1, std::min(attn_tile,
-      static_cast<int>((256ULL << 20) / std::max<size_t>(1ULL, static_cast<size_t>(max_comp) * 4ULL))));
+      static_cast<int>((128ULL << 20) / std::max<size_t>(1ULL, static_cast<size_t>(max_comp) * 4ULL))));
   const size_t cb_stride_max = (static_cast<size_t>(max_comp) + 63ULL) >> 6;
 
   const uint8_t* cbase = cache_.base_ptr();
   auto ptr_off = [&](const uint8_t* p) -> uint64_t { return static_cast<uint64_t>(p - cbase); };
   size_t ring_bytes = 0;
-  uint8_t* ring_base = cache_.acquire_prefill_ring(ring_bytes);
-  FbBuf ring_buf = fb_.import_host_mmap(ring_base, ring_bytes);
-  auto rptr_off = [&](const uint8_t* p) -> uint64_t { return static_cast<uint64_t>(p - ring_base); };
+  int ring_slots = 0;
+  bool ring_borrowed = false;
+  uint8_t* ring_base = cache_.acquire_prefill_ring(ring_bytes, ring_slots, ring_borrowed);
+  FbBuf ring_buf = ring_borrowed ? cache_buf_ : fb_.import_host_mmap(ring_base, ring_bytes);
+  auto rptr_off = [&](const uint8_t* p) -> uint64_t {
+    return static_cast<uint64_t>(p - (ring_borrowed ? cbase : ring_base));
+  };
+  const size_t max_ring_active = std::min<size_t>(64, static_cast<size_t>(ring_slots));
 
   std::vector<FbBuf> tmp;
+  size_t tmp_bytes = 0;
   auto palloc = [&](size_t bytes) -> FbBuf {
     FbBuf b = fb_.alloc_gpu_host(bytes);
     tmp.push_back(b);
+    tmp_bytes += bytes;
     return b;
   };
+  auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
 
-  // Super-Block Persistent State (for 64K: h=2.5 GiB, x=0.625 GiB, acc=1.25 GiB = 4.38 GiB!)
+  // Super-Block Persistent State (for 64K: 4.43 GiB; for 32K: 2.22 GiB!)
   FbBuf s_h     = palloc((size_t)max_S * 4 * D * 2);
   FbBuf s_x     = palloc((size_t)max_S * D * 2);
   FbBuf s_acc   = palloc((size_t)max_S * D * 4);
@@ -3399,48 +3514,114 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
   FbBuf s_rwts  = palloc((size_t)max_S * Config::TOP_K * 4);
   const bool alloc_cmask = (max_comp > Config::CANDIDATE_TOPK_BLOCKS * Config::CANDIDATE_BLOCK_SIZE);
   FbBuf s_cmask = alloc_cmask ? palloc(std::max<size_t>(4096, (size_t)max_S * cb_stride_max)) : FbBuf{};
+  // Persistent across ALL S tokens & non-indexer layers (L3..7, L9..13, L15..19, L21..23, etc. reuse preceding indexer's s_cidxs!)
+  FbBuf s_cidxs = palloc((size_t)max_S * Config::INDEX_TOPK * 4);
 
-  // Per-Chunk Reused Working Scratch (bounded by C=16384 -> ~2.5 GiB regardless of 64K..1M!)
+  // Per-Chunk Reused Working Scratch — Wave 37 Unified Phase-Disjoint Aliased Arena (~1.00 GiB vs 2.65 GiB!)
   constexpr int q_stride  = H * HD + 128;
   constexpr int ao_stride = H * HD + 128;
   constexpr int oa_stride = OG * OLR + 128;
   FbBuf p_x     = palloc((size_t)max_M * D * 2);
-  FbBuf p_qr    = palloc((size_t)max_M * QLR * 2);
-  FbBuf p_q     = palloc((size_t)attn_tile * q_stride * 2);
-  FbBuf p_kv    = palloc((size_t)max_M * HD * 2);
-  FbBuf p_whist = palloc((size_t)(W + max_M) * HD * 2);
-  FbBuf p_ao    = palloc((size_t)attn_tile * ao_stride * 2);
-  FbBuf p_oa    = palloc((size_t)max_M * oa_stride * 2);
-  FbBuf p_sub   = palloc((size_t)max_M * D * 2);
-  FbBuf p_rlog  = palloc((size_t)max_M * Config::N_ROUTED_EXPERTS * 4);
-  FbBuf p_xgath = palloc((size_t)max_M * D * 2);
-  FbBuf p_g     = palloc((size_t)max_M * HD * 4);
-  FbBuf p_u     = palloc((size_t)max_M * HD * 4);
-  FbBuf p_mid   = palloc((size_t)std::max(max_M, 96) * INTER * 2);
-  FbBuf p_eout  = palloc(8ULL * D * 4);
-  FbBuf p_clat  = palloc((size_t)max_M * HD * 2);
-  FbBuf p_iq    = palloc((size_t)attn_tile * Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM * 2);
-  FbBuf p_ikt   = palloc((size_t)max_M * Config::INDEX_HEAD_DIM * 2);
-  FbBuf p_iw    = palloc((size_t)attn_tile * Config::INDEX_N_HEADS * 4);
-  FbBuf p_isc   = palloc((size_t)idx_tile * max_comp * 4);
-  FbBuf p_cidxs = palloc((size_t)max_M * Config::INDEX_TOPK * 4);
-  FbBuf p_engin = palloc((size_t)max_M * Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM * 2);
-  FbBuf p_engkv = palloc((size_t)max_M * (Config::HC_MULT + 1) * D * 2);
   const bool has_dspark = (opts_.enable_dspark && weights_.dspark().loaded);
-  // DSpark only needs the final min(W+1, n_total) tokens of the entire prompt (3.8 MiB vs 480 MiB!)
   FbBuf p_mhd   = has_dspark ? palloc((size_t)(W + 1) * 3 * D * 2) : FbBuf{};
+
+  const size_t sz_engin = (size_t)max_M * Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM * 2;
+  const size_t sz_engkv = (size_t)max_M * (Config::HC_MULT + 1) * D * 2;
+  const size_t off_engin = 0;
+  const size_t off_engkv = align256(off_engin + sz_engin);
+  const size_t phaseA_bytes = align256(off_engkv + sz_engkv);
+
+  const size_t sz_qr    = (size_t)max_M * QLR * 2;
+  const size_t sz_whist = (size_t)(W + max_M) * HD * 2;
+  const size_t sz_oa    = (size_t)max_M * oa_stride * 2;
+  const size_t off_qr    = 0;
+  const size_t off_whist = align256(off_qr + sz_qr);
+  const size_t off_oa    = align256(off_whist + sz_whist);
+  const size_t b0_end    = align256(off_oa + sz_oa);
+
+  const size_t sz_kv     = (size_t)max_M * HD * 2;
+  const size_t sz_clat   = (size_t)max_M * HD * 2;
+  const size_t sz_g_comp = (size_t)max_M * HD * 4;
+  const size_t sz_u_comp = (size_t)max_M * HD * 4;
+  const size_t sz_ikt    = (size_t)max_M * Config::INDEX_HEAD_DIM * 2;
+  const size_t off_kv     = b0_end;
+  const size_t off_clat   = align256(off_kv + sz_kv);
+  const size_t off_g_comp = align256(off_clat + sz_clat);
+  const size_t off_u_comp = align256(off_g_comp + sz_g_comp);
+  const size_t off_ikt    = align256(off_u_comp + sz_u_comp);
+  const size_t b1_end     = align256(off_ikt + sz_ikt);
+
+  const size_t sz_q     = (size_t)attn_tile * q_stride * 2;
+  const size_t sz_ao    = (size_t)attn_tile * ao_stride * 2;
+  const size_t sz_iq    = (size_t)attn_tile * Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM * 2;
+  const size_t sz_iw    = (size_t)attn_tile * Config::INDEX_N_HEADS * 4;
+  const size_t sz_isc   = (size_t)idx_tile * max_comp * 4;
+  const size_t off_q     = b0_end;
+  const size_t off_ao    = align256(off_q + sz_q);
+  const size_t off_iq    = align256(off_ao + sz_ao);
+  const size_t off_iw    = align256(off_iq + sz_iq);
+  const size_t off_isc   = align256(off_iw + sz_iw);
+  const size_t b2_end    = align256(off_isc + sz_isc);
+
+  const size_t sz_sub   = (size_t)max_M * D * 2;
+  const size_t off_sub  = b0_end;
+  const size_t b3_end   = align256(off_sub + sz_sub);
+  const size_t phaseB_bytes = std::max({b1_end, b2_end, b3_end});
+
+  const size_t sz_xgath = (size_t)max_M * D * 2;
+  const size_t sz_mid   = (size_t)std::max(max_M, 96) * INTER * 2;
+  const size_t sz_rlog  = (size_t)max_M * Config::N_ROUTED_EXPERTS * 4;
+  const size_t sz_g_moe = 64ULL * INTER * 4;
+  const size_t sz_u_moe = 64ULL * INTER * 4;
+  const size_t sz_eout  = 8ULL * D * 4;
+  const size_t off_xgath = 0;
+  const size_t off_mid   = align256(off_xgath + sz_xgath);
+  const size_t off_rlog  = align256(off_mid + sz_mid);
+  const size_t off_g_moe = align256(off_rlog + sz_rlog);
+  const size_t off_u_moe = align256(off_g_moe + sz_g_moe);
+  const size_t off_eout  = align256(off_u_moe + sz_u_moe);
+  const size_t phaseC_bytes = align256(off_eout + sz_eout);
+
+  const size_t arena_bytes = std::max({phaseA_bytes, phaseB_bytes, phaseC_bytes});
+  FbBuf p_arena = palloc(arena_bytes);
+
+  FbBuf p_engin  = p_arena.view(off_engin, sz_engin);
+  FbBuf p_engkv  = p_arena.view(off_engkv, sz_engkv);
+  FbBuf p_qr     = p_arena.view(off_qr, sz_qr);
+  FbBuf p_whist  = p_arena.view(off_whist, sz_whist);
+  FbBuf p_oa     = p_arena.view(off_oa, sz_oa);
+  FbBuf p_kv     = p_arena.view(off_kv, sz_kv);
+  FbBuf p_clat   = p_arena.view(off_clat, sz_clat);
+  FbBuf p_g_comp = p_arena.view(off_g_comp, sz_g_comp);
+  FbBuf p_u_comp = p_arena.view(off_u_comp, sz_u_comp);
+  FbBuf p_ikt    = p_arena.view(off_ikt, sz_ikt);
+  FbBuf p_q      = p_arena.view(off_q, sz_q);
+  FbBuf p_ao     = p_arena.view(off_ao, sz_ao);
+  FbBuf p_iq     = p_arena.view(off_iq, sz_iq);
+  FbBuf p_iw     = p_arena.view(off_iw, sz_iw);
+  FbBuf p_isc    = p_arena.view(off_isc, sz_isc);
+  FbBuf p_sub    = p_arena.view(off_sub, sz_sub);
+  FbBuf p_xgath  = p_arena.view(off_xgath, sz_xgath);
+  FbBuf p_mid    = p_arena.view(off_mid, sz_mid);
+  FbBuf p_rlog   = p_arena.view(off_rlog, sz_rlog);
+  FbBuf p_g      = p_arena.view(off_g_moe, sz_g_moe);
+  FbBuf p_u      = p_arena.view(off_u_moe, sz_u_moe);
+  FbBuf p_eout   = p_arena.view(off_eout, sz_eout);
 
   uint64_t ring_gpu_sig[ExpertCache::kPrefillRingSlots] = {};
   ExpertGpuPtrs ring_ptrs[ExpertCache::kPrefillRingSlots] = {};
   std::deque<int> free_ring;
-  for (int r = 0; r < ExpertCache::kPrefillRingSlots; ++r) free_ring.push_back(r);
+  for (int r = 0; r < ring_slots; ++r) free_ring.push_back(r);
 
   std::fprintf(stderr,
-      "[DeepStrix Layer-First Prefill] n_total=%d super_block=%d chunk=%d idx_tile=%d (1-bit cand_bits=%s)\n",
-      n_total, max_S, C, idx_tile, alloc_cmask ? "ON" : "OFF");
+      "[DeepStrix Layer-First Prefill] n_total=%d super_block=%d chunk=%d idx_tile=%d scratch=%.2f GiB (arena=%.2f GiB, ring=%d %s, 1-bit cand_bits=%s)\n",
+      n_total, max_S, C, idx_tile, tmp_bytes / (1024.0 * 1024.0 * 1024.0),
+      arena_bytes / (1024.0 * 1024.0 * 1024.0), ring_slots,
+      ring_borrowed ? "BORROWED 0B" : "mmap", alloc_cmask ? "ON" : "OFF");
 
   int32_t final_tok = 0;
   for (int sb_off = 0; sb_off < n_total; sb_off += max_S) {
+    if (sb_off > 0) fb_.sync_gpu();
     const int sb_pos = init_pos + sb_off;
     const int S = std::min(max_S, n_total - sb_off);
     const bool is_last_sb = (sb_off + S == n_total);
@@ -3490,6 +3671,8 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
         if (do_engram) {
           engram_.start_read_span_async(c_pos + M, M, ei);
           const auto& rows_bf16 = engram_.wait_and_get(ei);
+          // Sync prior chunk/layer GPU ops before host-writing p_engin inside aliased p_arena (only L1 & L14!)
+          fb_.sync_gpu();
           p_engin.write(rows_bf16.data(), rows_bf16.size() * 2);
           kern_.act_quant_fp8_inplace(p_engin, 0, M, Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM);
           kern_.fp8_wmma_gemm(p_engkv, 0, p_engin, 0, lw.eng_wkv.w, lw.eng_wkv.s,
@@ -3537,18 +3720,18 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
             kern_.rmsnorm(p_clat, p_clat, lw.comp_norm, M, HD, Config::RMS_EPS);
             lat_count = M;
           } else {
-            kern_.bf16_linear(p_g, 0, p_x, 0, lw.comp_wkv, 0, M, HD, D, false);
-            kern_.bf16_linear(p_u, 0, p_x, 0, lw.comp_wgate, 0, M, HD, D, false);
+            kern_.bf16_linear(p_g_comp, 0, p_x, 0, lw.comp_wkv, 0, M, HD, D, false);
+            kern_.bf16_linear(p_u_comp, 0, p_x, 0, lw.comp_wgate, 0, M, HD, D, false);
             int has_carry = comp_partial_len_[kv_src];
             lat_count = (has_carry + M) / 2;
             if (lat_count > 0) {
-              kern_.compressor_pool2_batch(p_clat, 0, p_g, 0, p_u, 0,
+              kern_.compressor_pool2_batch(p_clat, 0, p_g_comp, 0, p_u_comp, 0,
                                            b_comp_kv_state_[kv_src], b_comp_sc_state_[kv_src],
                                            lw.comp_norm, lat_count, has_carry != 0, HD, Config::RMS_EPS);
             }
             if ((has_carry + M) & 1) {
-              fb_.copy_gpu(b_comp_kv_state_[kv_src], 0, p_g, (size_t)(M - 1) * HD * 4, HD * 4);
-              fb_.copy_gpu(b_comp_sc_state_[kv_src], 0, p_u, (size_t)(M - 1) * HD * 4, HD * 4);
+              fb_.copy_gpu(b_comp_kv_state_[kv_src], 0, p_g_comp, (size_t)(M - 1) * HD * 4, HD * 4);
+              fb_.copy_gpu(b_comp_sc_state_[kv_src], 0, p_u_comp, (size_t)(M - 1) * HD * 4, HD * 4);
               comp_partial_len_[kv_src] = 1;
             } else {
               comp_partial_len_[kv_src] = 0;
@@ -3581,7 +3764,7 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
           int n_comp_sel = 0;
           if (cr > 0 && comp_len > 0) {
             n_comp_sel = std::min(Config::INDEX_TOPK, comp_len);
-            cidx_off = (size_t)a0 * n_comp_sel * 4;
+            cidx_off = (size_t)(c_off + a0) * n_comp_sel * 4;
             if (lw.has_indexer) {
               kern_.fp8_wmma_gemm(p_iq, 0, p_qr, (size_t)a0 * QLR * 2, lw.idx_wq_b.w, lw.idx_wq_b.s,
                                   aM, Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM, QLR, true, false);
@@ -3607,11 +3790,11 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
                   kern_.select_candidate_blocks(s_cmask, p_isc, iM, cm_comp_len, a_pos + i0, cr,
                                                 Config::CANDIDATE_TOPK_BLOCKS, Config::CANDIDATE_BLOCK_SIZE, cm_off_exact);
                 }
-                kern_.indexer_topk(p_cidxs, p_isc, iM, cm_comp_len, n_comp_sel,
-                                   (size_t)(a0 + i0) * n_comp_sel * 4, a_pos + i0, cr);
+                kern_.indexer_topk(s_cidxs, p_isc, iM, cm_comp_len, n_comp_sel,
+                                   (size_t)(c_off + a0 + i0) * n_comp_sel * 4, a_pos + i0, cr);
               }
             }
-            comp_idx_ptr = &p_cidxs;
+            comp_idx_ptr = &s_cidxs;
           }
           kern_.sparse_attn_mqa_wmma(p_ao, 0, p_q, 0, p_whist, W, false, comp_kv_ptr, comp_idx_ptr, cidx_off, n_comp_sel,
                                      lw.attn_sink, aM, H, HD, a_pos, attn_scale, win_base_pos, ao_stride,
@@ -3713,7 +3896,7 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
       std::vector<std::pair<int, int>> active_ring_q;
       size_t rem_sub_i = 0;
       auto refill = [&]() {
-        while (rem_sub_i < misses.size() && !free_ring.empty() && active_ring_q.size() < 64) {
+        while (rem_sub_i < misses.size() && !free_ring.empty() && active_ring_q.size() < max_ring_active) {
           int r = free_ring.front();
           free_ring.pop_front();
           if (ring_gpu_sig[r] != 0) { fb_.wait_gpu(ring_gpu_sig[r]); ring_gpu_sig[r] = 0; }
@@ -3805,7 +3988,7 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
   }
 
   fb_.sync_gpu();
-  fb_.free_buf(ring_buf);
+  if (!ring_borrowed) fb_.free_buf(ring_buf);
   cache_.release_prefill_ring();
   engram_.shrink_staging();
   for (auto& b : tmp) fb_.free_buf(b);
@@ -3937,7 +4120,11 @@ int32_t Dsv41EngineFB::prefill(const std::vector<int32_t>& prompt_tokens) {
 
   auto run_span = [&](int span_begin, int span_end) -> int32_t {
     int rem_n = span_end - span_begin;
-    if (rem_n > opts_.prefill_chunk_size) {
+    // Wave 37: Use Layer-First Super-Block (4x less SSD!) when >=5.0 GiB true committed headroom, else O(1) 1.79 GiB prefill_layerwise!
+    const double eff_free_gib = std::min(read_mem_available_gib(), committed_headroom_gib_);
+    const bool use_layer_first = (rem_n > opts_.prefill_chunk_size) &&
+                                 (std::getenv("DSV41_SUPER_CHUNK") != nullptr || eff_free_gib >= 5.0);
+    if (use_layer_first) {
       if (span_begin == 0 && span_end == n) {
         return prefill_layer_first(prompt_tokens, 0);
       }

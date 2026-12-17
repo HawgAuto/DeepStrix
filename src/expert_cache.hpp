@@ -128,11 +128,14 @@ class ExpertCache {
   size_t save_hot_experts(const std::string& path, int max_count = 0) const;
   size_t preload_hot_experts(const std::string& path, int max_count = 0);
 
-  // Zero-Thrash Continuous Prefill Streaming Ring (lazy-allocated ONLY during prefill_layerwise -> +2.24 GiB decode RAM!)
+  // Zero-Thrash Continuous Prefill Streaming Ring (Wave 37: borrows 64-80 cold raw slots in-place -> 0 B extra mmap!)
   static constexpr int kPrefillRingSlots = 128;
-  uint8_t* acquire_prefill_ring(size_t& out_bytes);
+  uint8_t* acquire_prefill_ring(size_t& out_bytes, int& out_ring_slots, bool& out_borrowed);
   void release_prefill_ring();
-  int prefill_ring_slot_id(int ring_idx) const { return num_slots_ + (ring_idx & (kPrefillRingSlots - 1)); }
+  int prefill_ring_slot_id(int ring_idx) const {
+    if (ring_borrowed_) return borrowed_ring_sids_[ring_idx];
+    return num_slots_ + (ring_idx & (kPrefillRingSlots - 1));
+  }
   void partition_prefill_layer(int layer,
                                const std::vector<int>& expert_ids,
                                std::vector<ExpertRequestResult>& out_hits,
@@ -214,6 +217,8 @@ class ExpertCache {
   uint8_t* ring_base_ = nullptr;
   size_t ring_bytes_ = 0;
   size_t ring_slot_stride_ = 0;
+  bool ring_borrowed_ = false;
+  std::vector<int> borrowed_ring_sids_;
   int num_slots_ = 0;
   int num_2bit_slots_ = 0;
   int num_raw_slots_ = 0;

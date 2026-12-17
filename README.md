@@ -20,7 +20,9 @@ Measured on a single **GMKtec NucBox EVO-X2** (AMD Ryzen AI Max+ 395 / Strix Hal
 | **32K Layer-First Prefill** (`32,766` tok) | **`518.0 tok/s`** | `63.25 s`, **single SSD pass** (`98.02 GiB`) | 1-bit `cand_bits=ON`, Post-32K `T=1`: **`6.76 tok/s`** |
 | **64K Layer-First Prefill** (`65,532` tok) | **`507.0 tok/s`** | `129.25 s`, **single SSD pass** (`101.94 GiB`, `4×` less SSD!) | 1-bit `cand_bits=ON`, Post-64K `T=1`: **`6.69 tok/s`**, exact match to 32K |
 | **8K Prefill + Post-Prefill Decode (`T=1`)** | **`447.3 tok/s`** PF · **`7.62 tok/s`** dec | `131.2 ms/pass` decode (zero-I/O ring promotion!) | Bit-exact `diff -q` |
-| **Live `--max-seq 1048576` (`1M` KV!) + 4K Needle** | **`204.9 tok/s`** PF · **`4.50 tok/pass`** | Full **1M KV + RoPE in `~1.9 GiB`** alongside **`84.65 GiB`** expert cache | Exact **`' COBALT-763-HALO.'`** |
+| **Live `--max-seq 1048576` (`1M` KV) + `100 GiB` Cache + `2 GiB` Engram** | **`142.3 tok/s`** PF · **`4.50 tok/pass`** | `4K Needle` in **`0.81 GiB`** scratch (`ring=80 BORROWED 0B`), `5.50 GB/s` preload | Exact **`' COBALT-763-HALO.'`** |
+| **Live `1M` KV + `98 GiB` Cache + `2 GiB` Engram (`16K` / `64K` `O(1)`!)** | **`464.1` (`16K`) · `472.7 tok/s` (`64K`)** | **Fixed `O(1)` `1.80 GiB`** scratch (zero growth `16K→64K→1M`!), `99.9%` Engram hit | Bit-exact **`54994 1060 270 41638`** |
+| **Live `1M` KV + `88 GiB` Cache + `2 GiB` Engram (`64K` Layer-First)** | **`496.1 tok/s`** (`LF64`) · **`483.0 tok/s`** (`LF32`) | **`5.69 GiB`** (`64K`) / **`3.41 GiB`** (`32K`) scratch (`-3.8 GiB` vs un-aliased), `5.81 GB/s` preload | **100% bit-exact** across `O(1)`/`LF64`/`LF32` |
 | **Short-Ctx Pure Decode (`T=1`, no spec)** | **`9.11 – 13.43 tok/s`** | `74.4 – 109.7 ms/pass` warm (`5.70` cold Turn 1) | Pure greedy baseline |
 | **C++ Code Edit (`Graft Deep-SAM + DSpark`)** | **`16.16 tok/s`** warm · **`7.01 tok/s`** cold | **`5.25 tok/pass`** (`avg_acc = 4.33`, 100% DSpark slab hit) | **64/64 tokens bit-exact `TVD=0` vs `T=1`** |
 | **Warm Speculative Decode (`Graft Deep-SAM + DSpark`)** | **`30.63 tok/s`** (`97.9%` hit) | **`4.20 tok/pass`** (`9.97 tok/s` cold Turn 1, `+75%` vs `T=1`) | `TVD = 0` exact verification |
@@ -44,8 +46,9 @@ Measured on a single **GMKtec NucBox EVO-X2** (AMD Ryzen AI Max+ 395 / Strix Hal
 | - 1-Bit Block-8 cand_bits (1M ctx)  |   NVMe O_DIRECT io_uring + 2Q Cache   |
 | - Certified 6-bit/4-bit LM Head     | - Lossless 2-bit E8M0 palette repack  |
 | - Reusable FullBox Command Graphs   | - 128-slot Prefill Streaming Ring     |
-| - 100% GPU-Direct 384-exp DSpark    | - Layer-Safe Prefill->Decode Promote  |
-|   Slab + Q4 Markov + Graft SAM      | - Tunable BF16 Engram io_uring Cache  |
+| - 100% GPU-Direct 384-exp DSpark    | - Zero-Alloc Borrowed Prefill Ring (0 B!)|
+|   Slab + Q4 Markov + Graft SAM      | - Fixed O(1) 1.80 GiB Aliased Prefill    |
+| - Tunable 2 GiB BF16 Engram LRU     | - Layer-Safe Prefill->Decode Promote     |
 +-------------------------------------+---------------------------------------+
 ```
 
@@ -56,7 +59,8 @@ Measured on a single **GMKtec NucBox EVO-X2** (AMD Ryzen AI Max+ 395 / Strix Hal
   - DeepSeek-V4.1-Flash's 4 shared compressed KV streams stored in lossless packed NVFP4 (`288 B/slot` = `720 B/tok`) + BF16 indexer keys (`640 B/tok`) + YaRN/RoPE tables (`512 B/tok`) = **`1.86 GiB` total at 1M tokens**!
   - **1-Bit Block-8 `cand_bits`** shrinks candidate masks **64×** (`16 GiB → 256 MiB` prefill / `128 KiB` decode at 1M) and gives `k_indexer_scores_wmma` 1-byte early-skip across empty 64-slot tiles (`8×–64×` faster Layers 24/28/32/36 indexer).
   - **Unlimited-Context 1-KiB-LDS Exact Radix Top-K** (`k_select_candidate_blocks`, 12 VGPRs, `16 W/SIMD`).
-  - **Layer-First Super-Block Prefill (`>16K`):** Streams all 15,360 SSD experts **once per 64K super-block** (`4×–8×` less SSD I/O on 64K–1M prompts) with in-place `mHC` post-mixes and `256 MiB`-capped indexer score tiling.
+  - **Fixed `O(1)` `1.80 GiB` Aliased Prefill Arena + Zero-Alloc Borrowed Ring:** Borrows `80` cold raw slots inside `ExpertCache` during prefill (**`0 B` extra `mmap`, `-2.24 GiB`**), eliminates `p_hn` via in-place `mHC` post-mixes (**`-640 MiB`**), trims DSpark hidden capture to a `257`-row sliding tail (**`-472 MiB`**), and aliases phase-disjoint Engram/Attention/MoE buffers into a single `~1.00 GiB` arena — cutting `16K` scratch from **`6.54 GiB → 1.80 GiB` (`3.6×` smaller)** and staying **strictly `O(1)` constant** across `16K → 64K → 100K → 1M` so **`98–100 GiB` ExpertCache + `1M` KV + `2 GiB` Engram** fits inside 128 GB unified RAM with zero swap!
+  - **RAM-Adaptive Layer-First Super-Block Prefill (`>16K`):** Automatically chooses `64K` (`5.69 GiB`) or `32K` (`3.41 GiB`) single-SSD-pass super-blocks (`4×–8×` less SSD I/O, persistent `s_cidxs[S, 512]`) when committed RAM headroom allows, or seamlessly falls back to `O(1)` `1.80 GiB` chunked prefill when running a max-capacity `98 GiB` expert cache.
 - **Lossless Storage & Zero-Thrash Expert Streaming:**
   - [`tools/dsv41_repack.cpp`](tools/dsv41_repack.cpp) losslessly compresses 85% of routed experts' E8M0 scale tables (which contain ≤ 4 unique values) into exact 2-bit GPU-native palettes (`4×` smaller scales, bit-identical weights) and supports multi-drive NVMe striping.
   - Persistent warm-backbone preload (`--load-hot-experts`), 2Q LRU cache, cross-layer attention-overlapped prefill ring, and **layer-safe zero-I/O prefill-to-decode promotion** (evicts only already-consumed layers `<= cur_layer`).
@@ -98,13 +102,14 @@ python3 gen_engram_meta.py /path/to/DeepSeek-V4.1-Flash-1214 build/engram_meta.b
   --cache-gib 85 --max-seq 32768 --npu-leads 2 --dspark-max-k 5 \
   --tokens-file prompt.txt --max-new 256 --turns 1
 
-# Long context (64K Layer-First Prefill or up to 1,048,576 1M --max-seq!):
+# Max-capacity 128 GB Strix Halo (98-100 GiB ExpertCache + 1M KV + 2 GiB Engram, O(1) 1.80 GiB prefill!):
+# Tip: disable OS swap thrashing first -> sudo swapoff -a && sudo sysctl -w vm.swappiness=0
 ./build/dsv41-fullbox \
   --model /path/to/DeepSeek-V4.1-Flash-1214 \
   --engram-meta build/engram_meta.bin \
   --packed-dirs /path/to/dsv41-packed \
   --load-hot-experts /path/to/hot_experts_default.bin \
-  --cache-gib 85 --engram-cache-mb 2048 --headroom-gib 16 \
+  --cache-gib 98 --engram-cache-mb 2048 --headroom-gib 0 \
   --max-seq 1048576 --npu-leads 2 --dspark-max-k 2 \
   --tokens-file prompt_64k.txt --max-new 64 --turns 1
 ```

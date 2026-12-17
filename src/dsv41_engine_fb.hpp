@@ -173,7 +173,7 @@ class Dsv41EngineFB {
  public:
   struct Options {
     std::string model_dir;
-    std::string build_dir = "./build";
+    std::string build_dir = "build";
     std::string engram_meta_path;
     std::vector<std::string> packed_dirs;
     double cache_gib = 0.0;
@@ -275,6 +275,7 @@ class Dsv41EngineFB {
   RecycleTableFB recycle_;
   int32_t prev_tok2_ = -1;
   int32_t prev_tok1_ = -1;
+  double committed_headroom_gib_ = 16.0;
   std::vector<uint16_t> dspark_noise_emb_; // cached embed[DSPARK_NOISE_TOKEN_ID] (10 KiB)
 
   static constexpr int kMaxDecT = 8;
