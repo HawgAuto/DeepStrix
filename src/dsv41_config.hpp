@@ -1,0 +1,143 @@
+#pragma once
+#include <array>
+#include <cstddef>
+#include <cstdint>
+
+namespace dsv41 {
+
+constexpr size_t align_up(size_t n, size_t a) { return (n + a - 1) & ~(a - 1); }
+
+struct Config {
+  static constexpr int VOCAB_SIZE = 129280;
+  static constexpr int BOS_TOKEN_ID = 0;
+  static constexpr int EOS_TOKEN_ID = 1;
+  static constexpr int HIDDEN_SIZE = 5120;
+  static constexpr int MOE_INTER_SIZE = 2304;
+  static constexpr int NUM_LAYERS = 40;
+  static constexpr int NUM_HEADS = 64;
+  static constexpr int NUM_KV_HEADS = 1;
+  static constexpr int HEAD_DIM = 512;
+  static constexpr int ROPE_DIM = 64;
+  static constexpr int NOPE_DIM = HEAD_DIM - ROPE_DIM; // 448
+  static constexpr int Q_LORA_RANK = 1280;
+  static constexpr int O_LORA_RANK = 1024;
+  static constexpr int O_GROUPS = 8;
+  static constexpr int HEADS_PER_GROUP = NUM_HEADS / O_GROUPS; // 8
+
+  static constexpr int N_ROUTED_EXPERTS = 384;
+  static constexpr int N_SHARED_EXPERTS = 1;
+  static constexpr int TOP_K = 6;
+  static constexpr float ROUTED_SCALING_FACTOR = 1.5f;
+  static constexpr float SWIGLU_LIMIT = 10.0f;
+  static constexpr float RMS_EPS = 1e-20f;
+
+  static constexpr int SLIDING_WINDOW = 128;
+  static constexpr int INDEX_N_HEADS = 32;
+  static constexpr int INDEX_HEAD_DIM = 128;
+  static constexpr int INDEX_TOPK = 512;
+  static constexpr int CANDIDATE_SOURCE_LAYER = 20;
+  static constexpr int CANDIDATE_TOPK_BLOCKS = 2048;
+  static constexpr int CANDIDATE_BLOCK_SIZE = 8;
+
+  static constexpr int HC_MULT = 4;
+  static constexpr int HC_DIM = HC_MULT * HIDDEN_SIZE; // 20480
+  static constexpr int HC_MIX = (2 + HC_MULT) * HC_MULT; // 24
+  static constexpr int HC_SINKHORN_ITERS = 20;
+  static constexpr float HC_EPS = 1e-6f;
+
+  static constexpr float ROPE_THETA = 10000.0f;
+  static constexpr float COMPRESS_ROPE_THETA = 160000.0f;
+  static constexpr int MAX_POS_EMBED = 1048576;
+  static constexpr int ORIG_MAX_POS = 65536;
+  static constexpr float YARN_FACTOR = 16.0f;
+  static constexpr float YARN_BETA_FAST = 32.0f;
+  static constexpr float YARN_BETA_SLOW = 1.0f;
+
+  // Engram
+  static constexpr int ENGRAM_NUM_LAYERS = 2;
+  static constexpr std::array<int, 2> ENGRAM_LAYER_IDS = {1, 14};
+  static constexpr std::array<uint64_t, 2> ENGRAM_NUM_EMBED = {384006168ULL, 384016682ULL};
+  static constexpr int ENGRAM_MAX_NGRAM = 4;
+  static constexpr int ENGRAM_VOCAB_SIZE = 16000000;
+  static constexpr int ENGRAM_N_HEADS = 8;
+  static constexpr int ENGRAM_HEAD_DIM = 256;
+  static constexpr int ENGRAM_HASH_COLS = (ENGRAM_MAX_NGRAM - 1) * ENGRAM_N_HEADS; // 24
+  static constexpr int ENGRAM_PAD_ID = 2;
+  static constexpr int ENGRAM_COMPRESSED_VOCAB = 99092;
+
+  // DSpark draft head
+  static constexpr int NUM_DRAFT_LAYERS = 3;
+  static constexpr int DSPARK_BLOCK_SIZE = 5;
+  static constexpr int DSPARK_NOISE_TOKEN_ID = 128799;
+  static constexpr std::array<int, 3> DSPARK_TARGET_LAYERS = {37, 38, 39};
+  static constexpr int DSPARK_MARKOV_RANK = 256;
+  static constexpr int DSPARK_N_EXPERTS = 128;
+  static constexpr int DSPARK_TOP_K = 3;
+
+  static constexpr int TOTAL_ROUTED_EXPERTS = NUM_LAYERS * N_ROUTED_EXPERTS; // 15360
+  static constexpr int TOTAL_DRAFT_EXPERTS = NUM_DRAFT_LAYERS * DSPARK_N_EXPERTS; // 384
+
+  // Exact byte sizes of one MXFP4 routed expert (dim=5120, inter=2304)
+  static constexpr size_t W1_CODE_BYTES = (size_t)MOE_INTER_SIZE * (HIDDEN_SIZE / 2); // 5,898,240
+  static constexpr size_t W3_CODE_BYTES = W1_CODE_BYTES;                              // 5,898,240
+  static constexpr size_t W2_CODE_BYTES = (size_t)HIDDEN_SIZE * (MOE_INTER_SIZE / 2); // 5,898,240
+  static constexpr size_t W1_SCALE_BYTES = (size_t)MOE_INTER_SIZE * (HIDDEN_SIZE / 32); // 368,640
+  static constexpr size_t W3_SCALE_BYTES = W1_SCALE_BYTES;                              // 368,640
+  static constexpr size_t W2_SCALE_BYTES = (size_t)HIDDEN_SIZE * (MOE_INTER_SIZE / 32); // 368,640
+
+  // 4 KiB-aligned zero-copy O_DIRECT slot layout (+8 KiB pad per region handles any file offset mod 4096)
+  static constexpr size_t DIO_ALIGN = 4096;
+
+  static constexpr size_t SLOT_W1_CODE_REG = align_up(W1_CODE_BYTES + 2 * DIO_ALIGN, DIO_ALIGN); // 5,906,432
+  static constexpr size_t SLOT_W3_CODE_REG = align_up(W3_CODE_BYTES + 2 * DIO_ALIGN, DIO_ALIGN); // 5,906,432
+  static constexpr size_t SLOT_W2_CODE_REG = align_up(W2_CODE_BYTES + 2 * DIO_ALIGN, DIO_ALIGN); // 5,906,432
+  static constexpr size_t SLOT_W1_SCALE_REG = align_up(W1_SCALE_BYTES + 2 * DIO_ALIGN, DIO_ALIGN); // 376,832
+  static constexpr size_t SLOT_W3_SCALE_REG = align_up(W3_SCALE_BYTES + 2 * DIO_ALIGN, DIO_ALIGN); // 376,832
+  static constexpr size_t SLOT_W2_SCALE_REG = align_up(W2_SCALE_BYTES + 2 * DIO_ALIGN, DIO_ALIGN); // 376,832
+
+  static constexpr size_t OFF_W1_CODE  = 0;
+  static constexpr size_t OFF_W3_CODE  = OFF_W1_CODE + SLOT_W1_CODE_REG;
+  static constexpr size_t OFF_W2_CODE  = OFF_W3_CODE + SLOT_W3_CODE_REG;
+  static constexpr size_t OFF_W1_SCALE = OFF_W2_CODE + SLOT_W2_CODE_REG;
+  static constexpr size_t OFF_W3_SCALE = OFF_W1_SCALE + SLOT_W1_SCALE_REG;
+  static constexpr size_t OFF_W2_SCALE = OFF_W3_SCALE + SLOT_W3_SCALE_REG;
+  static constexpr size_t SLOT_COALESCED_SCALES_CAP = 3 * SLOT_W1_SCALE_REG; // 1,130,496 B
+  static constexpr size_t EXPERT_SLOT_BYTES = OFF_W2_SCALE + SLOT_W2_SCALE_REG; // 18,849,792 (~17.977 MiB)
+
+  // Compact packed slot sizes for Two-Pool ExpertCache (+231 FREE slots in 94 GiB RAM!)
+  static constexpr size_t PACKED_OFF_W1_CODE = 0;
+  static constexpr size_t PACKED_OFF_W3_CODE = W1_CODE_BYTES;
+  static constexpr size_t PACKED_OFF_W2_CODE = W1_CODE_BYTES + W3_CODE_BYTES;
+  static constexpr size_t PACKED_OFF_SCALES  = W1_CODE_BYTES + W3_CODE_BYTES + W2_CODE_BYTES; // 17,694,720
+  static constexpr size_t PACKED_SLOT_2BIT_BYTES = PACKED_OFF_SCALES + 278528ULL;             // 17,973,248 (17.14 MiB)
+  static constexpr size_t PACKED_SLOT_RAW_BYTES  = PACKED_OFF_SCALES + align_up(3 * W1_SCALE_BYTES, DIO_ALIGN); // 18,800,640
+
+  // Bit-exact NVFP4 packed global compressed KV slot: 256 B (512 x E2M1) + 32 B (32 x E4M3) = 288 B (3.56x smaller!)
+  static constexpr size_t COMP_KV_SLOT_BYTES = (HEAD_DIM / 2) + (HEAD_DIM / 16); // 288 B
+
+  static constexpr int compress_ratio(int layer) {
+    if (layer < 2 || layer >= 40) return 0;
+    return (layer < 20) ? 2 : 1;
+  }
+  static constexpr bool is_kv_source(int layer) {
+    return layer == 2 || layer == 8 || layer == 14 || layer == 20;
+  }
+  static constexpr bool is_index_source(int layer) {
+    return layer == 2 || layer == 8 || layer == 14 || layer == 20 ||
+           layer == 24 || layer == 28 || layer == 32 || layer == 36;
+  }
+  static constexpr int kv_source_idx(int layer) {
+    if (layer < 2) return -1;
+    if (layer < 8) return 0;
+    if (layer < 14) return 1;
+    if (layer < 20) return 2;
+    return 3;
+  }
+  static constexpr int engram_idx(int layer) {
+    if (layer == 1) return 0;
+    if (layer == 14) return 1;
+    return -1;
+  }
+};
+
+}  // namespace dsv41

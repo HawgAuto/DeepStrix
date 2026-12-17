@@ -1,0 +1,71 @@
+HawgAuto/DeepStrix — Attribution, Citation Notice & Lineage
+============================================================
+
+Copyright (c) 2026 HawgAuto contributors.
+Repository: https://github.com/HawgAuto/DeepStrix
+
+1. Naming & Citation Requirement for Downstream Reuse
+-----------------------------------------------------
+DeepStrix is released under the MIT License (see LICENSE). In addition to
+retaining the MIT copyright and permission notice, if you reuse, fork, port,
+benchmark, or derive from DeepStrix's code, gfx1151 RDNA 3.5 kernels, XDNA 2
+AIE2P lookahead kernels, zero-HIP/zero-XRT libiree runtime, SSD expert cache,
+1-bit candidate-block CSA2 indexer, or architectural ideas in another codebase,
+publication, blog post, or product, please explicitly name and cite:
+
+  HawgAuto/DeepStrix (2026) — https://github.com/HawgAuto/DeepStrix
+
+See CITATION.cff for BibTeX / CFF citation metadata.
+
+2. Open-Source Projects & Direct Codebase Lineage
+-------------------------------------------------
+DeepStrix stands on the shoulders of outstanding open-source work and
+community engineering. We gratefully credit:
+
+- DeepSeek-AI — DeepSeek-V4.1-Flash-1214 (763B MoE, CSA2, mHC, Engram, DSpark):
+  https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
+- joyzhang14-14/STBLarge — Original SSD-streaming DeepSeek-V4.1-Flash runtime
+  architecture (decayed-use expert cache, DSpark speculative drafting, and
+  reference execution flow) that started this journey:
+  https://github.com/joyzhang14-14/STBLarge
+- magnitudedev/magnitude — Interest-driven speculative prefetch settlement,
+  zero-waste partial-read retention, and clean NVMe streaming insights:
+  https://github.com/magnitudedev/magnitude
+- hrx / Loom (`loom-compile`) & IREE AMD HAL (`libiree.so`) — Pure user-space
+  AMD GPU (`amdgpu://0`) + XDNA 2 NPU (`xdna://0`) unified runtime and compiler
+  infrastructure enabling zero-HIP / zero-ROCm / zero-XRT execution on Strix Halo:
+  https://github.com/iree-org/iree
+- HawgAuto Ecosystem Lineage — Prior Strix Halo (`gfx1151` + XDNA 2 AIE2P)
+  kernel engineering, Wave32 VOPD/WMMA optimization playbooks, Q4 Markov head,
+  Deep-SAM suffix drafting, `ple_gather` io_uring Engram reader, and BLAKE3-128
+  prefix caching developed across:
+  - HawgAuto/HTR-NPU-Engine- (XDNA 2 AIE2P runtime & Loom kernel engineering)
+  - HawgAuto/vllm-htr & HaloLoom (ERNIE-5.5 / Qwen3.8 Strix Halo optimizations)
+- Halogen & Ciru — Systems engineering insights including online empirical
+  speculative verification cost modeling and Wave32-native memory layouts.
+
+3. Academic & arXiv Research Referenced
+---------------------------------------
+- FlashAttention / FlashAttention-2 / FlashDecoding (Dao et al., 2022–2023)
+- 2Q: A Low Overhead High Performance Buffer Management Replacement Algorithm
+  (Johnson & Shasha, VLDB 1994)
+- S3-FIFO: FIFO Queues are All You Need for Cache Eviction (Yang et al., SOSP 2023)
+- Sinkhorn-Knopp Matrix Scaling for mHC Doubly-Stochastic Residual Mixing
+  (Sinkhorn & Knopp, 1967; DeepSeek mHC)
+- YaRN: Efficient Context Window Extension of Large Language Models
+  (Peng et al., arXiv:2309.00071)
+- Draft Less, Retrieve More: Hybrid Tree Construction for Speculative Decoding
+  ("Graft", Shen et al., arXiv:2605.20104)
+- Turning Trash into Treasure: Accelerating Inference of Large Language Models
+  with Token Recycling (Luo et al., arXiv:2408.08696, ACL 2025)
+- Towards Optimal Multi-draft Speculative Decoding ("ExactOT", Hu et al.,
+  arXiv:2502.18779, ICLR 2025)
+- From Tokens to Layers: Redefining Stall-Free Scheduling for MoE Serving with
+  Layered Prefill (Lee et al., arXiv:2510.08055)
+- Accelerating Offloading-Based MoE Inference by Interleaving Concurrent
+  Requests ("Bevy", Yu et al., arXiv:2611.04794)
+- Batch Speculative Decoding Done Right ("EQSPEC", Zhang et al., arXiv:2510.22876)
+- Four Over Six: More Accurate NVFP4 Quantization with Adaptive Block Scaling
+  (Cook et al., arXiv:2512.02010)
+- Tideway & SlackTier Phase-Aware / Slack-Aware MoE & Embedding Caching
+  (arXiv:2611.14848, arXiv:2611.13413)

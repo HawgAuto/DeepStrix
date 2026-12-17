@@ -1,0 +1,248 @@
+#pragma once
+#include "dsv41_config.hpp"
+#include "safetensors.hpp"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace dsv41 {
+
+struct ExpertDiskLoc {
+  int fd_direct = -1;
+  uint64_t off[6] = {};   // 0:w1_c, 1:w1_s, 2:w3_c, 3:w3_s, 4:w2_c, 5:w2_s
+  uint64_t size[6] = {};
+  uint64_t scales_f_start = 0;
+  uint32_t scales_f_len = 0;
+  bool scales_coalesced = false;
+  bool scales_2bit = false;
+  uint8_t pal[4] = {};
+  bool valid = false;
+};
+
+// GPU-accessible device pointers for a loaded routed expert in a cache slot.
+struct ExpertGpuPtrs {
+  const uint8_t* w1_code = nullptr;
+  const uint8_t* w1_scale = nullptr;
+  const uint8_t* w3_code = nullptr;
+  const uint8_t* w3_scale = nullptr;
+  const uint8_t* w2_code = nullptr;
+  const uint8_t* w2_scale = nullptr;
+  uint32_t pal32 = 0u; // non-zero -> GPU-native lossless 2-bit E8M0 palette!
+  int slot_id = -1;
+  int expert_id = -1;
+};
+
+struct DSparkSlabInfo {
+  uint8_t* base = nullptr;
+  size_t total_bytes = 0;
+  std::vector<uint64_t> meta; // 384 * 8: {w1c, w1s, w3c, w3s, w2c, w2s, pal32, 0}
+};
+
+struct CacheStats {
+  uint64_t demand_hits = 0;
+  uint64_t demand_misses = 0;
+  uint64_t raw_misses = 0;
+  uint64_t p2_misses = 0;
+  uint64_t pred_hits = 0;       // selected & already landed
+  uint64_t pred_promoted = 0;   // selected & in-flight or queued
+  uint64_t pred_canceled = 0;   // not selected, 0 pieces started
+  uint64_t pred_abandoned = 0;  // not selected, partial pieces dropped
+  uint64_t pred_demoted = 0;    // not selected, already landed -> moved to LRU head
+  uint64_t bytes_demand = 0;
+  uint64_t bytes_pred = 0;
+  uint64_t bytes_bg = 0;
+  double blocked_ms = 0.0;
+};
+
+struct ExpertRequestResult {
+  int expert_id = -1;
+  int slot_id = -1;
+  bool already_ready = false;  // true if already landed at request time
+  ExpertGpuPtrs ptrs{};
+};
+
+class ExpertCache {
+ public:
+  struct Options {
+    int num_slots = 0;              // if 0, auto-sized from cache_gib
+    double cache_gib = 104.0;
+    int io_qd = 64;                 // max total pieces in flight (64 x 6-12 MiB = 32 experts deep!)
+    int pred_max_inflight = 2;      // cap speculative pieces (~12 MiB) so demand reads NEVER queue behind false positives!
+    int bg_max_inflight = 2;        // max background (draft) pieces in flight
+    float use_decay = 0.994f;       // decayed-use-count factor per token (0.994^94 = 0.57/turn on T=1, 0.42 on K=2!)
+    float evict_window_frac = 0.5f; // STBLarge: 0.5 of slots
+    bool register_hip = true;       // hipHostRegister zero-copy GPU visibility
+    std::vector<std::string> packed_dirs; // optional repacked 2-bit/multi-NVMe stripe dirs
+  };
+
+  ExpertCache();
+  ~ExpertCache();
+  ExpertCache(const ExpertCache&) = delete;
+  ExpertCache& operator=(const ExpertCache&) = delete;
+
+  void init(const CheckpointIndex& ckpt, const Options& opts);
+  void shutdown();
+
+  int num_slots() const { return num_slots_; }
+  size_t cache_bytes() const { return total_bytes_; }
+  uint8_t* base_ptr() const { return base_; }
+  bool has_expert_on_disk(int expert_id) const;
+  bool is_cached_or_loading(int expert_id) const;
+
+  std::vector<ExpertRequestResult> request_layer(
+      int layer,
+      const std::vector<int>& expert_ids,
+      const std::vector<int>& credit_experts = {},
+      bool is_prefill = false,
+      const std::vector<uint8_t>* demote_new = nullptr);
+
+  void prefetch_layer(int next_layer, const std::vector<int>& expert_ids);
+  void prefetch_background(const std::vector<int>& expert_ids);
+
+  // Non-blocking lookup (for STBLarge DSpark draft experts that never wait on SSD):
+  // If `expert_id` is already Landed in cache, pins it, fills `out`, and returns true.
+  // Otherwise returns false (caller may queue prefetch_background).
+  bool try_pin_cached(int expert_id, ExpertRequestResult& out);
+
+  void wait_gu_ready(int slot_id);
+  void wait_all_ready(int slot_id);
+  bool is_gu_ready(int slot_id) const;
+  bool is_all_ready(int slot_id) const;
+
+  void unpin_slots(const std::vector<ExpertRequestResult>& reqs);
+  int pending_demand_pieces() const;
+  void step_decay(int steps = 1);
+
+  CacheStats stats() const;
+  void reset_stats();
+
+  // Persistent Warm-Backbone Boot Preload (saves/restores top 2Q Am protected experts sequentially!)
+  size_t save_hot_experts(const std::string& path, int max_count = 0) const;
+  size_t preload_hot_experts(const std::string& path, int max_count = 0);
+
+  // Zero-Thrash Continuous Prefill Streaming Ring (lazy-allocated ONLY during prefill_layerwise -> +2.24 GiB decode RAM!)
+  static constexpr int kPrefillRingSlots = 128;
+  uint8_t* acquire_prefill_ring(size_t& out_bytes);
+  void release_prefill_ring();
+  int prefill_ring_slot_id(int ring_idx) const { return num_slots_ + (ring_idx & (kPrefillRingSlots - 1)); }
+  void partition_prefill_layer(int layer,
+                               const std::vector<int>& expert_ids,
+                               std::vector<ExpertRequestResult>& out_hits,
+                               std::vector<int>& out_misses);
+  void sort_by_disk_offset(std::vector<int>& expert_ids) const;
+  // Wave 34C + 35A: Zero-I/O RAM-to-RAM promotion of prompt-hot experts from prefill_ring (never evicts future layers > cur_layer!)
+  bool promote_from_prefill_ring(int cur_layer, int expert_id, int ring_idx);
+  ExpertGpuPtrs prefill_ring_submit(int ring_idx, int layer, int expert_id);
+
+  // Zero-Sync GPU-Direct 384-Expert DSpark Slab loader (loads all 384 draft experts sequentially in ~1s!)
+  DSparkSlabInfo load_dspark_slab() const;
+  static void free_dspark_slab(DSparkSlabInfo& info);
+
+ private:
+  enum class SlotState : uint8_t {
+    Free = 0,
+    LoadingDemand,
+    LoadingPred,
+    LoadingBg,
+    Landed,
+    Abandoning,
+  };
+
+  struct Job;
+  struct Piece {
+    int slot_id = -1;
+    int fd = -1;
+    uint64_t file_off = 0;
+    uint32_t len = 0;
+    uint8_t* dst = nullptr;
+    uint8_t mat_group = 0; // 0 = w1/w3/scales (GU), 1 = w2/scale (Down)
+    uint8_t prio = 0;      // 0 = demand, 1 = pred, 2 = bg
+    bool unpack_2bit = false;
+    uint8_t pal[4] = {};
+    uint8_t* unpack_dst = nullptr;
+    std::shared_ptr<Job> job;
+  };
+
+  struct Job {
+    int expert_id = -1;
+    int layer = -1;
+    int slot_id = -1;
+    uint8_t prio = 0;
+    std::atomic<int> gu_left{0};
+    std::atomic<int> total_left{0};
+    std::atomic<int> inflight{0};
+    std::atomic<bool> abandoned{false};
+    std::atomic<bool> failed{false};
+    std::deque<Piece> unsent; // protected by mu_
+  };
+
+  struct Slot {
+    int expert_id = -1;
+    SlotState state = SlotState::Free;
+    size_t byte_off = 0;
+    bool is_raw_slot = true;
+    int pin_count = 0;
+    float use_count = 0.0f;
+    uint64_t lru_tick = 0;
+    uint32_t hit_count = 0;
+    bool promoted = false; // 2Q LRU: false = A1in probationary, true = Am protected (>= 2 hits)
+    bool demoted = false;
+    std::shared_ptr<Job> job;
+    ExpertGpuPtrs ptrs{};
+  };
+
+  static constexpr size_t kMaxPiece = 2ULL << 20; // 2 MiB
+
+  void build_pieces_locked(int slot_id, int expert_id, int layer, uint8_t prio,
+                           const std::shared_ptr<Job>& job);
+  int alloc_slot_locked(bool need_raw = false, bool is_prefill = false, bool allow_evict_am = true, int max_evict_layer = -1);
+  void free_slot_locked(int slot_id);
+  ExpertGpuPtrs make_ptrs(int slot_id, int expert_id) const;
+  void io_thread_main();
+
+  Options opts_{};
+  uint8_t* base_ = nullptr;
+  size_t total_bytes_ = 0;
+  uint8_t* ring_base_ = nullptr;
+  size_t ring_bytes_ = 0;
+  size_t ring_slot_stride_ = 0;
+  int num_slots_ = 0;
+  int num_2bit_slots_ = 0;
+  int num_raw_slots_ = 0;
+  bool packed_compact_ = false;
+  bool hip_registered_ = false;
+
+  std::vector<ExpertDiskLoc> disk_locs_;
+  std::vector<int> packed_fds_;
+  std::vector<Slot> slots_;
+  std::unordered_map<int, int> expert_to_slot_;
+  std::vector<int> free_list_;
+  std::vector<int> free_list_raw_;
+  std::unordered_map<int, std::vector<int>> layer_preds_;
+
+  mutable std::mutex mu_;
+  std::condition_variable cv_io_;
+  std::condition_variable cv_wait_;
+
+  std::deque<Piece> demand_q_;
+  std::deque<Piece> pred_q_;
+  std::deque<Piece> bg_q_;
+
+  std::atomic<int> demand_pending_pieces_{0};
+  uint64_t lru_clock_ = 1;
+  float decay_scale_ = 1.0f;
+
+  bool stop_ = false;
+  std::thread io_thread_;
+  CacheStats stats_{};
+};
+
+}  // namespace dsv41

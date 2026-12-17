@@ -1,0 +1,126 @@
+#pragma once
+#include "dsv41_config.hpp"
+#include "iree_fullbox.hpp"
+#include "safetensors.hpp"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace dsv41 {
+
+struct Fp8LinearFB {
+  FbBuf w; // [N, K] E4M3FN
+  FbBuf s; // [N/32, K/32] E8M0
+  int N = 0;
+  int K = 0;
+  bool valid() const { return w.valid(); }
+};
+
+struct NpuPackedLinearFB {
+  FbBuf w_i8;   // K128_VSW packed INT8 in pool_shared_host_ (GPU+NPU zero-copy!)
+  FbBuf w_sc;   // [N_pad] FP32 per-row scales
+  int N_actual = 0;
+  int N_pad = 0;
+  int K = 0;
+  int sh_out = 7;
+  bool valid() const { return w_i8.valid(); }
+};
+
+struct LayerWeightsFB {
+  bool loaded = false;
+
+  FbBuf hc_attn_fn, hc_attn_scale, hc_attn_base;
+  FbBuf hc_ffn_fn, hc_ffn_scale, hc_ffn_base;
+
+  FbBuf attn_norm, ffn_norm, q_norm, kv_norm;
+
+  Fp8LinearFB wq_a, wq_b, wkv, wo_a, wo_b;
+  FbBuf attn_sink;
+
+  bool has_compressor = false;
+  FbBuf comp_wkv, comp_wgate, comp_norm;
+
+  bool has_indexer = false;
+  Fp8LinearFB idx_wq_b;
+  FbBuf idx_wk, idx_k_norm, idx_weights_proj;
+
+  bool has_engram = false;
+  Fp8LinearFB eng_wkv;
+  FbBuf eng_q_w, eng_k_w;
+
+  FbBuf gate_w, gate_bias;
+  Fp8LinearFB sh_w1, sh_w2, sh_w3;
+
+  // Lazy-packed XDNA 2 K128_VSW INT8 weights for strix-fullbox prefill (M >= 512)
+  NpuPackedLinearFB npu_wo_b;
+  NpuPackedLinearFB npu_wq_b;
+  NpuPackedLinearFB npu_sh_w13; // stacked [sh_w1 (2304), sh_w3 (2304), zero-pad (512)] -> N=5120, K=5120
+  NpuPackedLinearFB npu_sh_w2;  // [5120, 2304]
+};
+
+// Packed 5-layer lookahead router window (N=2048, K=5120) for 32-core AIE2P i8_dec8_2048x5120.xdna!
+struct NpuRouterWindowFB {
+  int start_layer = -1; // covers layers [start_layer .. start_layer + n_layers - 1]
+  int n_layers = 0;     // up to 5 (5 * 384 = 1920 <= 2048)
+  FbBuf w_i8;           // [2048 * 5120] packed dec8 INT8 in pool_shared_host_
+  std::vector<float> w_sc;   // [2048] per-row INT8 scale
+  std::vector<float> bias;   // [2048] router gate_bias copied to host for instant CPU top-K!
+  bool valid() const { return w_i8.valid(); }
+};
+
+struct DSparkWeightsFB {
+  bool loaded = false;
+  Fp8LinearFB main_proj;
+  FbBuf main_norm;
+  LayerWeightsFB layers[Config::NUM_DRAFT_LAYERS];
+  FbBuf final_norm, markov_embed, markov_head, conf_proj;
+};
+
+class ModelWeightsFB {
+ public:
+  ModelWeightsFB() = default;
+  ~ModelWeightsFB();
+  ModelWeightsFB(const ModelWeightsFB&) = delete;
+  ModelWeightsFB& operator=(const ModelWeightsFB&) = delete;
+
+  void load(IreeFullBox& fb, const CheckpointIndex& ckpt, int layer_start, int layer_end,
+            bool load_head, bool load_dspark, bool build_npu_routers);
+  void ensure_npu_prefill_layer(int l);
+  void free_all();
+
+  void read_embed_rows(const int32_t* tokens, int n, uint16_t* dst_host_bf16) const;
+
+  const LayerWeightsFB& layer(int l) const { return layers_[l]; }
+  LayerWeightsFB& layer_mut(int l) { return layers_[l]; }
+  const DSparkWeightsFB& dspark() const { return dspark_; }
+  const NpuRouterWindowFB* npu_router_window(int start_l) const;
+
+  const FbBuf& final_norm() const { return final_norm_; }
+  const FbBuf& head_weight() const { return head_weight_; }
+  size_t resident_bytes() const { return resident_bytes_; }
+
+ private:
+  FbBuf alloc_and_load(const CheckpointIndex& ckpt, const std::string& name, bool optional = false);
+  FbBuf alloc_and_load_f32_as_bf16(const CheckpointIndex& ckpt, const std::string& name);
+  Fp8LinearFB load_fp8(const CheckpointIndex& ckpt, const std::string& prefix, int N, int K, bool optional = false);
+  void load_layer(const CheckpointIndex& ckpt, LayerWeightsFB& lw, const std::string& prefix,
+                  int layer_id, bool is_draft);
+  void build_npu_router_windows();
+
+  IreeFullBox* fb_ = nullptr;
+  LayerWeightsFB layers_[Config::NUM_LAYERS];
+  DSparkWeightsFB dspark_;
+  FbBuf final_norm_, head_weight_;
+
+  // Stride-1 overlapping 5-layer NPU router windows covering EVERY layer 1..39 (~390 MiB total!)
+  std::vector<NpuRouterWindowFB> router_wins_;
+
+  int embed_fd_ = -1;
+  uint64_t embed_off_ = 0;
+
+  std::vector<FbBuf> owned_bufs_;
+  size_t resident_bytes_ = 0;
+};
+
+}  // namespace dsv41

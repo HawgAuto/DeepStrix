@@ -1,0 +1,453 @@
+#pragma once
+#include "iree_fullbox.hpp"
+#include <cstdint>
+
+namespace dsv41 {
+
+// Wave 34A (Blueprint A): 64-byte flat tile descriptor & 16-byte gather span for Grouped Prefill MXFP4 WMMA!
+struct alignas(64) GroupedMoeTileDesc {
+  uint64_t w1_code_off;
+  uint64_t w1_scale_off;
+  uint64_t w3_code_off;
+  uint64_t w3_scale_off;
+  uint32_t row_idx_off;
+  uint32_t mid_row_base;
+  uint32_t m_valid;
+  uint32_t n_tile_idx;
+  uint32_t pal32;
+  uint32_t flags;       // bit0=direct_x, bit1=nt_w, bit2=half_m(BM=32)
+  uint32_t exp_m_tiles;
+  uint32_t reserved;
+};
+static_assert(sizeof(GroupedMoeTileDesc) == 64, "GroupedMoeTileDesc must be 64B");
+
+struct alignas(16) GroupedGatherSpan {
+  uint32_t ridx_off;
+  uint32_t dst_row;
+  uint32_t count;
+  uint32_t pad;
+};
+static_assert(sizeof(GroupedGatherSpan) == 16, "GroupedGatherSpan must be 16B");
+
+// Pure zero-HIP / zero-ROCm / zero-XRT GPU+NPU kernel registry backed by libiree.so (.hsaco + .xdna)!
+class FullBoxKernels {
+ public:
+  void init(IreeFullBox& fb, const std::string& build_dir);
+  void free_all();
+
+  // MXFP4 routed expert kernels (pal32 != 0 -> GPU-native lossless 2-bit E8M0 scales!)
+  void mxfp4_gemv(const FbBuf& y, size_t y_off, const FbBuf& x, size_t x_off,
+                  const FbBuf& w_code, size_t wc_off, const FbBuf& w_scale, size_t ws_off,
+                  int T, int N, int K, bool out_bf16, bool accum_y, float row_scale, uint32_t pal32 = 0u);
+  void mxfp4_batch_w1w3_off(const FbBuf& gate_batch, const FbBuf& up_batch,
+                            const FbBuf& x_bf16, const FbBuf& cache_buf, const FbBuf& desc_buf,
+                            int count, int N, int K);
+  void mxfp4_batch_w1w3_swiglu_aq_off(const FbBuf& mid_batch, const FbBuf& x_bf16,
+                                      const FbBuf& cache_buf, const FbBuf& desc_buf,
+                                      int count, int N, int K, float limit, size_t desc_off = 0);
+  void mxfp4_batch_w2_accum_t1_off(const FbBuf& y_acc, const FbBuf& mid_batch,
+                                   const FbBuf& cache_buf, const FbBuf& desc_buf,
+                                   int count, int N, int K, size_t desc_off = 0);
+  void mxfp4_batch_w2_accum_multi_off(const FbBuf& y_acc, const FbBuf& mid_batch,
+                                      const FbBuf& cache_buf, const FbBuf& desc_buf,
+                                      int T, int count, int N, int K, size_t desc_off = 0);
+  void mxfp4_batch_dedup4_w1w3_swiglu_aq_off(const FbBuf& mid_batch, const FbBuf& x_bf16,
+                                             const FbBuf& cache_buf, const FbBuf& desc_buf,
+                                             size_t desc_off, int count, int N, int K, float limit,
+                                             int max_grid_y = 0, int max_t = 5);
+  void mxfp4_batch_dedup4_w2_accum_off(const FbBuf& y_acc, const FbBuf& mid_batch,
+                                       const FbBuf& cache_buf, const FbBuf& desc_buf,
+                                       size_t desc_off, int T, int count, int N, int K);
+  // Wave 21B: Batched Prefill 16-bit-Token-Index VOPD for up to 32 tiny (nt=1..3) experts!
+  void mxfp4_batch_pf3_w1w3_swiglu_aq_off(const FbBuf& mid_batch, const FbBuf& x_bf16,
+                                          const FbBuf& cache_buf, const FbBuf& desc_buf,
+                                          size_t desc_off, int count, int N, int K, float limit);
+  void mxfp4_batch_pf3_w2_accum_off(const FbBuf& y_acc, const FbBuf& mid_batch,
+                                    const FbBuf& cache_buf, const FbBuf& desc_buf,
+                                    size_t desc_off, int count, int N, int K);
+  void dspark_build_dedup4_desc(const FbBuf& desc_buf, size_t desc_off,
+                                const FbBuf& topk_idx, const FbBuf& topk_w,
+                                const FbBuf& slab_meta, int dl, int B, int top_k, int n_exp);
+  void mxfp4_w2_scatter(const FbBuf& y_acc, const FbBuf& mid_bf16,
+                        const FbBuf& w_code, size_t wc_off, const FbBuf& w_scale, size_t ws_off,
+                        int nt, const int32_t* tok_ids, const float* rweights, int N, int K,
+                        uint32_t pal32 = 0u);
+  void swiglu_actquant_bf16(const FbBuf& mid, size_t mid_off, const FbBuf& gate, size_t g_off,
+                            const FbBuf& up, size_t u_off, int rows, int N, float limit);
+  void mxfp4_wmma_gemm(const FbBuf& y, size_t y_off, const FbBuf& x, size_t x_off,
+                       const FbBuf& w_code, size_t wc_off, const FbBuf& w_scale, size_t ws_off,
+                       int M, int N, int K, bool out_bf16, bool accum_y, uint32_t pal32 = 0u);
+  void mxfp4_wmma_gather_w1w3_swiglu_aq(const FbBuf& mid_bf16, const FbBuf& x_bf16,
+                                        const FbBuf& w1_code, size_t w1c_off, const FbBuf& w1_scale, size_t w1s_off,
+                                        const FbBuf& w3_code, size_t w3c_off, const FbBuf& w3_scale, size_t w3s_off,
+                                        const FbBuf& row_idxs, size_t idxs_off,
+                                        int M, int N, int K, float limit, uint32_t pal32 = 0u,
+                                        bool direct_x = false);
+  void mxfp4_wmma_w2_scatter_add(const FbBuf& y_acc, const FbBuf& x,
+                                 const FbBuf& w_code, size_t wc_off, const FbBuf& w_scale, size_t ws_off,
+                                 const FbBuf& row_idxs, size_t idxs_off, const FbBuf& route_wts, size_t wts_off,
+                                 int M, int N, int K, uint32_t pal32 = 0u);
+  // Wave 34A (Blueprint A): Multi-Expert Grouped Prefill MXFP4 WMMA (1 launch for up to 32 experts!)
+  void gather_rows_grouped_bf16(const FbBuf& dst, const FbBuf& src, const FbBuf& row_idxs,
+                                const FbBuf& spans, size_t spans_off, int total_rows, int n_spans, int D);
+  void mxfp4_grouped_w1w3_swiglu_aq(const FbBuf& mid_bf16, const FbBuf& x_bf16, const FbBuf& xgath_bf16,
+                                    const FbBuf& wbuf, const FbBuf& row_idxs,
+                                    const FbBuf& tiles, size_t tiles_off, int n_tiles,
+                                    int N, int K, float limit, bool is_tail);
+  void mxfp4_grouped_w2_scatter(const FbBuf& y_acc, const FbBuf& mid_bf16, const FbBuf& wbuf,
+                                const FbBuf& row_idxs, const FbBuf& route_wts,
+                                const FbBuf& tiles, size_t tiles_off, int n_tiles,
+                                int N, int K, bool is_tail);
+
+  // FP8 resident linear kernels
+  void fp8_gemv(const FbBuf& y, size_t y_off, const FbBuf& x, size_t x_off,
+                const FbBuf& w_code, const FbBuf& w_scale,
+                int T, int N, int K, bool out_bf16, bool accum_y);
+  void fp8_dual_gemv(const FbBuf& y0, const FbBuf& y1, const FbBuf& x,
+                     const FbBuf& w0_c, const FbBuf& w0_s, const FbBuf& w1_c, const FbBuf& w1_s,
+                     int T, int N, int K);
+  void fp8_dual_swiglu_aq(const FbBuf& mid, const FbBuf& x,
+                          const FbBuf& w1_c, const FbBuf& w1_s, const FbBuf& w3_c, const FbBuf& w3_s,
+                          int T, int N, int K, float limit);
+  void fp8_dual_asym_gemv(const FbBuf& y0, const FbBuf& y1, const FbBuf& x,
+                          const FbBuf& w0_c, const FbBuf& w0_s, const FbBuf& w1_c, const FbBuf& w1_s,
+                          int T, int N0, int N1, int K);
+  void fp8_grouped_wo_a(const FbBuf& y, const FbBuf& o, const FbBuf& w_c, const FbBuf& w_s,
+                        int T, int groups, int out_per_group, int in_per_group,
+                        int x_stride = 0, int y_stride = 0, size_t y_off = 0);
+  void fp8_grouped_wo_a_aq(const FbBuf& y, const FbBuf& o, const FbBuf& w_c, const FbBuf& w_s,
+                           int T, int groups, int out_per_group, int in_per_group);
+  void fp8_wmma_gemm(const FbBuf& y, size_t y_off, const FbBuf& x, size_t x_off,
+                     const FbBuf& w_code, const FbBuf& w_scale,
+                     int M, int N, int K, bool out_bf16, bool accum_y,
+                     int x_stride = 0, int y_stride = 0);
+  void fp8_wmma_w1w3_swiglu_aq(const FbBuf& mid, const FbBuf& x,
+                               const FbBuf& w1_c, const FbBuf& w1_s,
+                               const FbBuf& w3_c, const FbBuf& w3_s,
+                               int M, int N, int K, float lim);
+  void act_quant_fp8_inplace(const FbBuf& x, size_t x_off, int rows, int K);
+
+  // Core DeepSeek-V4.1 ops
+  void bf16_linear(const FbBuf& y, size_t y_off, const FbBuf& x, size_t x_off,
+                   const FbBuf& w, size_t w_off, int T, int N, int K, bool out_bf16);
+  void mhc_mixes(const FbBuf& pre_out, const FbBuf& post_out, const FbBuf& comb_out,
+                 const FbBuf& part_mix, const FbBuf& part_ss,
+                 const FbBuf& x, const FbBuf& hc_fn, const FbBuf& hc_scale, const FbBuf& hc_base,
+                 int T, int D, float rms_eps, float hc_eps, int sinkhorn_iters);
+  void mhc_pre_rmsnorm(const FbBuf& out, const FbBuf& x, size_t x_off,
+                       const FbBuf& pre_mix, size_t pm_off, const FbBuf& norm_w,
+                       int T, int D, float rms_eps);
+  void mhc_pre_rmsnorm_aq(const FbBuf& out, const FbBuf& x, size_t x_off,
+                          const FbBuf& pre_mix, size_t pm_off, const FbBuf& norm_w,
+                          int T, int D, float rms_eps);
+  void mhc_post(const FbBuf& out, const FbBuf& sub, const FbBuf& res,
+                const FbBuf& post, const FbBuf& comb, int T, int D);
+  void mhc_post_f32(const FbBuf& out, const FbBuf& sub_f32, const FbBuf& res,
+                    const FbBuf& post, const FbBuf& comb, int T, int D);
+  void mhc_post_mixes_nt(const FbBuf& out_h, const FbBuf& pre_out, const FbBuf& post_out, const FbBuf& comb_out,
+                         const FbBuf& part_mix, const FbBuf& part_ss,
+                         const FbBuf& sub, const FbBuf& res, const FbBuf& cur_post, const FbBuf& cur_comb,
+                         const FbBuf& hc_fn, const FbBuf& hc_scale, const FbBuf& hc_base,
+                         int T, int D, float rms_eps, float hc_eps, int sinkhorn_iters,
+                         bool sub_is_f32 = false);
+  // Wave 18D: Split proj-only + fused Sinkhorn-Pre-RMSNorm (-120 GPU launches & barriers/pass!)
+  void mhc_mixes_part_only(const FbBuf& part_mix, const FbBuf& part_ss,
+                           const FbBuf& x, const FbBuf& hc_fn, int T, int D);
+  void mhc_post_proj_only_nt(const FbBuf& out_h, const FbBuf& part_mix, const FbBuf& part_ss,
+                             const FbBuf& sub, const FbBuf& res, const FbBuf& cur_post, const FbBuf& cur_comb,
+                             const FbBuf& hc_fn, int T, int D, bool sub_is_f32 = false);
+  void mhc_sinkhorn_pre_rmsnorm_aq(const FbBuf& out_aq,
+                                   const FbBuf& pre_out, const FbBuf& post_out, const FbBuf& comb_out,
+                                   const FbBuf& x_h, const FbBuf& pre_in, const FbBuf& norm_w,
+                                   const FbBuf& part_mix, const FbBuf& part_ss,
+                                   const FbBuf& hc_scale, const FbBuf& hc_base,
+                                   int n_sk, int T, int D, float rms_eps, float hc_eps, int sinkhorn_iters);
+  void mhc_sinkhorn_pre_rmsnorm_dual(const FbBuf& out_aq, const FbBuf& out_bf16,
+                                     const FbBuf& pre_out, const FbBuf& post_out, const FbBuf& comb_out,
+                                     const FbBuf& x_h, const FbBuf& pre_in, const FbBuf& norm_w,
+                                     const FbBuf& part_mix, const FbBuf& part_ss,
+                                     const FbBuf& hc_scale, const FbBuf& hc_base,
+                                     int n_sk, int T, int D, float rms_eps, float hc_eps, int sinkhorn_iters);
+  void rmsnorm(const FbBuf& out, const FbBuf& x, const FbBuf& w, int T, int D, float eps);
+  void rmsnorm_aq(const FbBuf& out, const FbBuf& x, const FbBuf& w, int T, int D, float eps);
+  void rope_inplace(const FbBuf& x, const FbBuf& cos_tab, const FbBuf& sin_tab,
+                    int T, int H, int head_dim, int rope_dim, int start_pos, int pos_stride, bool inverse);
+  void rope_and_aq(const FbBuf& x, const FbBuf& cos_tab, const FbBuf& sin_tab,
+                   int T, int H, int head_dim, int rope_dim, int start_pos, int pos_stride, bool inverse,
+                   int row_stride = 0);
+  void rope_q_kv_write_win(const FbBuf& q, const FbBuf& kv, const FbBuf& win_ring,
+                           const FbBuf& cos_tab, const FbBuf& sin_tab,
+                           int T, int H, int head_dim, int rope_dim, int start_pos, int win_size,
+                           const FbBuf* pos_buf = nullptr, size_t pos_off = 0);
+  // Wave 18E: Fused KV-RMSNorm + Forward RoPE + FP8 AQ + Win-Ring Write (runs concurrently with wq_b!)
+  void kv_norm_rope_aq_write_win(const FbBuf& kv, const FbBuf& win_ring, const FbBuf& norm_w,
+                                 const FbBuf& cos_tab, const FbBuf& sin_tab,
+                                 int T, int head_dim, int rope_dim, int start_pos, int win_size, float eps,
+                                 const FbBuf* pos_buf = nullptr, size_t pos_off = 0);
+  // Wave 18E: Fused DSpark final tail (f32_to_bf16 + mhc_post + mhc_pre_only + rmsnorm in 1 launch!)
+  void dspark_final_mhc_rmsnorm(const FbBuf& out_rms, const FbBuf& out_pre,
+                                const FbBuf& sub_f32, const FbBuf& res_bf16,
+                                const FbBuf& post, const FbBuf& comb, const FbBuf& pre_mix,
+                                const FbBuf& norm_w, int T, int D, float rms_eps);
+  void swiglu_bf16(const FbBuf& mid, const FbBuf& gate, const FbBuf& up,
+                   int T, int N, float limit);
+  void f32_to_bf16(const FbBuf& dst, const FbBuf& src, size_t n);
+  void router_topk(const FbBuf& topk_idx, const FbBuf& topk_w, const FbBuf& rank_idx,
+                   const FbBuf& logits, const FbBuf& bias,
+                   int T, int E, int K, int n_rank, float route_scale);
+  void sparse_attn(const FbBuf& out, const FbBuf& q, const FbBuf& win_kv, int win_size, bool win_is_ring,
+                   const FbBuf* comp_kv, const FbBuf* comp_idxs, int n_comp_sel,
+                   const FbBuf& attn_sink, int T, int H, int D, int start_pos, float scale, int win_base_pos = 0);
+  void sparse_attn_rope_aq(const FbBuf& out, const FbBuf& q, const FbBuf& win_kv, int win_size, bool win_is_ring,
+                           const FbBuf* comp_kv, const FbBuf* comp_idxs, int n_comp_sel,
+                           const FbBuf& attn_sink, const FbBuf& cos_tab, const FbBuf& sin_tab,
+                           int T, int H, int D, int rope_dim, int start_pos, float scale, int win_base_pos = 0,
+                           const FbBuf* pos_buf = nullptr, size_t pos_off = 0);
+  void sparse_attn_mqa_wmma(const FbBuf& out, size_t out_off, const FbBuf& q, size_t q_off,
+                            const FbBuf& win_kv, int win_size, bool win_is_ring,
+                            const FbBuf* comp_kv, const FbBuf* comp_idxs, size_t cidx_off, int n_comp_sel,
+                            const FbBuf& attn_sink, int T, int H, int D, int start_pos, float scale,
+                            int win_base_pos = 0, int out_stride = 0,
+                            const FbBuf* cos_tab = nullptr, const FbBuf* sin_tab = nullptr, int rope_dim = 0,
+                            int q_stride = 0);
+  void copy_window_hist(const FbBuf& dst_whist, const FbBuf& win_ring, const FbBuf& cur_kv, size_t kv_off,
+                        int hist_len, int M, int D, int win_base_pos, int win_size);
+  void write_window_kv(const FbBuf& win_ring, const FbBuf& kv, size_t kv_off, int T, int D, int start_pos, int win_size);
+  void write_window_kv(const FbBuf& win_ring, const FbBuf& kv, int T, int D, int start_pos, int win_size) {
+    write_window_kv(win_ring, kv, 0, T, D, start_pos, win_size);
+  }
+  void gather_rows_bf16(const FbBuf& dst, const FbBuf& src, const FbBuf& idxs, size_t idxs_off, int n_rows, int D);
+  void scatter_add_weighted_f32(const FbBuf& dst, const FbBuf& src, const FbBuf& idxs, size_t idxs_off,
+                                const FbBuf& wts, size_t wts_off, int n_rows, int D);
+  void build_head_6bit(const FbBuf& lo4, const FbBuf& hi2, const FbBuf& sc, const FbBuf& err,
+                       const FbBuf& head_w, int V, int D);
+  void head_certified_argmax_multi(const FbBuf& out_ids, const FbBuf& bounds, const FbBuf& cands,
+                                   const FbBuf& cnt, const FbBuf& x, const FbBuf& head_w,
+                                   const FbBuf& lo4, const FbBuf& hi2, const FbBuf& sc, const FbBuf& err,
+                                   int T, int V, int D);
+  void head_logits_6bit_multi(const FbBuf& out_logits, const FbBuf& xstats, const FbBuf& x,
+                              const FbBuf& lo4, const FbBuf& hi2, const FbBuf& sc, int T, int V, int D);
+  void head_logits_4bit_multi(const FbBuf& out_logits, const FbBuf& xstats, const FbBuf& x,
+                              const FbBuf& hi4, const FbBuf& sc, int T, int V, int D);
+  void fp4_act_quant_inplace(const FbBuf& x, int rows, int D, int block_size, bool e4m3_scale);
+  void pack_nvfp4_kv(const FbBuf& dst_kv, size_t dst_off, const FbBuf& src_bf16, int lat_count, int D);
+  void compressor_pool2(const FbBuf& out, size_t out_off, const FbBuf& kv0, size_t kv0_off,
+                        const FbBuf& kv1, size_t kv1_off, const FbBuf& sc0, size_t sc0_off,
+                        const FbBuf& sc1, size_t sc1_off, const FbBuf& norm_w, int n_groups, int D, float eps);
+  void compressor_pool2_batch(const FbBuf& out, size_t out_off,
+                              const FbBuf& kv, size_t kv_off, const FbBuf& sc, size_t sc_off,
+                              const FbBuf& carry_kv, const FbBuf& carry_sc, const FbBuf& norm_w,
+                              int n_pairs, bool has_carry, int D, float eps);
+  void hc_mean_strided(const FbBuf& out, size_t out_off, const FbBuf& h, size_t h_off, int T, int D, int ti_slot);
+  void indexer_scores(const FbBuf& scores, const FbBuf& q_idx, const FbBuf& k_cache,
+                      const FbBuf& weights, const FbBuf* cand_mask,
+                      int T, int comp_len, int start_pos, int cr, size_t cmask_off = 0);
+  void indexer_topk(const FbBuf& topk_idxs, const FbBuf& scores, int T, int comp_len, int K,
+                    size_t out_off = 0, int start_pos = 0, int cr = 0);
+  void select_candidate_blocks(const FbBuf& cand_mask, const FbBuf& scores,
+                               int T, int comp_len, int start_pos, int cr, int topk_blocks, int block_size,
+                               size_t cmask_off = 0);
+  void engram_gate(const FbBuf& x, const FbBuf& kv, const FbBuf& qw, const FbBuf& kw, int T, int D, float eps);
+  void hc_mean(const FbBuf& out, size_t out_off, const FbBuf& h, size_t h_off, int T, int D);
+  void argmax_f32(const FbBuf& out_id, size_t out_off, const FbBuf& logits, size_t log_off, int N);
+  void top2_f32(const FbBuf& out_id, const FbBuf& out_margin, const FbBuf& logits, size_t log_off, int N);
+  void dspark_attn(const FbBuf& out, const FbBuf& q, const FbBuf& win_ring, int win_size,
+                   const FbBuf& draft_kv, int block_size, const FbBuf& attn_sink,
+                   int H, int D, int start_pos, float scale);
+  void dspark_attn_rope_aq(const FbBuf& out, const FbBuf& q, const FbBuf& win_ring, int win_size,
+                           const FbBuf& draft_kv, int block_size, const FbBuf& attn_sink,
+                           const FbBuf& cos_tab, const FbBuf& sin_tab,
+                           int H, int D, int rope_dim, int start_pos, float scale,
+                           const FbBuf* pos_buf = nullptr, size_t pos_off = 0);
+  void add_f32_inplace(const FbBuf& dst, size_t dst_off, const FbBuf& src, size_t src_off, int N);
+  void dspark_conf(const FbBuf& out_conf, size_t out_off, const FbBuf& conf_proj,
+                   const FbBuf& x, size_t x_off, const FbBuf& markov_emb, size_t m_off, int D, int R);
+  void dspark_markov_add_step(const FbBuf& mtp_logits, const FbBuf& markov_embed,
+                              const FbBuf& markov_head, const FbBuf& out_toks,
+                              int step, int init_tok, int V, int R);
+  void dspark_pick_conf_step(const FbBuf& out_toks, const FbBuf& out_margins, const FbBuf& out_confs,
+                             const FbBuf& mtp_logits, const FbBuf& conf_proj,
+                             const FbBuf& x_bf16, const FbBuf& markov_embed,
+                             int step, int init_tok, int V, int D, int R);
+  void split_gu_f32(const FbBuf& g_dst, size_t g_off, const FbBuf& u_dst, size_t u_off,
+                    const FbBuf& gu_src, int M, int INTER);
+  void mhc_pre_only(const FbBuf& out, const FbBuf& h, const FbBuf& pre_mix, int T, int D);
+  void build_markov_q4(const FbBuf& w_q4, const FbBuf& w_sc, const FbBuf& markov_head, int V, int R);
+  void dspark_markov_q4_add_step(const FbBuf& mtp_logits, const FbBuf& markov_embed,
+                                 const FbBuf& w_q4, const FbBuf& w_sc, const FbBuf& out_toks,
+                                 const FbBuf& part_top2,
+                                 int step, int init_tok, int V, int R);
+  void dspark_pick_conf_fast(const FbBuf& out_toks, const FbBuf& out_margins, const FbBuf& out_confs,
+                             const FbBuf& part_top2, const FbBuf& conf_proj,
+                             const FbBuf& x_bf16, const FbBuf& markov_embed,
+                             int step, int init_tok, int V, int D, int R);
+
+  // Zero-copy GPU <-> XDNA 2 NPU tile packers & unpackers
+  uint64_t npu_pack_x_k128_sig(const FbBuf& dst_x, const FbBuf& out_x_sc,
+                               const FbBuf& x_bf16, size_t x_off,
+                               int M_actual, int N_pad, int K, bool use_ret_x);
+  uint64_t npu_unpack_y_k128_wait(const FbBuf& out, size_t out_off,
+                                  const FbBuf& y_i16, const FbBuf& x_sc, const FbBuf& w_sc,
+                                  int M_actual, int N_actual, int N_pad, int sh_out,
+                                  bool out_bf16, bool accum_f32, uint64_t npu_wait_val);
+  uint64_t npu_pack_x_dec8_sig(const FbBuf& dst_x, const FbBuf& out_x_sc,
+                               const FbBuf& x_bf16, int T, int K);
+
+  // Direct access to loaded 32-core AIE2P .xdna kernels
+  const FbKernel& npu_wo_b() const { return k_npu_wo_b_; }
+  const FbKernel& npu_wq_b() const { return k_npu_wq_b_; }
+  const FbKernel& npu_sh_w13() const { return k_npu_sh_w13_; }
+  const FbKernel& npu_sh_w2() const { return k_npu_sh_w2_; }
+  const FbKernel& npu_dec_router5() const { return k_npu_dec_router5_; }
+
+ private:
+  IreeFullBox* fb_ = nullptr;
+  FbBuf dummy_buf_;  // 256 KiB dummy buffer for optional nullptr bindings!
+  FbBuf splitk_buf_; // 3.01 MiB MALL-resident 4-way Split-K Flash-Decoding workspace!
+
+  // MXFP4 kernels
+  FbKernel k_mx_gemv_[8][2][2]; // [T-1][out_bf16][accum]
+  FbKernel k_mx_batch_w1w3_;
+  FbKernel k_mx_batch_w1w3_swiglu_aq_;
+  FbKernel k_mx_batch_w2_t1_;
+  FbKernel k_mx_batch_w2_k2304_8l_t1_;
+  FbKernel k_mx_batch_w2_multi_;
+  FbKernel k_mx_batch_dedup3_w1w3_;
+  FbKernel k_mx_batch_dedup3_w2_;
+  FbKernel k_mx_batch_dedup3_w2_k2304_8l_;
+  FbKernel k_mx_batch_dedup4_w1w3_;
+  FbKernel k_mx_batch_dedup4_w2_;
+  FbKernel k_mx_batch_dedup4_w2_k2304_8l_;
+  FbKernel k_mx_batch_pf3_w1w3_;
+  FbKernel k_mx_batch_pf3_w2_;
+  FbKernel k_dspark_build_desc_;
+  FbKernel k_mx_w2_scatter_[7]; // [nt - 2] for nt = 2..8
+  FbKernel k_swiglu_aq_;
+  FbKernel k_mx_wmma_[2][2];
+  FbKernel k_mx_wmma_w1w3_32_;
+  FbKernel k_mx_wmma_w1w3_64_;
+  FbKernel k_mx_wmma_w1w3_128_;
+  FbKernel k_mx_wmma_w2_32_;
+  FbKernel k_mx_wmma_w2_64_;
+  FbKernel k_mx_wmma_w2_scatter_;
+  FbKernel k_gather_grouped_;
+  FbKernel k_mx_grp_w1w3_128_;
+  FbKernel k_mx_grp_w1w3_tail_;
+  FbKernel k_mx_grp_w2_256_;
+  FbKernel k_mx_grp_w2_tail_;
+
+  // FP8 kernels
+  FbKernel k_fp8_gemv_[8][2][2];
+  FbKernel k_fp8_gemv_4r_[6][2]; // [T-1][out_bf16] (Wave 10B: 4-row/wave dual-simultaneous!)
+  FbKernel k_fp8_k1280_hw16_[6];
+  FbKernel k_fp8_k2304_hw16_f32_[6]; // Wave 18C-1: zero-tail 16-lane/row sh_w2 (K=2304 -> FP32)
+  FbKernel k_fp8_dual_[8];
+  FbKernel k_fp8_dual_swi_aq_[6];
+  FbKernel k_fp8_dual_asym_[8];
+  FbKernel k_fp8_woa_[8];
+  FbKernel k_fp8_woa_aq_[8];
+  FbKernel k_fp8_woa_wmma_;
+  FbKernel k_fp8_woa_wmma_64x128_;
+  FbKernel k_fp8_woa_wmma_128_;
+  FbKernel k_fp8_wmma_[2][2];
+  FbKernel k_fp8_wmma_64x128_[2];
+  FbKernel k_fp8_wmma_w1w3_swi_aq_;
+  FbKernel k_fp8_wmma_w1w3_swi_aq_128_;
+  FbKernel k_act_q_fp8_;
+
+  // Core ops kernels
+  FbKernel k_bf16_lin_[2];
+  FbKernel k_bf16_wmma_[2];     // Prefill BF16 WMMA GEMM (64x32x64, small N=32)
+  FbKernel k_bf16_wmma_128_[2]; // Wave 31A: 128x128x64 zero-bank-conflict BF16 WMMA (-117 GiB DRAM!)
+  FbKernel k_bf16_mt_[8][2]; // ERNIE v28 cyclic-stagger NT multi-token [T-1][out_bf16]
+  FbKernel k_mhc_part_;
+  FbKernel k_mhc_prefill_;    // Prefill 16-tok tiled mHC mixes (kills 1.29 TB hc_fn traffic!)
+  FbKernel k_mhc_sink_;
+  FbKernel k_mhc_pre_rms_;
+  FbKernel k_mhc_pre_rms_aq_;
+  FbKernel k_mhc_post_;
+  FbKernel k_mhc_post_f32_;
+  FbKernel k_mhc_post_proj_nt_;
+  FbKernel k_mhc_post_proj_nt_f32_;
+  FbKernel k_mhc_post_pf_nt_bf16_;
+  FbKernel k_mhc_post_pf_nt_f32_;
+  FbKernel k_mhc_post_proj_nt_mt_[5];     // T=2..6
+  FbKernel k_mhc_post_proj_nt_f32_mt_[5]; // T=2..6
+  FbKernel k_mhc_sink_pre_rms_aq_;
+  FbKernel k_mhc_sink_pre_rms_dual_;
+  FbKernel k_rmsnorm_;
+  FbKernel k_rmsnorm_aq_;
+  FbKernel k_rope_;
+  FbKernel k_rope_aq_;
+  FbKernel k_rope_q_kv_win_;
+  FbKernel k_kv_norm_rope_aq_win_;
+  FbKernel k_dspark_final_mhc_rms_;
+  FbKernel k_swiglu_;
+  FbKernel k_f32_to_bf16_;
+  FbKernel k_router_topk_;
+  FbKernel k_sparse_attn_;
+  FbKernel k_sparse_attn_rope_aq_;
+  FbKernel k_sparse_attn_splitk_part_;
+  FbKernel k_sparse_attn_splitk_wmma_;
+  FbKernel k_sparse_attn_splitk_red_;
+  FbKernel k_sparse_attn_splitk_red_s4_;
+  FbKernel k_sparse_attn_splitk_red_s8_;
+  FbKernel k_sparse_attn_wmma_;
+  FbKernel k_copy_win_hist_;
+  FbKernel k_write_win_kv_;
+  FbKernel k_gather_rows_;
+  FbKernel k_scatter_add_;
+  FbKernel k_build_h6_;
+  FbKernel k_h6_prep_m_;
+  FbKernel k_h6_screen_m_[2]; // [0]=screen, [1]=logits_only
+  FbKernel k_h4_logits_m_;
+  FbKernel k_h4_logits_t_[5];
+  FbKernel k_h4_screen_t1_;
+  FbKernel k_h4_screen_m_;
+  FbKernel k_h4_filt_m_;
+  FbKernel k_h4_ref_part_;
+  FbKernel k_h4_ref_filt_;
+  FbKernel k_h6_red_m_;
+  FbKernel k_h6_filt_m_;
+  FbKernel k_h6_ver_m_;
+  FbKernel k_h6_ver_part_;
+  FbKernel k_h6_ver_fin_;
+  FbKernel k_fp4_aq_;
+  FbKernel k_fp4_aq_32_;
+  FbKernel k_pack_nvfp4_kv_;
+  FbKernel k_comp_pool2_;
+  FbKernel k_comp_pool2_batch_;
+  FbKernel k_hc_mean_strided_;
+  FbKernel k_idx_scores_;
+  FbKernel k_idx_scores_wmma_;
+  FbKernel k_idx_topk_;
+  FbKernel k_idx_topk_causal_;
+  FbKernel k_cand_blks_;
+  FbKernel k_engram_gate_;
+  FbKernel k_hc_mean_;
+  FbKernel k_argmax_;
+  FbKernel k_top2_;
+  FbKernel k_dspark_attn_;
+  FbKernel k_dspark_attn_rope_aq_;
+  FbKernel k_add_f32_;
+  FbKernel k_dspark_conf_;
+  FbKernel k_dspark_markov_add_;
+  FbKernel k_dspark_pick_conf_;
+  FbKernel k_split_gu_;
+  FbKernel k_mhc_pre_only_;
+  FbKernel k_build_mkv_q4_;
+  FbKernel k_dspark_mkv_q4_add_;
+  FbKernel k_dspark_pick_conf_fast_;
+  FbKernel k_npu_pack_k128_;
+  FbKernel k_npu_unpack_k128_[3]; // 0=bf16, 1=f32_set, 2=f32_accum
+  FbKernel k_npu_pack_dec8_;
+
+  // 32-core AIE2P XDNA 2 NPU kernels (compiled by loom-compile!)
+  FbKernel k_npu_wo_b_;
+  FbKernel k_npu_wq_b_;
+  FbKernel k_npu_sh_w13_;
+  FbKernel k_npu_sh_w2_;
+  FbKernel k_npu_dec_router5_;
+};
+
+}  // namespace dsv41

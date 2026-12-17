@@ -1,0 +1,65 @@
+low.func.def @probe_read_b128(
+  %kernarg_ptr: reg<amdgpu.sgpr x2>,
+  %wg_x: reg<amdgpu.sgpr>,
+  %tid_x: reg<amdgpu.vgpr>
+) attributes {
+  workgroup_size = [256, 1, 1],
+  kernarg_size = 24
+} {
+  %s_0 = s_mov_b32 0
+  %s_1 = s_mov_b32 1
+  %s_4 = s_mov_b32 4
+  %s_8 = s_mov_b32 8
+  %s_2048 = s_mov_b32 2048
+  %src_base = s_load_b64 %kernarg_ptr {offset = 0}
+  %out_base = s_load_b64 %kernarg_ptr {offset = 8}
+  %n_iters_per_wg = s_load_b32 %kernarg_ptr {offset = 16}
+  s_waitcnt_lgkmcnt 0
+
+  // Each WG reads n_iters_per_wg * 16384 bytes (256 threads * 64B = 16384B per iter)
+  // Using 32-bit offset per thread within WG slice; advance src_base by wg_x * n_iters * 16384
+  %wg_bytes_lo = s_mul_i32 %wg_x, %n_iters_per_wg
+  %wg_bytes_lo2 = s_lshl_b32 %wg_bytes_lo, 14
+  %wg_bytes_hi = s_lshr_b32 %wg_bytes_lo, 18
+  %src_lo = slice %src_base[0] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %src_hi = slice %src_base[1] : reg<amdgpu.sgpr x2> -> reg<amdgpu.sgpr>
+  %b_lo = s_add_u32 %src_lo, %wg_bytes_lo2
+  %b_hi = s_addc_u32 %src_hi, %wg_bytes_hi
+  %base = concat %b_lo, %b_hi : (reg<amdgpu.sgpr>, reg<amdgpu.sgpr>) -> reg<amdgpu.sgpr x2>
+
+  %tid_x16 = v_lshlrev_b32_src0_inline %tid_x, 4
+  %z = v_mov_b32 0
+  %s_16384 = s_mov_b32 16384
+  low.br ^loop(%s_0: reg<amdgpu.sgpr>, %s_0: reg<amdgpu.sgpr>, %z: reg<amdgpu.vgpr>)
+^loop(%i: reg<amdgpu.sgpr>, %off_s: reg<amdgpu.sgpr>, %acc: reg<amdgpu.vgpr>):
+  %cond = s_cmp_lt_u32 %i, %n_iters_per_wg
+  low.cond_br %cond, ^body, ^done : reg<amdgpu.scc>
+^body:
+  %off_v = v_mov_b32_copy %off_s
+  %p0 = v_add_u32 %off_v, %tid_x16
+  low.schedule.phase
+  %v0 = global_load_b128_saddr %p0, %base {offset = 0, slc = 1, dlc = 1}
+  %v1 = global_load_b128_saddr %p0, %base {offset = 4096, slc = 1, dlc = 1}
+  %v2 = global_load_b128_saddr %p0, %base {offset = 8192, slc = 1, dlc = 1}
+  %v3 = global_load_b128_saddr %p0, %base {offset = 12288, slc = 1, dlc = 1}
+  low.schedule.phase
+  %a0 = slice %v0[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %a1 = slice %v1[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %a2 = slice %v2[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %a3 = slice %v3[0] : reg<amdgpu.vgpr x4> -> reg<amdgpu.vgpr>
+  %t0 = v_xor_b32 %a0, %a1
+  %t1 = v_xor_b32 %a2, %a3
+  %t2 = v_xor_b32 %t0, %t1
+  %acc_n = v_xor_b32 %acc, %t2
+  %i_n = s_add_u32 %i, %s_1
+  %off_n = s_add_u32 %off_s, %s_16384
+  low.br ^loop(%i_n: reg<amdgpu.sgpr>, %off_n: reg<amdgpu.sgpr>, %acc_n: reg<amdgpu.vgpr>)
+^done:
+  %is0 = v_cmp_eq_u32_src0_inline 0, %tid_x
+  %save = s_and_saveexec_b32 %is0
+  %wg_x4 = s_lshl_b32 %wg_x, 2
+  %o_v = v_mov_b32_copy %wg_x4
+  global_store_b32_saddr %o_v, %acc, %out_base
+  s_mov_b32_exec %save
+  s_endpgm
+}

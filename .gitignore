@@ -1,0 +1,27 @@
+# Build outputs & binaries
+build/
+*.co
+*.hsaco
+*.o
+*.so
+*.syms
+*.bin
+*.elf
+
+# Model weights, packed experts & KV caches
+*.safetensors
+*.gguf
+*.pt
+*.pth
+hot_experts*.bin
+kv_cache/
+dsv41-packed/
+
+# Python / OS / IDE
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+*.log
+*.err
+*.out

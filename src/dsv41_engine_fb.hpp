@@ -1,0 +1,387 @@
+#pragma once
+#include "dsv41_config.hpp"
+#include "dsv41_kernels_iree.hpp"
+#include "dsv41_weights_fb.hpp"
+#include "engram.hpp"
+#include "expert_cache.hpp"
+#include "iree_fullbox.hpp"
+#include "prefix_ring.hpp"
+#include "safetensors.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace dsv41 {
+
+// Halogen 5.2 Online Empirical spec_cost Calibrator (16-bin confidence -> P(accept) + fast EWMA verify cost!)
+struct DynamicVerifyModelFB {
+  double s00 = 2.0, s01 = 4.0, s11 = 12.0;
+  double y0 = 0.16, y1 = 0.36;
+  double decay = 0.88; // fast adaptation from cold Turn 1 -> warm Turn 2!
+  double t_draft_blocks_s = 0.004;
+  double t_draft_tok_s = 0.0002;
+  static constexpr int kBins = 16;
+  double bin_hits[kBins] = {};
+  double bin_tot[kBins] = {};
+  double step_hits[5] = {};
+  double step_tot[5] = {};
+  bool inited = false;
+
+  // ERNIE 4096772 / SO4 27400cf 4-bucket AdaptiveSpecController ({K,3,2,1,0} ladder + periodic re-probe!)
+  double calibrated_m1_ms[4] = {};
+  double ema_spec_ms_per_tok = 0.0;
+  double ema_acc = 1.5;
+  int adapt_steps = 0;
+  int zero_cooldown = 0;
+  int probe_rem = 0;
+
+  static int context_bucket(int pos) {
+    if (pos < 1024) return 0;
+    if (pos < 4096) return 1;
+    if (pos < 16384) return 2;
+    return 3;
+  }
+
+  void ensure_init();
+  static int conf_to_bin(float conf_logit);
+  void fit(double& a, double& s) const;
+  void observe_verify(int T, double elapsed_s);
+  void observe_draft(double blocks_s, double per_tok_s);
+  void observe_outcome(const std::vector<float>& confs, int n_drafted, int accepted);
+  void observe_step_rate(int cur_pos, bool used_sam, bool ran_dspark, int accepted, double step_ms);
+  int adaptive_k_cap(int cur_pos, int max_k);
+  int choose_n(const std::vector<float>& confs, const std::vector<float>& margins);
+};
+
+// ERNIE-5.5 Spec v27.0 + Wave 35B Graft (arXiv:2605.20104) Deep-SAM:
+// Zero-heap 128K-ring 3-gram + 4-gram reverse-chain suffix matcher with prefix-extension grafting!
+class SuffixDrafterFB {
+ public:
+  static constexpr uint32_t RING_CAP = 131072;
+  static constexpr uint32_t RING_MASK = RING_CAP - 1;
+  static constexpr uint32_t HT_CAP = 262144;
+  static constexpr uint32_t HT_MASK = HT_CAP - 1;
+  static constexpr int MAX_PROBES = 16;
+
+  SuffixDrafterFB()
+      : tokens_(RING_CAP, -1), prev4_(RING_CAP, -1), head4_(HT_CAP, -1),
+        prev3_(RING_CAP, -1), head3_(HT_CAP, -1) {}
+  void reset() {
+    std::fill(head4_.begin(), head4_.end(), -1);
+    std::fill(head3_.begin(), head3_.end(), -1);
+    len_ = 0;
+  }
+  void append(int32_t tok);
+  std::vector<int32_t> propose(int max_len, int* out_match_len = nullptr) const;
+  // Graft Regime 3: find verbatim suffix continuation matching the tail of (history + extra_prefix)!
+  std::vector<int32_t> propose_with_suffix(const int32_t* extra, int extra_len, int max_len,
+                                           int* out_match_len = nullptr) const;
+
+ private:
+  static inline uint32_t hash3(int32_t a, int32_t b, int32_t c) {
+    uint64_t h = (static_cast<uint64_t>(a) * 1000003ULL) ^
+                 (static_cast<uint64_t>(b) * 1000033ULL) ^
+                 (static_cast<uint64_t>(c) * 1000037ULL);
+    return static_cast<uint32_t>((h ^ (h >> 32)) & HT_MASK);
+  }
+  static inline uint32_t hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
+    uint64_t h = (static_cast<uint64_t>(a) * 1000003ULL) ^
+                 (static_cast<uint64_t>(b) * 1000033ULL) ^
+                 (static_cast<uint64_t>(c) * 1000037ULL) ^
+                 (static_cast<uint64_t>(d) * 1000039ULL);
+    return static_cast<uint32_t>((h ^ (h >> 32)) & HT_MASK);
+  }
+  std::vector<int32_t> tokens_;
+  std::vector<int32_t> prev4_;
+  std::vector<int32_t> head4_;
+  std::vector<int32_t> prev3_;
+  std::vector<int32_t> head3_;
+  int32_t len_ = 0;
+};
+
+// Wave 35B: Token Recycling (arXiv:2408.08696) <1 MB verified bigram/trigram transition table (100% TVD=0!)
+class RecycleTableFB {
+ public:
+  static constexpr uint32_t CAP = 65536;
+  static constexpr uint32_t MASK = CAP - 1;
+  struct Entry {
+    int32_t prev2 = -1;
+    int32_t prev1 = -1;
+    int32_t next_tok = -1;
+    uint16_t hits = 0;
+  };
+  RecycleTableFB() : tab_(CAP) {}
+  void reset() { for (auto& e : tab_) e = Entry{}; }
+  void record(int32_t prev2, int32_t prev1, int32_t next_tok) {
+    uint32_t h = hash2(prev2, prev1);
+    auto& e = tab_[h];
+    if (e.prev2 == prev2 && e.prev1 == prev1 && e.next_tok == next_tok) {
+      if (e.hits < 65000) e.hits++;
+    } else {
+      e.prev2 = prev2;
+      e.prev1 = prev1;
+      e.next_tok = next_tok;
+      e.hits = 1;
+    }
+  }
+  int32_t lookup(int32_t prev2, int32_t prev1, uint16_t min_hits = 2) const {
+    const auto& e = tab_[hash2(prev2, prev1)];
+    if (e.prev2 == prev2 && e.prev1 == prev1 && e.hits >= min_hits) return e.next_tok;
+    return -1;
+  }
+
+ private:
+  static inline uint32_t hash2(int32_t a, int32_t b) {
+    uint64_t h = (static_cast<uint64_t>(a) * 1000003ULL) ^ (static_cast<uint64_t>(b) * 1000033ULL);
+    return static_cast<uint32_t>((h ^ (h >> 32)) & MASK);
+  }
+  std::vector<Entry> tab_;
+};
+
+struct LeadRecallStats {
+  uint64_t hits[5] = {};
+  uint64_t total[5] = {};
+  uint64_t npu_dispatches = 0;
+};
+
+struct GenerateStatsFB {
+  int prompt_tokens = 0;
+  int generated_tokens = 0;
+  int forward_passes = 0;
+  double prefill_s = 0.0;
+  double decode_s = 0.0;
+  double avg_tokens_per_pass = 1.0;
+  CacheStats cache{};
+  LeadRecallStats npu_lead{};
+  uint64_t dspark_exp_hits = 0;
+  uint64_t dspark_exp_total = 0;
+  uint64_t total_verify_T = 0;
+  uint64_t total_accepted = 0;
+  uint64_t shed_events = 0;
+  uint64_t shed_tokens = 0;
+  int prefix_hit_tokens = 0;
+  double prof_front_ms = 0.0;
+  double prof_ffn_ms = 0.0;
+  double prof_head_ms = 0.0;
+  double prof_dspark_ms = 0.0;
+};
+
+class Dsv41EngineFB {
+ public:
+  struct Options {
+    std::string model_dir;
+    std::string build_dir = "./build";
+    std::string engram_meta_path;
+    std::vector<std::string> packed_dirs;
+    double cache_gib = 0.0;
+    double min_headroom_gib = 10.0;  // Safety RAM headroom (GiB); set 0 to disable clamping
+    size_t engram_cache_mib = 1024;  // O(1) BF16 Engram (PLE) LRU cache size in MiB (e.g. 1024 or 2048)
+    int max_seq_len = 8192;
+    int io_qd = 64;
+    bool enable_npu = true;
+    bool enable_npu_router = true;
+    bool enable_npu_prefill = false; // opt-in via --npu-prefill; NPU defaults to 5-layer router lookahead (400 MiB, 94 GiB cache!)
+    int npu_look_leads = 2; // prefetch l+1 .. l+npu_look_leads (1..5)
+    int npu_router_stride = 1; // 1 = fire 5-layer NPU router EVERY layer, 2 = even layers only
+    float npu_margin_d1 = 0.0f; // score margin above 7th expert required to prefetch at d+1
+    float npu_margin_d2 = 0.05f; // score margin above 7th expert required to prefetch at d+2+
+    bool enable_prefetch = true;
+    bool enable_dspark = true;
+    bool enable_dspark_slab = true; // Zero-Sync GPU-Direct 384-expert DSpark slab (1 sync total, 100% hit!)
+    bool dspark_demand_load = false; // if true, load missing DSpark experts on demand (100% draft accuracy!)
+    int dspark_max_k = Config::DSPARK_BLOCK_SIZE; // cap max draft tokens verified per step (1..5)
+    bool enable_dspark_shortlist = true; // ERNIE 65536-vocab draft shortlist (2x faster DSpark head+Markov, 100% lossless!)
+    bool enable_dynamic_verify = true;
+    bool enable_spec_shed = false; // opt-in mid-pass shedding (--spec-shed)
+    int spec_miss_budget = 6;     // Max cold SSD misses allowed per draft token across 40 layers
+    bool enable_prefix_cache = true;
+    size_t prefix_cache_mib = 512;
+    std::string kv_cache_dir;     // Optional NVMe Tier-2 persistent KV prefix cache dir
+    std::string load_hot_experts; // Optional persistent warm-backbone boot preload file
+    std::string save_hot_experts; // Optional save top 2Q Am experts on shutdown
+    bool enable_profile = false;
+    bool enable_deep_sam = true;
+    bool enable_head_screen = true;
+    bool enable_cmd_graphs = true;
+    int prefill_chunk_size = 16384;
+  };
+
+  Dsv41EngineFB() = default;
+  ~Dsv41EngineFB();
+  Dsv41EngineFB(const Dsv41EngineFB&) = delete;
+  Dsv41EngineFB& operator=(const Dsv41EngineFB&) = delete;
+
+  void init(const Options& opts);
+  void shutdown();
+  void reset_kv();
+  size_t save_hot_experts(const std::string& path, int max_count = 0) const;
+
+  int32_t prefill(const std::vector<int32_t>& prompt_tokens);
+  GenerateStatsFB generate(
+      const std::vector<int32_t>& prompt_tokens,
+      int max_new_tokens,
+      int32_t eos_id,
+      const std::function<void(int32_t)>& on_token = nullptr);
+
+  void forward_decode(const int32_t* tokens, int T, int start_pos,
+                      std::vector<int32_t>& out_next_tokens,
+                      bool allow_spec_shed = false);
+
+ private:
+  void alloc_runtime_buffers();
+  void free_runtime_buffers();
+  void build_rope_tables();
+  void build_head_screen();
+
+  void run_layer_front(int l, int T, int start_pos);
+  void run_layer_ffn_decode(int l, int& T, int start_pos, bool allow_shed = false, int* spec_misses = nullptr);
+  int32_t prefill_layerwise(const std::vector<int32_t>& prompt_tokens, int init_pos = 0,
+                            int snap_pos = 0, const std::vector<int32_t>* full_prompt_for_snap = nullptr);
+  int32_t prefill_layer_first(const std::vector<int32_t>& prompt_tokens, int init_pos = 0);
+  void save_prefix_snapshot(const std::vector<int32_t>& prompt_tokens, int prefix_len, int32_t next_tok);
+  void restore_prefix_snapshot(const PrefixLeafState& leaf);
+  void seed_dspark_kv(const FbBuf& main_hiddens_3d, int count, int start_pos, int mh_row_off = 0);
+  void draft_dspark(int32_t last_token, int main_pos, int n_max,
+                    std::vector<int32_t>& draft_tokens,
+                    std::vector<float>& confs,
+                    std::vector<float>& margins);
+
+  // Zero-copy GPU+NPU concurrent FP8/INT8 linear for prefill (M >= 512)
+  void run_fullbox_linear(const FbBuf& dst, const FbBuf& x,
+                          const Fp8LinearFB& gpu_w, const NpuPackedLinearFB& npu_w,
+                          const FbKernel& npu_k, int M, int N, int K, bool out_bf16, int M_npu);
+
+  // Zero-GPU-contention 32-core AIE2P 5-layer lookahead router dispatch & drain (+ next-pass L0..L2 lookahead!)
+  bool should_use_npu_lookahead(int T) const;
+  void launch_npu_router5(int start_l, int T);
+  void launch_npu_next_pass_lookahead(int32_t next_tok);
+  void drain_npu_router5(int T);
+  void update_affinity(int layer, const std::vector<int>& cur_local_eids);
+
+  Options opts_{};
+  IreeFullBox fb_;
+  FullBoxKernels kern_;
+  CheckpointIndex ckpt_;
+  ModelWeightsFB weights_;
+  ExpertCache cache_;
+  FbBuf cache_buf_; // zero-copy HOST_POINTER import of ExpertCache mmap(2M THP)!
+  EngramReader engram_;
+  PrefixRingCacheFB prefix_cache_;
+  DynamicVerifyModelFB dvm_;
+  SuffixDrafterFB sam_;
+  RecycleTableFB recycle_;
+  int32_t prev_tok2_ = -1;
+  int32_t prev_tok1_ = -1;
+  std::vector<uint16_t> dspark_noise_emb_; // cached embed[DSPARK_NOISE_TOKEN_ID] (10 KiB)
+
+  static constexpr int kMaxDecT = 8;
+
+  // Reusable libiree command buffers ("FullBox Graphs")
+  iree_hal_command_buffer_t* cmd_pre_[Config::NUM_LAYERS][kMaxDecT] = {};
+  iree_hal_command_buffer_t* cmd_post_[Config::NUM_LAYERS][kMaxDecT] = {};
+  iree_hal_command_buffer_t* cmd_front_fused_[Config::NUM_LAYERS][kMaxDecT][2] = {}; // [0]=short-ctx, [1]=long-ctx
+  iree_hal_command_buffer_t* cmd_shared_[Config::NUM_LAYERS][kMaxDecT] = {};
+  iree_hal_command_buffer_t* cmd_ffn_tail_[Config::NUM_LAYERS][kMaxDecT] = {};
+  iree_hal_command_buffer_t* cmd_moe_tail_t1_[Config::NUM_LAYERS] = {};
+  iree_hal_command_buffer_t* cmd_moe_tail_dedup_[Config::NUM_LAYERS][kMaxDecT] = {};
+  iree_hal_command_buffer_t* cmd_head_[kMaxDecT] = {};
+  iree_hal_command_buffer_t* cmd_seed_dspark_[kMaxDecT] = {};
+  iree_hal_command_buffer_t* cmd_dspark_pre_[Config::NUM_DRAFT_LAYERS] = {};
+  iree_hal_command_buffer_t* cmd_dspark_post_[Config::NUM_DRAFT_LAYERS] = {};
+  iree_hal_command_buffer_t* cmd_dspark_all_[Config::DSPARK_BLOCK_SIZE][2] = {}; // [take-1][v_short]
+  uint64_t last_rtr_sig_ = 0;
+  uint8_t recent_miss_ring_[16] = {};
+  int recent_miss_pos_ = 0;
+  int recent_miss_sum_ = 0;
+  int npu_layers_seen_ = 0;
+  std::vector<ExpertRequestResult> prev_layer_reqs_;
+
+  // Indirect GPU-side decode position slots: [0]=decode start_pos, [1]=seed_dspark pos, [2]=draft_dspark main_pos
+  FbBuf b_cur_pos_;
+
+  // RoPE tables
+  FbBuf b_cos_[2], b_sin_[2];
+
+  // KV caches
+  FbBuf b_win_kv_[Config::NUM_LAYERS];
+  FbBuf b_comp_kv_[4], b_idx_k_[4];
+  FbBuf b_comp_kv_state_[3], b_comp_sc_state_[3];
+  FbBuf b_comp_kv_snap_[3], b_comp_sc_snap_[3];
+  int comp_partial_len_[3] = {0, 0, 0};
+  FbBuf b_mtp_win_kv_[Config::NUM_DRAFT_LAYERS];
+
+  // Decode working buffers
+  FbBuf b_h_, b_h_next_, b_x_, b_x_aq_, b_qr_, b_q_, b_kv_, b_attn_o_, b_oa_, b_sub_, b_mid_;
+  FbBuf b_eng_in_, b_eng_kv_, b_comp_lat_, b_idx_q_, b_idx_k_tmp_, b_idx_w_, b_idx_scores_;
+  FbBuf b_comp_idxs_, b_cand_mask_;
+  FbBuf b_pre_, b_pre_next_, b_post_, b_comb_, b_mhc_pmix_, b_mhc_pss_;
+  FbBuf b_gate_, b_up_, b_gate_batch_, b_up_batch_, b_mid_batch_, b_batch_desc_;
+  FbBuf b_ffn_acc_, b_rlogits_, b_topk_w_, b_topk_idx_, b_rank_idx_, b_logits_, b_argmax_;
+  FbBuf b_lrl_, b_lti_, b_ltw_, b_lrank_;
+
+  // Certified 6-bit multi-row output head screen
+  FbBuf b_head_lo4_, b_head_hi2_, b_head_sc_, b_head_err_;
+  FbBuf b_head_bounds_, b_head_cands_, b_head_cnt_;
+  bool head_screen_ready_ = false;
+
+  // DSpark buffers + Q4 Markov head (7x less DRAM traffic -> 42 us/step!) + Zero-Sync 384-expert Slab!
+  FbBuf b_main_hiddens_, b_mtp_h_, b_mtp_main_x_, b_mtp_logits_;
+  FbBuf b_mtp_toks_, b_mtp_margins_, b_mtp_confs_;
+  FbBuf b_mkv_q4_, b_mkv_sc_;
+  bool markov_q4_ready_ = false;
+  DSparkSlabInfo dspark_slab_{};
+  FbBuf b_dspark_slab_;
+  FbBuf b_dspark_meta_;
+  bool dspark_slab_ready_ = false;
+
+  // Zero-copy GPU+NPU shared staging buffers
+  FbBuf b_npu_x_dec_, b_npu_xsc_dec_, b_npu_y_dec_; // 5-layer decode router (48 KiB + 32 B + 128 KiB)
+  FbBuf b_npu_x_pf_, b_npu_xsc_pf_, b_npu_y_pf_;    // prefill K128_VSW (shared device-only!)
+
+  // In-flight NPU multi-layer router state + counterfactual recall tracker + L3 Bayesian affinity table (491 KiB)
+  struct AffSlot { uint16_t dst = 0xffffu; uint16_t cnt = 0u; };
+  std::vector<AffSlot> aff_table_; // [NUM_LAYERS * N_ROUTED_EXPERTS * 8] = 491 KiB in Zen 5 L3!
+  std::vector<int> prev_layer_local_eids_[kMaxDecT];
+  int prev_layer_id_ = -1;
+  uint64_t npu_router_sig_ = 0;
+  int npu_router_start_l_ = -1;
+  int npu_router_T_ = 0;
+  std::vector<int> recorded_preds_[Config::NUM_LAYERS][5]; // [layer][lead 0..4] predicted expert IDs
+  LeadRecallStats lead_stats_{};
+  uint64_t dspark_exp_hits_ = 0;
+  uint64_t dspark_exp_total_ = 0;
+  uint64_t shed_events_ = 0;
+  uint64_t shed_tokens_ = 0;
+  int last_prefix_hit_ = 0;
+  double prof_front_ms_ = 0.0;
+  double prof_ffn_ms_ = 0.0;
+  double prof_head_ms_ = 0.0;
+  double prof_dspark_ms_ = 0.0;
+  double prof_pre_ms_ = 0.0;
+  double prof_attn_ms_ = 0.0;
+  double prof_post_ms_ = 0.0;
+  double prof_shared_ms_ = 0.0;
+  double prof_moe_hit_ms_ = 0.0;
+  double prof_moe_miss_ms_ = 0.0;
+  double prof_ffn_tail_ms_ = 0.0;
+  // Zero-perturbation decode pipeline trace counters (enabled via DSV41_TRACE_TIMING=1)
+  double tr_emb_ms_ = 0.0;
+  double tr_front_sub_ms_ = 0.0;
+  double tr_wait_rtr_ms_ = 0.0;
+  double tr_cpu_route_ms_ = 0.0;
+  double tr_moe_sub_ms_ = 0.0;
+  double tr_npu_ms_ = 0.0;
+  double tr_head_ms_ = 0.0;
+  double tr_seed_ms_ = 0.0;
+  double tr_dspark_ms_ = 0.0;
+  uint64_t tr_fused_front_cnt_ = 0;
+  uint64_t tr_fused_moe_cnt_ = 0;
+
+  int cur_pos_ = 0;
+  std::vector<FbBuf> rt_bufs_;
+};
+
+}  // namespace dsv41
