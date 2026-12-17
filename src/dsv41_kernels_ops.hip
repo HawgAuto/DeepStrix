@@ -27,6 +27,12 @@ __device__ __forceinline__ float dot2_bf16(uint32_t a, uint32_t b, float c) {
                                          __builtin_bit_cast(bf16x2, b), c, false);
 }
 
+__device__ __forceinline__ f32x8 wmma_bf16_safe_ops(bf16x16 a, bf16x16 b, f32x8 c) {
+  f32x8 r = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+  asm volatile("" : "+v"(r));
+  return r;
+}
+
 // Explicit RDNA 3.5 VOPD v_dual_dot2acc_f32_bf16 (8 FLOPs/lane/cycle, bank-conflict-free VGPR pinning)
 template <int SLOT>
 __device__ __forceinline__ void dual_dot2_4(
@@ -336,7 +342,7 @@ __device__ __forceinline__ void bf16_wmma_gemm_impl(
       const u32x4* sb = reinterpret_cast<const u32x4*>(&sB[wn + lane16][kk]);
       bf16x16 fa = __builtin_bit_cast(bf16x16, FragPack{sa[0], sa[1]});
       bf16x16 fb = __builtin_bit_cast(bf16x16, FragPack{sb[0], sb[1]});
-      acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa, fb, acc);
+      acc = wmma_bf16_safe_ops(fa, fb, acc);
     }
 
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
@@ -1478,12 +1484,6 @@ __device__ __forceinline__ void unpack_nvfp4_8_e4m3_v2(
   uint32_t lo47 = __builtin_amdgcn_perm(l_hi, l_lo, m47);
   p2 = __builtin_amdgcn_perm(hi47, lo47, 0x05010400u);
   p3 = __builtin_amdgcn_perm(hi47, lo47, 0x07030602u);
-}
-
-__device__ __forceinline__ f32x8 wmma_bf16_safe_ops(bf16x16 a, bf16x16 b, f32x8 c) {
-  f32x8 r = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
-  asm volatile("" : "+v"(r));
-  return r;
 }
 
 // ---------------------------------------------------------------------------
@@ -3254,7 +3254,7 @@ void k_indexer_scores_wmma(
     const int clen = (start_pos + t + 1) >> cr_sh;
     const uint8_t bmask = (use_cm && cand_mask) ? cand_mask[(size_t)t * cb_stride + tile_byte] : 0xffu;
     if (c0 >= clen || bmask == 0u) {
-      if (use_cm && tid < 64 && (c0 + tid) < comp_len) {
+      if (tid < 64 && (c0 + tid) < comp_len) {
         __builtin_nontemporal_store(-1e30f, &scores[(size_t)t * comp_len + (c0 + tid)]);
       }
       continue;
@@ -3275,7 +3275,7 @@ void k_indexer_scores_wmma(
       const u32x4* bp = reinterpret_cast<const u32x4*>(&sK[wc + lane16][kk]);
       bf16x16 fa = __builtin_bit_cast(bf16x16, FragPack{ap[0], ap[1]});
       bf16x16 fb = __builtin_bit_cast(bf16x16, FragPack{bp[0], bp[1]});
-      acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa, fb, acc);
+      acc = wmma_bf16_safe_ops(fa, fb, acc);
     }
 
     float psum = 0.0f;
@@ -3293,7 +3293,7 @@ void k_indexer_scores_wmma(
         bool ok = ((bmask >> (tid >> 3)) & 1u) != 0u;
         float val = ok ? (sRed[0][tid] + sRed[1][tid]) : -1e30f;
         __builtin_nontemporal_store(val, &scores[(size_t)t * comp_len + gc]);
-      } else if (use_cm && gc < comp_len) {
+      } else if (gc < comp_len) {
         __builtin_nontemporal_store(-1e30f, &scores[(size_t)t * comp_len + gc]);
       }
     }

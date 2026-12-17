@@ -570,7 +570,8 @@ void ExpertCache::build_pieces_locked(int slot_id, int expert_id, int layer, uin
   (void)layer;
 }
 
-int ExpertCache::alloc_slot_locked(bool need_raw, bool is_prefill, bool allow_evict_am, int max_evict_layer) {
+int ExpertCache::alloc_slot_locked(bool need_raw, bool is_prefill, bool allow_evict_am,
+                                   int max_evict_layer, bool protect_cur_prompt, float new_utility) {
   const bool use_raw_pool = (!packed_compact_ || need_raw);
   auto& fl = use_raw_pool ? free_list_raw_ : free_list_;
   if (!fl.empty()) {
@@ -594,6 +595,56 @@ int ExpertCache::alloc_slot_locked(bool need_raw, bool is_prefill, bool allow_ev
     if (eid >= Config::TOTAL_ROUTED_EXPERTS) return false;
     return (eid / Config::N_ROUTED_EXPERTS) <= max_evict_layer;
   };
+
+  auto claim_victim = [&](int victim) -> int {
+    expert_to_slot_.erase(slots_[victim].expert_id);
+    slots_[victim].expert_id = -1;
+    slots_[victim].state = SlotState::Free;
+    slots_[victim].hit_count = 0;
+    slots_[victim].last_prompt_id = 0;
+    slots_[victim].promoted = false;
+    slots_[victim].demoted = false;
+    return victim;
+  };
+
+  // Wave 38 (P0-2 C1): Prompt-epoch protection — NEVER cannibalize L0..L9 active prompt experts while
+  // dead slots from unrelated prior prompts (last_prompt_id < cur_prompt_id_) still exist!
+  if (protect_cur_prompt && cur_prompt_id_ > 0) {
+    int dead_victim = -1;
+    int dead_tier = 99;
+    float dead_use = std::numeric_limits<float>::max();
+    uint64_t dead_tick = std::numeric_limits<uint64_t>::max();
+    int live_victim = -1;
+    float live_use = std::numeric_limits<float>::max();
+    uint64_t live_tick = std::numeric_limits<uint64_t>::max();
+    for (int i = pool_begin; i < pool_end; ++i) {
+      const auto& sl = slots_[i];
+      if (sl.state != SlotState::Landed || sl.pin_count != 0 || !layer_ok(sl.expert_id)) continue;
+      if (sl.last_prompt_id < cur_prompt_id_) {
+        int tier = sl.demoted ? 0 : (!sl.promoted ? 1 : 2);
+        if (tier < dead_tier ||
+            (tier == dead_tier && (sl.use_count < dead_use ||
+             (sl.use_count == dead_use && sl.lru_tick < dead_tick)))) {
+          dead_tier = tier;
+          dead_use = sl.use_count;
+          dead_tick = sl.lru_tick;
+          dead_victim = i;
+        }
+      } else {
+        if (sl.use_count < live_use || (sl.use_count == live_use && sl.lru_tick < live_tick)) {
+          live_use = sl.use_count;
+          live_tick = sl.lru_tick;
+          live_victim = i;
+        }
+      }
+    }
+    if (dead_victim >= 0) return claim_victim(dead_victim);
+    // All eligible slots are active in the current prompt: evict ONLY if new expert has strictly higher utility!
+    if (live_victim >= 0 && new_utility > 0.0f && (new_utility * decay_scale_) > live_use) {
+      return claim_victim(live_victim);
+    }
+    return -1;
+  }
 
   // Scan-resistant MRU eviction for demoted slots during large prefill sweeps
   int demoted_victim = -1;
@@ -1236,6 +1287,7 @@ size_t ExpertCache::preload_hot_experts(const std::string& path, int max_count) 
     std::lock_guard<std::mutex> lk(mu_);
     if (lru_clock_ < base_clock + total_items + 1) lru_clock_ = base_clock + total_items + 1;
   }
+  cache_write_gen_.fetch_add(1, std::memory_order_release);
   double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   double gib = static_cast<double>(stats().bytes_demand) / (1024.0 * 1024.0 * 1024.0);
   double gbps = (sec > 0.0) ? (gib * 1.073741824 / sec) : 0.0;
@@ -1245,11 +1297,21 @@ size_t ExpertCache::preload_hot_experts(const std::string& path, int max_count) 
   return loaded;
 }
 
+void ExpertCache::begin_prefill_epoch() {
+  std::lock_guard<std::mutex> lk(mu_);
+  ++cur_prompt_id_;
+  if (cur_prompt_id_ == 0) {
+    for (auto& sl : slots_) sl.last_prompt_id = 0;
+    cur_prompt_id_ = 1;
+  }
+}
+
 void ExpertCache::partition_prefill_layer(
     int layer,
     const std::vector<int>& expert_ids,
     std::vector<ExpertRequestResult>& out_hits,
-    std::vector<int>& out_misses) {
+    std::vector<int>& out_misses,
+    const std::vector<float>* utilities) {
   (void)layer;
   out_hits.clear();
   out_misses.clear();
@@ -1257,7 +1319,8 @@ void ExpertCache::partition_prefill_layer(
   out_misses.reserve(expert_ids.size());
   {
     std::lock_guard<std::mutex> lk(mu_);
-    for (int eid : expert_ids) {
+    for (size_t idx = 0; idx < expert_ids.size(); ++idx) {
+      int eid = expert_ids[idx];
       if (!has_expert_on_disk(eid)) continue;
       auto it = expert_to_slot_.find(eid);
       if (it != expert_to_slot_.end() && slots_[it->second].state == SlotState::Landed) {
@@ -1265,6 +1328,17 @@ void ExpertCache::partition_prefill_layer(
         auto& sl = slots_[sid];
         sl.pin_count++;
         sl.lru_tick = ++lru_clock_;
+        // Wave 38 (P0-2 C1+C2): Protect & credit prompt-active hit slots by tail-recency utility!
+        if (cur_prompt_id_ > 0) sl.last_prompt_id = cur_prompt_id_;
+        if (utilities && idx < utilities->size()) {
+          float u = (*utilities)[idx];
+          if (u > 0.0f) {
+            sl.use_count = std::max(sl.use_count, u * decay_scale_);
+            sl.hit_count = std::max<uint32_t>(sl.hit_count + 1, 2u);
+            sl.promoted = true;
+            sl.demoted = false;
+          }
+        }
         stats_.demand_hits++;
         out_hits.push_back({eid, sid, true, make_ptrs(sid, eid)});
       } else {
@@ -1408,15 +1482,31 @@ void ExpertCache::release_prefill_ring() {
     std::lock_guard<std::mutex> lk(mu_);
     for (int sid : borrowed_ring_sids_) {
       auto& sl = slots_[sid];
-      sl.expert_id = -1;
-      sl.state = SlotState::Free;
-      sl.pin_count = 0;
-      sl.use_count = 0.0f;
-      sl.hit_count = 0;
-      sl.promoted = false;
-      sl.demoted = false;
-      sl.job.reset();
-      free_list_raw_.push_back(sid);
+      // Wave 38 (P0-2 C3): Zero-copy retain landed Layer-39 prompt experts instead of wiping 80 slots (1.44 GiB) empty!
+      if (sl.state == SlotState::Landed && sl.expert_id >= 0 &&
+          expert_to_slot_.find(sl.expert_id) == expert_to_slot_.end()) {
+        sl.pin_count = 0;
+        sl.lru_tick = ++lru_clock_;
+        sl.use_count = std::max(sl.use_count, 2.0f * decay_scale_);
+        sl.hit_count = std::max<uint32_t>(sl.hit_count, 2u);
+        sl.promoted = true;
+        sl.demoted = false;
+        if (cur_prompt_id_ > 0) sl.last_prompt_id = cur_prompt_id_;
+        sl.job.reset();
+        sl.ptrs = make_ptrs(sid, sl.expert_id);
+        expert_to_slot_[sl.expert_id] = sid;
+      } else {
+        sl.expert_id = -1;
+        sl.state = SlotState::Free;
+        sl.pin_count = 0;
+        sl.use_count = 0.0f;
+        sl.hit_count = 0;
+        sl.last_prompt_id = 0;
+        sl.promoted = false;
+        sl.demoted = false;
+        sl.job.reset();
+        free_list_raw_.push_back(sid);
+      }
     }
     borrowed_ring_sids_.clear();
     ring_borrowed_ = false;
@@ -1469,11 +1559,12 @@ ExpertGpuPtrs ExpertCache::prefill_ring_submit(int ring_idx, int layer, int expe
   return make_ptrs(sid, expert_id);
 }
 
-bool ExpertCache::promote_from_prefill_ring(int cur_layer, int expert_id, int ring_idx) {
+bool ExpertCache::promote_from_prefill_ring(int cur_layer, int expert_id, int ring_idx, float utility) {
   if (!packed_compact_ || !ring_base_ || !has_expert_on_disk(expert_id)) return false;
   const int ring_sid = prefill_ring_slot_id(ring_idx);
   const auto& loc = disk_locs_[expert_id];
   const size_t copy_bytes = loc.scales_f_len + Config::W1_CODE_BYTES + Config::W3_CODE_BYTES + Config::W2_CODE_BYTES;
+  const float eff_u = std::max(2.0f, utility);
   const uint8_t* src_ptr = nullptr;
   uint8_t* dst_ptr = nullptr;
   int dst_sid = -1;
@@ -1483,8 +1574,9 @@ bool ExpertCache::promote_from_prefill_ring(int cur_layer, int expert_id, int ri
     const auto& rsl = slots_[ring_sid];
     if (rsl.state != SlotState::Landed || rsl.expert_id != expert_id) return false;
     try {
-      // Wave 35A: ONLY evict already-consumed layers (<= cur_layer) -> 0% prefill hit-rate loss!
-      dst_sid = alloc_slot_locked(!loc.scales_2bit, /*is_prefill=*/false, /*allow_evict_am=*/true, cur_layer);
+      // Wave 35A + 38 (P0-2 C1): ONLY evict layers <= cur_layer AND protect current-prompt active experts!
+      dst_sid = alloc_slot_locked(!loc.scales_2bit, /*is_prefill=*/false, /*allow_evict_am=*/true,
+                                  cur_layer, /*protect_cur_prompt=*/true, eff_u);
     } catch (...) {
       return false;
     }
@@ -1498,14 +1590,16 @@ bool ExpertCache::promote_from_prefill_ring(int cur_layer, int expert_id, int ri
     dst_ptr = base_ + dsl.byte_off;
   }
   std::memcpy(dst_ptr, src_ptr, copy_bytes);
+  cache_write_gen_.fetch_add(1, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lk(mu_);
     auto& dsl = slots_[dst_sid];
     dsl.state = SlotState::Landed;
     dsl.pin_count = 0;
     dsl.lru_tick = ++lru_clock_;
-    dsl.use_count = 2.0f * decay_scale_;
+    dsl.use_count = eff_u * decay_scale_;
     dsl.hit_count = 2;
+    if (cur_prompt_id_ > 0) dsl.last_prompt_id = cur_prompt_id_;
     dsl.promoted = true;
     dsl.demoted = false;
     dsl.ptrs = make_ptrs(dst_sid, expert_id);
@@ -1891,10 +1985,14 @@ void ExpertCache::io_thread_main() {
         }
         if (pc.mat_group == 0) {
           int gu = job.gu_left.fetch_sub(1, std::memory_order_acq_rel) - 1;
-          if (gu == 0) notify_waiters = true;
+          if (gu == 0) {
+            cache_write_gen_.fetch_add(1, std::memory_order_release);
+            notify_waiters = true;
+          }
         }
         int tot = job.total_left.fetch_sub(1, std::memory_order_acq_rel) - 1;
         if (tot == 0) {
+          cache_write_gen_.fetch_add(1, std::memory_order_release);
           auto& sl = slots_[pc.slot_id];
           sl.state = SlotState::Landed;
           sl.job.reset();

@@ -130,6 +130,8 @@ class ExpertCache {
 
   // Zero-Thrash Continuous Prefill Streaming Ring (Wave 37: borrows 64-80 cold raw slots in-place -> 0 B extra mmap!)
   static constexpr int kPrefillRingSlots = 128;
+  void begin_prefill_epoch();
+  uint64_t write_gen() const { return cache_write_gen_.load(std::memory_order_acquire); }
   uint8_t* acquire_prefill_ring(size_t& out_bytes, int& out_ring_slots, bool& out_borrowed);
   void release_prefill_ring();
   int prefill_ring_slot_id(int ring_idx) const {
@@ -139,10 +141,11 @@ class ExpertCache {
   void partition_prefill_layer(int layer,
                                const std::vector<int>& expert_ids,
                                std::vector<ExpertRequestResult>& out_hits,
-                               std::vector<int>& out_misses);
+                               std::vector<int>& out_misses,
+                               const std::vector<float>* utilities = nullptr);
   void sort_by_disk_offset(std::vector<int>& expert_ids) const;
-  // Wave 34C + 35A: Zero-I/O RAM-to-RAM promotion of prompt-hot experts from prefill_ring (never evicts future layers > cur_layer!)
-  bool promote_from_prefill_ring(int cur_layer, int expert_id, int ring_idx);
+  // Wave 34C + 35A + 38 (P0-2): Zero-I/O RAM-to-RAM promotion with prompt-epoch protection & tail-recency utility!
+  bool promote_from_prefill_ring(int cur_layer, int expert_id, int ring_idx, float utility = 2.0f);
   ExpertGpuPtrs prefill_ring_submit(int ring_idx, int layer, int expert_id);
 
   // Zero-Sync GPU-Direct 384-Expert DSpark Slab loader (loads all 384 draft experts sequentially in ~1s!)
@@ -196,6 +199,7 @@ class ExpertCache {
     float use_count = 0.0f;
     uint64_t lru_tick = 0;
     uint32_t hit_count = 0;
+    uint32_t last_prompt_id = 0; // Wave 38 (P0-2): protects current-prompt active experts from L0..9 cannibalization!
     bool promoted = false; // 2Q LRU: false = A1in probationary, true = Am protected (>= 2 hits)
     bool demoted = false;
     std::shared_ptr<Job> job;
@@ -206,7 +210,8 @@ class ExpertCache {
 
   void build_pieces_locked(int slot_id, int expert_id, int layer, uint8_t prio,
                            const std::shared_ptr<Job>& job);
-  int alloc_slot_locked(bool need_raw = false, bool is_prefill = false, bool allow_evict_am = true, int max_evict_layer = -1);
+  int alloc_slot_locked(bool need_raw = false, bool is_prefill = false, bool allow_evict_am = true,
+                        int max_evict_layer = -1, bool protect_cur_prompt = false, float new_utility = -1.0f);
   void free_slot_locked(int slot_id);
   ExpertGpuPtrs make_ptrs(int slot_id, int expert_id) const;
   void io_thread_main();
@@ -242,7 +247,9 @@ class ExpertCache {
   std::deque<Piece> bg_q_;
 
   std::atomic<int> demand_pending_pieces_{0};
+  std::atomic<uint64_t> cache_write_gen_{1};
   uint64_t lru_clock_ = 1;
+  uint32_t cur_prompt_id_ = 0;
   float decay_scale_ = 1.0f;
 
   bool stop_ = false;

@@ -17,12 +17,29 @@ __device__ __forceinline__ float e8m0_to_f32(uint8_t s) {
   return __uint_as_float(static_cast<uint32_t>(s) << 23);
 }
 
-// GPU-native lossless 2-bit E8M0 scale decoder (4x less scale DRAM traffic, ZERO CPU unpack!)
-// pal32 == 0 -> raw 8-bit E8M0 scale; pal32 != 0 -> 2-bit packed index into 4-byte E8M0 palette via v_perm_b32!
+// System-coherent GL2-bypass loads for ExpertCache scales + CPU-written descriptors (LLVM-tracked glc, NEVER stale K$/GL2!)
+__device__ __forceinline__ uint8_t coh_load_u8(const uint8_t* ptr) {
+  return __hip_atomic_load(ptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+__device__ __forceinline__ uint16_t coh_load_u16(const uint16_t* ptr) {
+  return __hip_atomic_load(ptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+__device__ __forceinline__ uint64_t nt_load_u64(const uint64_t* ptr) {
+  return __hip_atomic_load(ptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+// GPU-native lossless 2-bit E8M0 scale decoder (fast cached for prefill WMMA; coh variant for decode ExpertCache!)
 __device__ __forceinline__ uint8_t read_scale_e8m0(
     const uint8_t* __restrict__ sr, int blk, uint32_t pal32) {
   if (pal32 == 0u) return sr[blk];
   uint8_t packed = sr[blk >> 2];
+  uint32_t code2 = (packed >> ((blk & 3) << 1)) & 3u;
+  return static_cast<uint8_t>(__builtin_amdgcn_perm(0u, pal32, code2));
+}
+__device__ __forceinline__ uint8_t read_scale_e8m0_coh(
+    const uint8_t* __restrict__ sr, int blk, uint32_t pal32) {
+  if (pal32 == 0u) return coh_load_u8(sr + blk);
+  uint8_t packed = coh_load_u8(sr + (blk >> 2));
   uint32_t code2 = (packed >> ((blk & 3) << 1)) & 3u;
   return static_cast<uint8_t>(__builtin_amdgcn_perm(0u, pal32, code2));
 }
@@ -130,17 +147,17 @@ __device__ __forceinline__ u32x4 nt_load_b128(const void* ptr) {
   return __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(ptr));
 }
 
-// Wave 10A: Wave-uniform scalar s_load_b64 2-bit scale decoder (1 SMEM load instead of 32 VMEM byte loads!)
+// Wave 10A + 38: Coherent 2-bit scale decoder (1x glc 64-bit load per 32 blocks -> zero stale K$/GL2!)
 __device__ __forceinline__ uint8_t read_scale_e8m0_chunk(
     const uint8_t* __restrict__ sr, int chunk_c, int lane, uint32_t pal32, bool aligned8) {
-  if (pal32 == 0u) return sr[(chunk_c << 5) + lane];
+  if (pal32 == 0u) return coh_load_u8(sr + (chunk_c << 5) + lane);
   if (aligned8) {
-    uint64_t s64 = *reinterpret_cast<const uint64_t*>(sr + (chunk_c << 3));
+    uint64_t s64 = nt_load_u64(reinterpret_cast<const uint64_t*>(sr + (chunk_c << 3)));
     uint32_t code2 = static_cast<uint32_t>((s64 >> (lane << 1)) & 3ULL);
     return static_cast<uint8_t>(__builtin_amdgcn_perm(0u, pal32, code2));
   }
   int blk = (chunk_c << 5) + lane;
-  uint8_t packed = sr[blk >> 2];
+  uint8_t packed = coh_load_u8(sr + (blk >> 2));
   uint32_t code2 = (packed >> ((blk & 3) << 1)) & 3u;
   return static_cast<uint8_t>(__builtin_amdgcn_perm(0u, pal32, code2));
 }
@@ -572,14 +589,14 @@ void k_mxfp4_batch_w1w3_swiglu_aq_off(
   const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
   const int e = blockIdx.y;
   const int row_base = blockIdx.x * 32;
-  const uint64_t tok_pal = desc[192 + e];
+  const uint64_t tok_pal = nt_load_u64(&desc[192 + e]);
   const int tok = static_cast<int>(tok_pal & 0xffffffffu);
   const uint32_t pal32 = static_cast<uint32_t>(tok_pal >> 32);
 
-  const uint8_t* w1_code  = cache_base + desc[0  + e];
-  const uint8_t* w1_scale = cache_base + desc[32 + e];
-  const uint8_t* w3_code  = cache_base + desc[64 + e];
-  const uint8_t* w3_scale = cache_base + desc[96 + e];
+  const uint8_t* w1_code  = cache_base + nt_load_u64(&desc[0  + e]);
+  const uint8_t* w1_scale = cache_base + nt_load_u64(&desc[32 + e]);
+  const uint8_t* w3_code  = cache_base + nt_load_u64(&desc[64 + e]);
+  const uint8_t* w3_scale = cache_base + nt_load_u64(&desc[96 + e]);
 
   const int nblk = K >> 5;
   const int s_stride = pal32 ? (nblk >> 2) : nblk;
@@ -733,11 +750,11 @@ void k_mxfp4_batch_w2_accum_t1_off(
   float total_acc = 0.0f;
 #pragma unroll 1
   for (int e = 0; e < count; ++e) {
-    const uint32_t pal32 = static_cast<uint32_t>(desc[192 + e] >> 32);
+    const uint32_t pal32 = static_cast<uint32_t>(nt_load_u64(&desc[192 + e]) >> 32);
     const int s_stride = pal32 ? (nblk >> 2) : nblk;
     const bool s_al8 = ((s_stride & 7) == 0);
-    const uint8_t* wr = cache_base + desc[128 + e] + (size_t)row * k_half;
-    const uint8_t* sr = cache_base + desc[160 + e] + (size_t)row * s_stride;
+    const uint8_t* wr = cache_base + nt_load_u64(&desc[128 + e]) + (size_t)row * k_half;
+    const uint8_t* sr = cache_base + nt_load_u64(&desc[160 + e]) + (size_t)row * s_stride;
     const u32x4* x4 = reinterpret_cast<const u32x4*>(mid_batch_bf16 + (size_t)e * K);
     float acc[1] = {0.0f};
     if (full_chunks > 0) {
@@ -773,7 +790,7 @@ void k_mxfp4_batch_w2_accum_t1_off(
       uint8_t sb = read_scale_e8m0(sr, blk, pal32);
       mxfp4_block_dot<1>(acc, wc, sb, x4, k_u32x4, blk);
     }
-    float rw = __uint_as_float(static_cast<uint32_t>(desc[224 + e]));
+    float rw = __uint_as_float(static_cast<uint32_t>(nt_load_u64(&desc[224 + e])));
     total_acc = fmaf(acc[0], rw, total_acc);
   }
   float sum = wave32_sum_dpp(total_acc);
@@ -803,15 +820,15 @@ void k_mxfp4_batch_w2_k2304_8l_t1(
   float total_acc = 0.0f;
 #pragma unroll 1
   for (int e = 0; e < count; ++e) {
-    const uint32_t pal32 = static_cast<uint32_t>(desc[192 + e] >> 32);
+    const uint32_t pal32 = static_cast<uint32_t>(nt_load_u64(&desc[192 + e]) >> 32);
     const int s_stride = pal32 ? 18 : 72;
-    const uint8_t* wr = cache_base + desc[128 + e] + (size_t)row * k_half;
-    const uint8_t* sr = cache_base + desc[160 + e] + (size_t)row * s_stride;
+    const uint8_t* wr = cache_base + nt_load_u64(&desc[128 + e]) + (size_t)row * k_half;
+    const uint8_t* sr = cache_base + nt_load_u64(&desc[160 + e]) + (size_t)row * s_stride;
     const u32x4* x4 = reinterpret_cast<const u32x4*>(mid_batch_bf16 + (size_t)e * K);
 
     auto load_sc8 = [&](int ch) -> uint8_t {
-      if (pal32 == 0u) return sr[(ch << 3) + sub_lane];
-      uint16_t s16 = *reinterpret_cast<const uint16_t*>(sr + (ch << 1));
+      if (pal32 == 0u) return coh_load_u8(sr + (ch << 3) + sub_lane);
+      uint16_t s16 = coh_load_u16(reinterpret_cast<const uint16_t*>(sr + (ch << 1)));
       uint32_t code2 = (static_cast<uint32_t>(s16) >> (sub_lane << 1)) & 3u;
       return static_cast<uint8_t>(__builtin_amdgcn_perm(0u, pal32, code2));
     };
@@ -838,7 +855,7 @@ void k_mxfp4_batch_w2_k2304_8l_t1(
       sb = sb_n;
     }
     mxfp4_block_dot<1>(acc, wc, sb, x4, k_u32x4, blk);
-    float rw = __uint_as_float(static_cast<uint32_t>(desc[224 + e]));
+    float rw = __uint_as_float(static_cast<uint32_t>(nt_load_u64(&desc[224 + e])));
     total_acc = fmaf(acc[0], rw, total_acc);
   }
   asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:1 row_mask:0xf bank_mask:0xf fi:1" : "+v"(total_acc));
@@ -873,24 +890,24 @@ void k_mxfp4_batch_w2_accum_multi_off(
   bool has_any = false;
 #pragma unroll 1
   for (int e = 0; e < count; ++e) {
-    const uint64_t tok_pal = desc[192 + e];
+    const uint64_t tok_pal = nt_load_u64(&desc[192 + e]);
     if (static_cast<int>(tok_pal & 0xffffffffu) != tok) continue;
     has_any = true;
     const uint32_t pal32 = static_cast<uint32_t>(tok_pal >> 32);
     const int s_stride = pal32 ? (nblk >> 2) : nblk;
-    const uint8_t* wr = cache_base + desc[128 + e] + (size_t)row * k_half;
-    const uint8_t* sr = cache_base + desc[160 + e] + (size_t)row * s_stride;
+    const uint8_t* wr = cache_base + nt_load_u64(&desc[128 + e]) + (size_t)row * k_half;
+    const uint8_t* sr = cache_base + nt_load_u64(&desc[160 + e]) + (size_t)row * s_stride;
     const u32x4* x4 = reinterpret_cast<const u32x4*>(mid_batch_bf16 + (size_t)e * K);
     float acc[1] = {0.0f};
     if (full_chunks > 0) {
       int blk = lane;
       u32x4 wc = nt_load_b128(wr + (size_t)blk * 16);
-      uint8_t sb = read_scale_e8m0(sr, blk, pal32);
+      uint8_t sb = read_scale_e8m0_coh(sr, blk, pal32);
 #pragma unroll 1
       for (int c = 0; c < full_chunks - 1; ++c) {
         int nblk_i = ((c + 1) << 5) + lane;
         u32x4 wc_n = nt_load_b128(wr + (size_t)nblk_i * 16);
-        uint8_t sb_n = read_scale_e8m0(sr, nblk_i, pal32);
+        uint8_t sb_n = read_scale_e8m0_coh(sr, nblk_i, pal32);
         mxfp4_block_dot<1>(acc, wc, sb, x4, k_u32x4, blk);
         blk = nblk_i;
         wc = wc_n;
@@ -901,7 +918,7 @@ void k_mxfp4_batch_w2_accum_multi_off(
       if (has_tail) {
         int tblk = tail_start + lane;
         wc_t = nt_load_b128(wr + (size_t)tblk * 16);
-        sb_t = read_scale_e8m0(sr, tblk, pal32);
+        sb_t = read_scale_e8m0_coh(sr, tblk, pal32);
       }
       mxfp4_block_dot<1>(acc, wc, sb, x4, k_u32x4, blk);
       if (has_tail) {
@@ -910,10 +927,10 @@ void k_mxfp4_batch_w2_accum_multi_off(
     } else if (has_tail) {
       int blk = tail_start + lane;
       u32x4 wc = nt_load_b128(wr + (size_t)blk * 16);
-      uint8_t sb = read_scale_e8m0(sr, blk, pal32);
+      uint8_t sb = read_scale_e8m0_coh(sr, blk, pal32);
       mxfp4_block_dot<1>(acc, wc, sb, x4, k_u32x4, blk);
     }
-    float rw = __uint_as_float(static_cast<uint32_t>(desc[224 + e]));
+    float rw = __uint_as_float(static_cast<uint32_t>(nt_load_u64(&desc[224 + e])));
     total_acc = fmaf(acc[0], rw, total_acc);
   }
   if (has_any) {
@@ -1013,14 +1030,14 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w1w3_swiglu_aq_impl(
   const int lane = tid & 31;
   const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
   const int e = blockIdx.y;
-  const int eff_count = (count < 0) ? static_cast<int>(desc[320]) : count;
+  const int eff_count = (count < 0) ? static_cast<int>(nt_load_u64(&desc[320])) : count;
   if (e >= eff_count) return;
   const int row_base = blockIdx.x * 32;
 
-  const uint64_t meta = desc[192 + e];
+  const uint64_t meta = nt_load_u64(&desc[192 + e]);
   const uint32_t pal32 = WIDE_TOK
-      ? static_cast<uint32_t>(desc[256 + e] >> 32)
-      : static_cast<uint32_t>(desc[288 + e] & 0xffffffffu);
+      ? static_cast<uint32_t>(nt_load_u64(&desc[256 + e]) >> 32)
+      : static_cast<uint32_t>(nt_load_u64(&desc[288 + e]) & 0xffffffffu);
   const int nt = static_cast<int>(meta & 0xffu);
   int tids[MAX_NT];
   int mid_base = 0;
@@ -1038,10 +1055,10 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w1w3_swiglu_aq_impl(
     mid_base = static_cast<int>((meta >> 40) & 0xffu);
   }
 
-  const uint8_t* w1_code  = cache_base + desc[0  + e];
-  const uint8_t* w1_scale = cache_base + desc[32 + e];
-  const uint8_t* w3_code  = cache_base + desc[64 + e];
-  const uint8_t* w3_scale = cache_base + desc[96 + e];
+  const uint8_t* w1_code  = cache_base + nt_load_u64(&desc[0  + e]);
+  const uint8_t* w1_scale = cache_base + nt_load_u64(&desc[32 + e]);
+  const uint8_t* w3_code  = cache_base + nt_load_u64(&desc[64 + e]);
+  const uint8_t* w3_scale = cache_base + nt_load_u64(&desc[96 + e]);
 
   const int nblk = K >> 5;
   const int s_stride = pal32 ? (nblk >> 2) : nblk;
@@ -1097,9 +1114,9 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w1w3_swiglu_aq_impl(
     if ((nblk & 31) != 0 && has_tail) {
       int blk = tail_start + lane;
       u32x4 wc1 = nt_load_b128(w1r + (size_t)blk * 16);
-      uint8_t sb1 = read_scale_e8m0(s1r, blk, pal32);
+      uint8_t sb1 = read_scale_e8m0_coh(s1r, blk, pal32);
       u32x4 wc3 = nt_load_b128(w3r + (size_t)blk * 16);
-      uint8_t sb3 = read_scale_e8m0(s3r, blk, pal32);
+      uint8_t sb3 = read_scale_e8m0_coh(s3r, blk, pal32);
       mxfp4_dual_block_dot_vopd<MAX_NT>(acc_g, acc_u, wc1, sb1, wc3, sb3, x4, k_u32x4, blk, nt, tids);
     }
 #pragma unroll
@@ -1187,7 +1204,7 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w2_accum_impl(
   const int tail_start = full_chunks << 5;
   const bool has_tail = (tail_start + lane) < nblk;
 
-  const int eff_count = (count < 0) ? static_cast<int>(desc[320]) : count;
+  const int eff_count = (count < 0) ? static_cast<int>(nt_load_u64(&desc[320])) : count;
   float y_tok[MAX_T];
 #pragma unroll
   for (int t = 0; t < MAX_T; ++t) y_tok[t] = 0.0f;
@@ -1195,8 +1212,8 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w2_accum_impl(
 
 #pragma unroll 1
   for (int e = 0; e < eff_count; ++e) {
-    const uint64_t meta = desc[192 + e];
-    const uint64_t pal_rw4 = desc[288 + e];
+    const uint64_t meta = nt_load_u64(&desc[192 + e]);
+    const uint64_t pal_rw4 = nt_load_u64(&desc[288 + e]);
     const uint32_t pal32 = static_cast<uint32_t>(pal_rw4 & 0xffffffffu);
     const int s_stride = pal32 ? (nblk >> 2) : nblk;
     const bool s_al8 = ((s_stride & 7) == 0);
@@ -1208,8 +1225,8 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w2_accum_impl(
     if constexpr (MAX_NT > 3) tids[3] = static_cast<int>((meta >> 32) & 0xffu);
     if constexpr (MAX_NT > 4) tids[4] = static_cast<int>((meta >> 48) & 0xffu);
     const int mid_base = static_cast<int>((meta >> 40) & 0xffu);
-    const uint64_t rw01 = desc[224 + e];
-    const uint64_t rw23 = desc[256 + e];
+    const uint64_t rw01 = nt_load_u64(&desc[224 + e]);
+    const uint64_t rw23 = nt_load_u64(&desc[256 + e]);
     float rws[MAX_NT];
     rws[0] = __uint_as_float(static_cast<uint32_t>(rw01 & 0xffffffffu));
     if constexpr (MAX_NT > 1) rws[1] = __uint_as_float(static_cast<uint32_t>(rw01 >> 32));
@@ -1220,8 +1237,8 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w2_accum_impl(
 #pragma unroll
     for (int i = 0; i < MAX_NT; ++i) mids[i] = i;
 
-    const uint8_t* wr = cache_base + desc[128 + e] + (size_t)row * k_half;
-    const uint8_t* sr = cache_base + desc[160 + e] + (size_t)row * s_stride;
+    const uint8_t* wr = cache_base + nt_load_u64(&desc[128 + e]) + (size_t)row * k_half;
+    const uint8_t* sr = cache_base + nt_load_u64(&desc[160 + e]) + (size_t)row * s_stride;
     const u32x4* x4 = reinterpret_cast<const u32x4*>(mid_batch_bf16 + (size_t)mid_base * K);
 
     float acc[MAX_NT];
@@ -1248,7 +1265,7 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w2_accum_impl(
       if (has_tail) {
         int tblk = tail_start + lane;
         wc_t = nt_load_b128(wr + (size_t)tblk * 16);
-        sb_t = read_scale_e8m0(sr, tblk, pal32);
+        sb_t = read_scale_e8m0_coh(sr, tblk, pal32);
       }
       mxfp4_block_dot_vopd<MAX_NT>(acc, wc, sb, x4, k_u32x4, blk, nt, mids);
       if (has_tail) {
@@ -1257,7 +1274,7 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w2_accum_impl(
     } else if (has_tail) {
       int blk = tail_start + lane;
       u32x4 wc = nt_load_b128(wr + (size_t)blk * 16);
-      uint8_t sb = read_scale_e8m0(sr, blk, pal32);
+      uint8_t sb = read_scale_e8m0_coh(sr, blk, pal32);
       mxfp4_block_dot_vopd<MAX_NT>(acc, wc, sb, x4, k_u32x4, blk, nt, mids);
     }
 #pragma unroll
@@ -1402,7 +1419,7 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w2_k2304_8l_impl(
   constexpr int k_half = K >> 1;  // 1152
   constexpr int k_u32x4 = K >> 3; // 288
 
-  const int eff_count = (count < 0) ? static_cast<int>(desc[320]) : count;
+  const int eff_count = (count < 0) ? static_cast<int>(nt_load_u64(&desc[320])) : count;
   float y_tok[MAX_T];
 #pragma unroll
   for (int t = 0; t < MAX_T; ++t) y_tok[t] = 0.0f;
@@ -1410,8 +1427,8 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w2_k2304_8l_impl(
 
 #pragma unroll 1
   for (int e = 0; e < eff_count; ++e) {
-    const uint64_t meta = desc[192 + e];
-    const uint64_t pal_rw4 = desc[288 + e];
+    const uint64_t meta = nt_load_u64(&desc[192 + e]);
+    const uint64_t pal_rw4 = nt_load_u64(&desc[288 + e]);
     const uint32_t pal32 = static_cast<uint32_t>(pal_rw4 & 0xffffffffu);
     const int s_stride = pal32 ? 18 : 72;
     const int nt = static_cast<int>(meta & 0xffu);
@@ -1422,8 +1439,8 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w2_k2304_8l_impl(
     if constexpr (MAX_NT > 3) tids[3] = static_cast<int>((meta >> 32) & 0xffu);
     if constexpr (MAX_NT > 4) tids[4] = static_cast<int>((meta >> 48) & 0xffu);
     const int mid_base = static_cast<int>((meta >> 40) & 0xffu);
-    const uint64_t rw01 = desc[224 + e];
-    const uint64_t rw23 = desc[256 + e];
+    const uint64_t rw01 = nt_load_u64(&desc[224 + e]);
+    const uint64_t rw23 = nt_load_u64(&desc[256 + e]);
     float rws[MAX_NT];
     rws[0] = __uint_as_float(static_cast<uint32_t>(rw01 & 0xffffffffu));
     if constexpr (MAX_NT > 1) rws[1] = __uint_as_float(static_cast<uint32_t>(rw01 >> 32));
@@ -1434,13 +1451,13 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w2_k2304_8l_impl(
 #pragma unroll
     for (int i = 0; i < MAX_NT; ++i) mids[i] = i;
 
-    const uint8_t* wr = cache_base + desc[128 + e] + (size_t)row * k_half;
-    const uint8_t* sr = cache_base + desc[160 + e] + (size_t)row * s_stride;
+    const uint8_t* wr = cache_base + nt_load_u64(&desc[128 + e]) + (size_t)row * k_half;
+    const uint8_t* sr = cache_base + nt_load_u64(&desc[160 + e]) + (size_t)row * s_stride;
     const u32x4* x4 = reinterpret_cast<const u32x4*>(mid_batch_bf16 + (size_t)mid_base * K);
 
     auto load_sc8 = [&](int ch) -> uint8_t {
-      if (pal32 == 0u) return sr[(ch << 3) + sub_lane];
-      uint16_t s16 = *reinterpret_cast<const uint16_t*>(sr + (ch << 1));
+      if (pal32 == 0u) return coh_load_u8(sr + (ch << 3) + sub_lane);
+      uint16_t s16 = coh_load_u16(reinterpret_cast<const uint16_t*>(sr + (ch << 1)));
       uint32_t code2 = (static_cast<uint32_t>(s16) >> (sub_lane << 1)) & 3u;
       return static_cast<uint8_t>(__builtin_amdgcn_perm(0u, pal32, code2));
     };
