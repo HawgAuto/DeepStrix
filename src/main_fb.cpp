@@ -44,11 +44,66 @@ static std::vector<int32_t> parse_ids_file(const std::string& path) {
   return parse_ids(ss.str());
 }
 
+static void print_usage(const char* prog) {
+  std::fprintf(stderr,
+      "DeepStrix (v0.0.0) — 100%% Lossless Full-Precision DeepSeek-V4.1-Flash-1214 (763B) on AMD Strix Halo\n"
+      "Pure libiree.so (ZERO HIP, ZERO ROCm runtime, ZERO XRT)\n\n"
+      "Usage: %s [options]\n\n"
+      "Model & Input:\n"
+      "  --model <dir>             Path to official DeepSeek-V4.1-Flash-1214 checkpoint\n"
+      "  --build-dir <dir>         Directory containing compiled .hsaco/.xdna binaries (default: build)\n"
+      "  --engram-meta <file>      Path to engram_meta.bin from gen_engram_meta.py (default: build/engram_meta.bin)\n"
+      "  --packed-dirs <d0,d1,...> Comma-separated repacked lossless 2-bit/multi-NVMe stripe dirs\n"
+      "  --tokens <id0,id1,...>    Comma-separated prompt token IDs\n"
+      "  --tokens-file <file>      Whitespace/comma-separated prompt token ID file\n"
+      "  --max-new <N>             Max new tokens to generate per turn (default: 64)\n"
+      "  --turns <N>               Number of consecutive turns to run (default: 1)\n\n"
+      "Memory, Cache & Context Sizing:\n"
+      "  --cache-gib <GiB>         Total ExpertCache (+6.5 GiB DSpark slab) RAM budget; 0=auto (default: 0)\n"
+      "  --headroom-gib <GiB>      Safety RAM clamp headroom; set 0 to disable clamping (default: 10.0)\n"
+      "  --engram-cache-mb <MiB>   O(1) BF16 Engram (PLE) LRU cache size in MiB (default: 1024)\n"
+      "  --max-seq <tokens>        Max KV/RoPE context length, up to 1048576 (1M = 1.86 GiB KV; default: 8192)\n"
+      "  --prefix-cache-mb <MiB>   In-RAM Block-128 BLAKE3 prefix KV cache budget (default: 512)\n"
+      "  --kv-cache-dir <dir>      Optional NVMe Tier-2 persistent KV prefix cache directory\n"
+      "  --no-prefix-cache         Disable Block-128 prefix KV caching\n"
+      "  --prefill-chunk <tokens>  Prefill chunk size for O(1) aliased scratch (default: 16384)\n\n"
+      "NVMe Streaming & Warm-Backbone Preload:\n"
+      "  --io-qd <N>               io_uring O_DIRECT queue depth (default: 64)\n"
+      "  --load-hot-experts <file> Preload persistent warm-backbone expert IDs sequentially on boot\n"
+      "  --save-hot-experts <file> Save top 2Q Am protected expert IDs on shutdown\n\n"
+      "Speculative Decoding (100%% Lossless TVD=0) & LM Head:\n"
+      "  --dspark-max-k <1..5>     Max DSpark draft tokens verified per step (default: 5)\n"
+      "  --no-dspark               Disable DSpark speculative drafter (pure T=1 / SAM decode)\n"
+      "  --no-dspark-slab          Disable 6.5 GiB GPU-direct 384-expert DSpark slab (stream via ExpertCache)\n"
+      "  --dspark-demand           Demand-load missing DSpark experts from SSD if slab disabled\n"
+      "  --no-dspark-shortlist     Disable 65536-vocab draft shortlist (use full 129280 vocab in draft)\n"
+      "  --no-sam                  Disable Graft Deep-SAM suffix drafter & Token Recycling\n"
+      "  --no-dynamic-verify       Disable online empirical dynamic verify length controller\n"
+      "  --spec-shed               Enable mid-pass speculative draft shedding under cold SSD bursts\n"
+      "  --no-spec-shed            Disable mid-pass speculative draft shedding (default)\n"
+      "  --spec-miss-budget <N>    Max cold SSD misses per draft token before shedding (default: 6)\n"
+      "  --no-head-screen          Disable 2-stage certified lossless 6-bit/4-bit LM head screen\n\n"
+      "XDNA 2 NPU Lookahead & Runtime:\n"
+      "  --npu-leads <1..5>        NPU 5-layer lookahead prefetch horizon in layers (default: 2)\n"
+      "  --npu-router-stride <1|2> Dispatch NPU router every N layers (default: 1)\n"
+      "  --npu-margin-d1 <float>   Score margin threshold for d+1 NPU prefetch (default: 0.0)\n"
+      "  --npu-margin-d2 <float>   Score margin threshold for d+2+ NPU prefetch (default: 0.05)\n"
+      "  --no-npu                  Disable XDNA 2 NPU entirely (GPU-only mode)\n"
+      "  --no-npu-router           Disable NPU 5-layer router lookahead\n"
+      "  --npu-prefill             Enable experimental NPU prefill GEMM offload (default: off)\n"
+      "  --no-npu-prefill          Disable NPU prefill GEMM offload (default)\n"
+      "  --no-prefetch             Disable speculative SSD expert prefetching\n"
+      "  --no-graphs               Disable reusable libiree FullBox command buffers\n"
+      "  --profile                 Print detailed per-stage GPU/SSD timing breakdown\n"
+      "  -h, --help                Show this help message and exit\n",
+      prog);
+}
+
 int main(int argc, char** argv) {
   Dsv41EngineFB::Options opts;
   opts.model_dir = "./DeepSeek-V4.1-Flash-1214";
-  opts.build_dir = "./build";
-  opts.engram_meta_path = "./build/engram_meta.bin";
+  opts.build_dir = "build";
+  opts.engram_meta_path = "build/engram_meta.bin";
   std::string token_csv = "0,151644,872,198";
   std::string tokens_file;
   int max_new = 64;
@@ -56,7 +111,11 @@ int main(int argc, char** argv) {
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
-    if (a == "--model" && i + 1 < argc) opts.model_dir = argv[++i];
+    if (a == "-h" || a == "--help") {
+      print_usage(argv[0]);
+      return 0;
+    }
+    else if (a == "--model" && i + 1 < argc) opts.model_dir = argv[++i];
     else if (a == "--build-dir" && i + 1 < argc) opts.build_dir = argv[++i];
     else if (a == "--engram-meta" && i + 1 < argc) opts.engram_meta_path = argv[++i];
     else if (a == "--packed-dirs" && i + 1 < argc) opts.packed_dirs = parse_csv(argv[++i]);

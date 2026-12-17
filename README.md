@@ -116,6 +116,103 @@ python3 gen_engram_meta.py /path/to/DeepSeek-V4.1-Flash-1214 build/engram_meta.b
 
 ---
 
+## Configuration & Tuning Reference
+
+Run `./build/dsv41-fullbox --help` at any time to see the complete flag list.
+
+### RAM Budget Formula (Shape to Your Hardware!)
+
+Because DeepStrix's `prefill_ring` is **borrowed in-place (`0 B` extra `mmap`)** and its `16K` prefill arena is **strictly `O(1)` (`1.80 GiB`, zero growth at `64K–1M`)**, total unified RAM usage is completely predictable:
+
+```text
+Total RAM ≈ OS (~4-8 GiB)
+          + Resident Weights & Head Screen (9.2 GiB with DSpark / 8.8 GiB --no-dspark)
+          + KV + RoPE Tables (0.06 GiB @ 32K  |  0.24 GiB @ 128K  |  1.86 GiB @ 1M)
+          + --cache-gib (ExpertCache; includes 6.5 GiB DSpark slab when DSpark enabled)
+          + --engram-cache-mb (default 1.0 GiB; 2.0 GiB gives 98-99.9% hit+dedup)
+          + --prefix-cache-mb (default 0.5 GiB)
+          + Temp Prefill Scratch:
+              - 1.80 GiB fixed O(1) (chunked prefill, 16K..1M)
+              - OR 3.41 GiB (32K Layer-First, auto if >=5.0 GiB free)
+              - OR 5.69 GiB (64K Layer-First, auto if >=7.5 GiB free — 4x less SSD!)
+```
+
+> **Linux Swap Tip (128 GB systems pushing >90 GiB cache):** Linux `kswapd` will aggressively swap out anonymous pages above ~88% RAM usage and tank NVMe preload from `5.8 GB/s` to `<1 GB/s`. Disable swap before running max-capacity configs:
+> ```bash
+> sudo swapoff -a && sudo sysctl -w vm.swappiness=0
+> ```
+
+### Ready-to-Copy Memory-Shape Recipes
+
+| Hardware / Goal | Recommended Flags | Behavior |
+|---|---|---|
+| **128 GB — Max Decode Cache + 1M Context** | `--cache-gib 98 --engram-cache-mb 2048 --headroom-gib 0 --max-seq 1048576` | **~5,806 expert slots** + `1M` KV + `2 GiB` Engram; uses `O(1)` `1.80 GiB` scratch across `4K–1M` (at `4K` / short ctx, even `--cache-gib 100..102` fits!) |
+| **128 GB — Fastest `64K` Prefill (`4×` Less SSD)** | `--cache-gib 88 --engram-cache-mb 2048 --headroom-gib 0 --max-seq 1048576` | Auto-activates **64K single-SSD-pass Layer-First** (`5.69 GiB` scratch, `~496–507 tok/s`) + `~5,214` cached experts |
+| **128 GB — Balanced Default (Desktop + Apps)** | `--cache-gib 0 --headroom-gib 12 --engram-cache-mb 1024 --max-seq 65536` | Auto-sizes ExpertCache to `MemAvailable - 12 GiB` with safe desktop headroom |
+| **96 GB Strix Halo** | `--cache-gib 68 --engram-cache-mb 1024 --headroom-gib 6 --max-seq 131072` | `~4,000` cached experts + `128K` KV + `64K` Layer-First headroom |
+| **64 GB Strix Halo** | `--cache-gib 38 --engram-cache-mb 512 --headroom-gib 4 --max-seq 65536` | `~2,200` cached experts (or add `--no-dspark-slab` to reclaim `+6.5 GiB` for main experts) |
+
+### Memory, Cache & Context Knobs
+
+| Flag | Default | Description |
+|---|---:|---|
+| `--cache-gib <GiB>` | `0` (auto) | Total unified RAM budget for `ExpertCache` (when DSpark slab is enabled and `>= 20 GiB`, `6.5 GiB` is reserved for the 384-expert GPU-direct DSpark slab and the rest goes to main routed experts). |
+| `--headroom-gib <GiB>` | `10.0` | Clamps `--cache-gib` to `MemAvailable - headroom`. Set **`0`** to build directly to physical RAM limits with no clamp. |
+| `--engram-cache-mb <MiB>` | `1024` | Size of the `O(1)` BF16 Engram (PLE N-gram) LRU cache in MiB (`1024` = 2M rows, `2048` = 4M rows -> `98–99.9%` hit+dedup on 4K–64K prompts). |
+| `--max-seq <tokens>` | `8192` | Maximum sequence length for persistent KV + RoPE tables (up to **`1048576`** = 1M context in only **`1.86 GiB`**!). |
+| `--prefix-cache-mb <MiB>` | `512` | In-RAM Block-128 BLAKE3-128 prefix KV ring cache budget. |
+| `--kv-cache-dir <dir>` | *(off)* | Optional NVMe Tier-2 persistent KV prefix cache directory for instant cross-run prefix restoration. |
+| `--no-prefix-cache` | *(on)* | Disable Block-128 prefix KV caching. |
+| `--prefill-chunk <tokens>` | `16384` | Chunk size for `O(1)` aliased prefill scratch (smaller chunks reduce scratch linearly, e.g. `8192` ≈ `0.95 GiB`). |
+
+### Storage, NVMe & Warm-Backbone Knobs
+
+| Flag | Default | Description |
+|---|---:|---|
+| `--packed-dirs <d0,d1,...>` | *(off)* | Comma-separated directories produced by `dsv41-repack` (lossless 2-bit E8M0 scale palettes + multi-NVMe round-robin RAID-0 striping). |
+| `--io-qd <N>` | `64` | `io_uring` `O_DIRECT` async queue depth (`64` saturates Gen4/Gen5 NVMe). |
+| `--load-hot-experts <file>` | *(off)* | Sequentially preloads saved warm-backbone experts on boot (`~5.5–5.8 GB/s`) so Turn 1 starts at 95–98% cache hit rate. |
+| `--save-hot-experts <file>` | *(off)* | Saves the top 2Q `Am` protected expert IDs to disk on clean shutdown. |
+
+### Speculative Decoding (`TVD = 0`) & LM Head Knobs
+
+| Flag | Default | Description |
+|---|---:|---|
+| `--dspark-max-k <1..5>` | `5` | Maximum DSpark draft tokens verified per pass (`5` for short/medium ctx; `2` is often optimal at long ctx). |
+| `--no-dspark` | *(on)* | Disable DSpark speculative drafting (pure greedy `T=1` or Deep-SAM only; saves `6.5 GiB` slab + `0.4 GiB` draft weights). |
+| `--no-dspark-slab` | *(on)* | Disable the resident `6.5 GiB` 384-expert DSpark slab and stream draft experts through `ExpertCache` instead. |
+| `--dspark-demand` | *(off)* | When `--no-dspark-slab` is set, demand-load missing DSpark experts from SSD instead of skipping them. |
+| `--no-dspark-shortlist` | *(on)* | Disable 65,536-token vocab shortlist inside DSpark drafting (still `TVD = 0` exact either way). |
+| `--no-sam` | *(on)* | Disable 3-regime `Graft` Deep-SAM suffix drafter and `<1 MiB` Token Recycling. |
+| `--no-dynamic-verify` | *(on)* | Disable online empirical verification-length controller (always verify full `--dspark-max-k`). |
+| `--spec-shed` / `--no-spec-shed` | *(off)* | Opt-in mid-pass draft token shedding under heavy cold SSD miss bursts (`--spec-miss-budget <N>`, default `6`). |
+| `--no-head-screen` | *(on)* | Disable the 2-stage certified lossless 6-bit/4-bit LM head screen (runs full BF16 `lm_head`). |
+
+### XDNA 2 NPU Lookahead & Runtime Knobs
+
+| Flag | Default | Description |
+|---|---:|---|
+| `--npu-leads <1..5>` | `2` | How many layers ahead (`l+1 .. l+N`) the 32-core XDNA 2 NPU 5-layer router prefetches cold experts. |
+| `--npu-router-stride <1\|2>` | `1` | Run the NPU 5-layer router every `1` layer (highest recall) or every `2` layers. |
+| `--npu-margin-d1` / `--npu-margin-d2` | `0.0` / `0.05` | Minimum router score margin above the 7th expert required to fire `d+1` / `d+2+` speculative SSD prefetches. |
+| `--no-npu` / `--no-npu-router` | *(on)* | Disable XDNA 2 NPU entirely (GPU-only) or disable only NPU router lookahead. |
+| `--npu-prefill` | *(off)* | Opt-in experimental NPU prefill GEMM offload (adds `52 MiB` staging). |
+| `--no-prefetch` | *(on)* | Disable all speculative SSD expert prefetching (demand reads only). |
+| `--no-graphs` | *(on)* | Disable reusable `libiree` FullBox command buffers. |
+| `--profile` | *(off)* | Print detailed per-stage GPU/attention/MoE/SSD timing breakdowns. |
+
+### Environment Variable Overrides (Advanced)
+
+| Env Var | Default | Effect |
+|---|---:|---|
+| `DSV41_SUPER_CHUNK` | *(auto)* | Force Layer-First super-block size in tokens (e.g. `65536`, `32768`, `16384`), bypassing committed-headroom auto-selection. |
+| `DSV41_ATTN_TILE` | `4096` | Attention query tile size during prefill (lower values such as `2048` further reduce peak arena RAM). |
+| `DSV41_MMAP_PREFILL_RING=1` | *(borrowed)* | Force legacy separate `2.24 GiB` `mmap` 128-slot prefill ring instead of borrowing `80` raw slots inside `ExpertCache`. |
+| `DSV41_TRACE_TIMING=1` | *(off)* | Emit fine-grained per-stage decode latency trace (`emb`, `front_sub`, `wait_rtr`, `cpu_route`, `moe_sub`, `npu`, `head`, `dspark`). |
+| `DSV41_PRINT_ALL_TURNS=1` | *(turn 1)* | Print generated token IDs to stdout on every turn (not just Turn 1). |
+
+---
+
 ## Contributing & Community Policy
 
 **PRs and Issues are warmly welcomed!** Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) before submitting.
