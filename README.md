@@ -1,6 +1,6 @@
 # DeepStrix (`v0.0.0`)
 
-**No-compromise, 100% lossless full-precision DeepSeek-V4.1-Flash-1214 (763B) on AMD Strix Halo.**
+**Expirimental, 100% lossless full-precision DeepSeek-V4.1-Flash-1214 (763B) on AMD Strix Halo.**
 
 > **Zero weight quantization shortcuts. Zero HIP. Zero ROCm runtime. Zero XRT. Up to 1,048,576 (1M) context in < 2 GiB KV.**
 
