@@ -251,6 +251,12 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
                  (int)k_npu_wo_b_.valid(), (int)k_npu_wq_b_.valid(),
                  (int)k_npu_sh_w13_.valid(), (int)k_npu_sh_w2_.valid(),
                  (int)k_npu_dec_router5_.valid());
+    if (!k_npu_dec_router5_.valid()) {
+      std::fprintf(stderr,
+                   "[FullBoxKernels] WARNING: %s/xdna/i8_dec8_2048x5120.xdna not found — "
+                   "XDNA 2 NPU 5-layer router lookahead is inactive (run 'make xdna' with loom-compile to enable)!\n",
+                   build_dir.c_str());
+    }
   }
 }
 

@@ -1,23 +1,25 @@
 # DeepStrix — Pure libiree.so (ZERO HIP / ZERO ROCm runtime / ZERO XRT) Build System
 # Targets AMD Strix Halo (gfx1151 RDNA 3.5 GPU + XDNA 2 AIE2P NPU)
 
-HIPCC    ?= hipcc
-BUNDLER  ?= /opt/rocm/lib/llvm/bin/clang-offload-bundler
-CXX      ?= g++
-PYTHON   ?= python3
+HIPCC        ?= hipcc
+BUNDLER      ?= /opt/rocm/lib/llvm/bin/clang-offload-bundler
+CXX          ?= g++
+PYTHON       ?= python3
+LOOM_COMPILE ?= $(shell command -v loom-compile 2>/dev/null || echo $(HOME)/.local/bin/loom-compile)
 
 # Point these to your IREE AMD HAL headers & libiree.so directory
 IREE_INC_SRC   ?= $(HOME)/xdna-engine/hrx-headers/runtime/src
 IREE_INC_BUILD ?= $(HOME)/xdna-engine/hrx-headers/build/runtime/src
 IREE_LIB_DIR   ?= $(HOME)/xdna-engine/.venv/bin
 
-BUILD    := build
-GPU_ARCH := gfx1151
+BUILD       := build
+GPU_ARCH    := gfx1151
+XDNA_TARGET ?= amd.xdna.aie2p:amd.xdna.strix_halo.17f0_11
 GENCO_FLAGS := --genco --offload-arch=$(GPU_ARCH) -O3 -std=c++20 -Isrc
-CXXFLAGS := -O3 -std=c++20 -march=native -Wall -Wextra -Wno-unused-parameter \
-            -DDSV41_NO_HIP -Isrc \
-            -isystem $(IREE_INC_SRC) -isystem $(IREE_INC_BUILD)
-LDFLAGS  := -L$(IREE_LIB_DIR) -Wl,-rpath,$(IREE_LIB_DIR) -liree -lpthread -lm
+CXXFLAGS    := -O3 -std=c++20 -march=native -Wall -Wextra -Wno-unused-parameter \
+               -DDSV41_NO_HIP -Isrc \
+               -isystem $(IREE_INC_SRC) -isystem $(IREE_INC_BUILD)
+LDFLAGS     := -L$(IREE_LIB_DIR) -Wl,-rpath,$(IREE_LIB_DIR) -liree -lpthread -lm
 
 FULLBOX_SRCS := \
 	src/main_fb.cpp \
@@ -31,13 +33,22 @@ FULLBOX_SRCS := \
 	src/prefix_ring.cpp
 
 HSACOS := $(BUILD)/fp8.hsaco $(BUILD)/ops.hsaco $(BUILD)/mxfp4.hsaco
+XDNA_ROUTER := $(BUILD)/xdna/i8_dec8_2048x5120.xdna
+XDNA_PREFILL := \
+	$(BUILD)/xdna/i8_pf512_128_5120x8192.xdna \
+	$(BUILD)/xdna/i8_pf512_128_32768x1280.xdna \
+	$(BUILD)/xdna/i8_pf512_128_5120x5120.xdna \
+	$(BUILD)/xdna/i8_pf512_128_5120x2304.xdna
 
-.PHONY: all hsaco audit check-ldd clean
+.PHONY: all hsaco xdna xdna-all xdna-optional audit check-ldd clean
 
-all: $(HSACOS) $(BUILD)/dsv41-fullbox $(BUILD)/dsv41-repack
+all: $(HSACOS) $(BUILD)/dsv41-fullbox $(BUILD)/dsv41-repack xdna-optional
 
 $(BUILD):
 	mkdir -p $(BUILD)
+
+$(BUILD)/xdna:
+	mkdir -p $(BUILD)/xdna
 
 $(BUILD)/fp8.hsaco: src/dsv41_kernels_fp8.hip | $(BUILD)
 	TMPDIR=/tmp $(HIPCC) $(GENCO_FLAGS) $< -o $(BUILD)/fp8.co
@@ -51,7 +62,21 @@ $(BUILD)/mxfp4.hsaco: src/dsv41_kernels_mxfp4.hip | $(BUILD)
 	TMPDIR=/tmp $(HIPCC) $(GENCO_FLAGS) $< -o $(BUILD)/mxfp4.co
 	$(BUNDLER) -type=o -targets=hipv4-amdgcn-amd-amdhsa--$(GPU_ARCH) -input=$(BUILD)/mxfp4.co -output=$@ -unbundle
 
+$(BUILD)/xdna/%.xdna: kernels/xdna/%.loom | $(BUILD)/xdna
+	$(LOOM_COMPILE) --target=$(XDNA_TARGET) $< --output=$@
+
 hsaco: $(HSACOS)
+
+xdna: $(XDNA_ROUTER)
+
+xdna-all: $(XDNA_ROUTER) $(XDNA_PREFILL)
+
+xdna-optional:
+	@if [ -x "$(LOOM_COMPILE)" ]; then \
+		$(MAKE) --no-print-directory $(XDNA_ROUTER); \
+	else \
+		echo "WARNING: loom-compile not found ($(LOOM_COMPILE)); skipping $(XDNA_ROUTER) (XDNA 2 NPU router lookahead will be inactive until 'make xdna' is run)."; \
+	fi
 
 $(BUILD)/dsv41-fullbox: $(FULLBOX_SRCS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) $(FULLBOX_SRCS) $(LDFLAGS) -o $@
@@ -71,4 +96,4 @@ check-ldd: $(BUILD)/dsv41-fullbox
 	@ldd $(BUILD)/dsv41-fullbox | grep -Ei 'hip|hsa|rocm|xrt|amdxdna' && { echo "ERROR: forbidden runtime dependency found!"; exit 1; } || echo "OK: ZERO HIP/HSA/ROCm/XRT runtime dependencies!"
 
 clean:
-	rm -rf $(BUILD)/*.co $(BUILD)/*.hsaco $(BUILD)/dsv41-fullbox $(BUILD)/dsv41-repack
+	rm -rf $(BUILD)/*.co $(BUILD)/*.hsaco $(BUILD)/xdna/*.xdna $(BUILD)/dsv41-fullbox $(BUILD)/dsv41-repack

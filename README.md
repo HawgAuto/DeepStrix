@@ -79,7 +79,10 @@ Measured on a single **GMKtec NucBox EVO-X2** (AMD Ryzen AI Max+ 395 / Strix Hal
 ### 2. Build & Verify ISA + Zero-HIP/XRT
 ```bash
 # Point IREE_INC_SRC / IREE_INC_BUILD / IREE_LIB_DIR to your libiree installation
+# Automatically compiles build/xdna/i8_dec8_2048x5120.xdna when loom-compile is available!
 make -j
+make xdna       # Explicitly build the 32-core XDNA 2 NPU 5-layer lookahead router (.xdna)
+make xdna-all   # Also build optional experimental NPU prefill GEMM kernels (--npu-prefill)
 make audit      # Verifies w64=0 spills=0 scratch_ops=0 v_div_ops=0 on all 310 kernels
 make check-ldd  # Verifies ZERO HIP / ROCm runtime / HSA / XRT dependencies
 ```
@@ -119,6 +122,8 @@ python3 gen_engram_meta.py /path/to/DeepSeek-V4.1-Flash-1214 build/engram_meta.b
 ## Configuration & Tuning Reference
 
 Run `./build/dsv41-fullbox --help` at any time to see the complete flag list.
+
+> **All flagship optimizations are ENABLED by default:** DSpark speculative drafting (`--dspark-max-k 5`), the `6.5 GiB` GPU-direct 384-expert DSpark slab, 65K draft shortlist, 3-regime Graft Deep-SAM + Token Recycling, online dynamic verify, 2-stage lossless 6-bit/4-bit LM head screen, XDNA 2 NPU 5-layer router lookahead (`--npu-leads 2`), speculative SSD prefetching (`--io-qd 64`), reusable `libiree` command graphs, and Block-128 prefix KV caching are **all ON out of the box**. Every `--no-*` flag below is an opt-out override.
 
 ### RAM Budget Formula (Shape to Your Hardware!)
 
@@ -162,7 +167,7 @@ Total RAM ≈ OS (~4-8 GiB)
 | `--max-seq <tokens>` | `8192` | Maximum sequence length for persistent KV + RoPE tables (up to **`1048576`** = 1M context in only **`1.86 GiB`**!). |
 | `--prefix-cache-mb <MiB>` | `512` | In-RAM Block-128 BLAKE3-128 prefix KV ring cache budget. |
 | `--kv-cache-dir <dir>` | *(off)* | Optional NVMe Tier-2 persistent KV prefix cache directory for instant cross-run prefix restoration. |
-| `--no-prefix-cache` | *(on)* | Disable Block-128 prefix KV caching. |
+| `--no-prefix-cache` | **Prefix cache ON** *(opt-out)* | Disable Block-128 prefix KV caching. |
 | `--prefill-chunk <tokens>` | `16384` | Chunk size for `O(1)` aliased prefill scratch (smaller chunks reduce scratch linearly, e.g. `8192` ≈ `0.95 GiB`). |
 
 ### Storage, NVMe & Warm-Backbone Knobs
@@ -179,14 +184,14 @@ Total RAM ≈ OS (~4-8 GiB)
 | Flag | Default | Description |
 |---|---:|---|
 | `--dspark-max-k <1..5>` | `5` | Maximum DSpark draft tokens verified per pass (`5` for short/medium ctx; `2` is often optimal at long ctx). |
-| `--no-dspark` | *(on)* | Disable DSpark speculative drafting (pure greedy `T=1` or Deep-SAM only; saves `6.5 GiB` slab + `0.4 GiB` draft weights). |
-| `--no-dspark-slab` | *(on)* | Disable the resident `6.5 GiB` 384-expert DSpark slab and stream draft experts through `ExpertCache` instead. |
+| `--no-dspark` | **DSpark ON** *(opt-out)* | Disable DSpark speculative drafting (pure greedy `T=1` or Deep-SAM only; saves `6.5 GiB` slab + `0.4 GiB` draft weights). |
+| `--no-dspark-slab` | **Slab ON** *(opt-out)* | Disable the resident `6.5 GiB` 384-expert DSpark slab and stream draft experts through `ExpertCache` instead. |
 | `--dspark-demand` | *(off)* | When `--no-dspark-slab` is set, demand-load missing DSpark experts from SSD instead of skipping them. |
-| `--no-dspark-shortlist` | *(on)* | Disable 65,536-token vocab shortlist inside DSpark drafting (still `TVD = 0` exact either way). |
-| `--no-sam` | *(on)* | Disable 3-regime `Graft` Deep-SAM suffix drafter and `<1 MiB` Token Recycling. |
-| `--no-dynamic-verify` | *(on)* | Disable online empirical verification-length controller (always verify full `--dspark-max-k`). |
+| `--no-dspark-shortlist` | **Shortlist ON** *(opt-out)* | Disable 65,536-token vocab shortlist inside DSpark drafting (still `TVD = 0` exact either way). |
+| `--no-sam` | **Deep-SAM ON** *(opt-out)* | Disable 3-regime `Graft` Deep-SAM suffix drafter and `<1 MiB` Token Recycling. |
+| `--no-dynamic-verify` | **Dynamic verify ON** *(opt-out)* | Disable online empirical verification-length controller (always verify full `--dspark-max-k`). |
 | `--spec-shed` / `--no-spec-shed` | *(off)* | Opt-in mid-pass draft token shedding under heavy cold SSD miss bursts (`--spec-miss-budget <N>`, default `6`). |
-| `--no-head-screen` | *(on)* | Disable the 2-stage certified lossless 6-bit/4-bit LM head screen (runs full BF16 `lm_head`). |
+| `--no-head-screen` | **Head screen ON** *(opt-out)* | Disable the 2-stage certified lossless 6-bit/4-bit LM head screen (runs full BF16 `lm_head`). |
 
 ### XDNA 2 NPU Lookahead & Runtime Knobs
 
@@ -195,10 +200,10 @@ Total RAM ≈ OS (~4-8 GiB)
 | `--npu-leads <1..5>` | `2` | How many layers ahead (`l+1 .. l+N`) the 32-core XDNA 2 NPU 5-layer router prefetches cold experts. |
 | `--npu-router-stride <1\|2>` | `1` | Run the NPU 5-layer router every `1` layer (highest recall) or every `2` layers. |
 | `--npu-margin-d1` / `--npu-margin-d2` | `0.0` / `0.05` | Minimum router score margin above the 7th expert required to fire `d+1` / `d+2+` speculative SSD prefetches. |
-| `--no-npu` / `--no-npu-router` | *(on)* | Disable XDNA 2 NPU entirely (GPU-only) or disable only NPU router lookahead. |
+| `--no-npu` / `--no-npu-router` | **NPU + Router ON** *(opt-out)* | Disable XDNA 2 NPU entirely (GPU-only) or disable only NPU router lookahead. |
 | `--npu-prefill` | *(off)* | Opt-in experimental NPU prefill GEMM offload (adds `52 MiB` staging). |
-| `--no-prefetch` | *(on)* | Disable all speculative SSD expert prefetching (demand reads only). |
-| `--no-graphs` | *(on)* | Disable reusable `libiree` FullBox command buffers. |
+| `--no-prefetch` | **Prefetch ON** *(opt-out)* | Disable all speculative SSD expert prefetching (demand reads only). |
+| `--no-graphs` | **Cmd graphs ON** *(opt-out)* | Disable reusable `libiree` FullBox command buffers. |
 | `--profile` | *(off)* | Print detailed per-stage GPU/attention/MoE/SSD timing breakdowns. |
 
 ### Environment Variable Overrides (Advanced)
