@@ -29,6 +29,20 @@ struct alignas(16) GroupedGatherSpan {
 };
 static_assert(sizeof(GroupedGatherSpan) == 16, "GroupedGatherSpan must be 16B");
 
+struct alignas(64) Pf8ExpertDesc {
+  uint64_t w1_code_off;
+  uint64_t w1_scale_off;
+  uint64_t w3_code_off;
+  uint64_t w3_scale_off;
+  uint64_t w2_code_off;
+  uint64_t w2_scale_off;
+  uint32_t row_idx_off;
+  uint32_t mid_base;
+  uint32_t nt;
+  uint32_t pal32;
+};
+static_assert(sizeof(Pf8ExpertDesc) == 64, "Pf8ExpertDesc must be 64B");
+
 // Pure zero-HIP / zero-ROCm / zero-XRT GPU+NPU kernel registry backed by libiree.so (.hsaco + .xdna)!
 class FullBoxKernels {
  public:
@@ -67,6 +81,15 @@ class FullBoxKernels {
   void mxfp4_batch_pf3_w2_accum_off(const FbBuf& y_acc, const FbBuf& mid_batch,
                                     const FbBuf& cache_buf, const FbBuf& desc_buf,
                                     size_t desc_off, int count, int N, int K);
+  // Wave 56B (Brief #7 §4): Batched Prefill 32-bit-Token-Index VOPD for up to 32 small (nt=1..8) experts!
+  void mxfp4_batch_pf8_w1w3_swiglu_aq_off(const FbBuf& mid_batch, const FbBuf& x_bf16,
+                                          const FbBuf& cache_buf, const FbBuf& row_idxs,
+                                          const FbBuf& desc_buf, size_t desc_off,
+                                          int count, int N, int K, float limit);
+  void mxfp4_batch_pf8_w2_accum_off(const FbBuf& y_acc, const FbBuf& mid_batch,
+                                    const FbBuf& cache_buf, const FbBuf& row_idxs,
+                                    const FbBuf& route_wts, const FbBuf& desc_buf,
+                                    size_t desc_off, int count, int N, int K);
   void dspark_build_dedup4_desc(const FbBuf& desc_buf, size_t desc_off,
                                 const FbBuf& topk_idx, const FbBuf& topk_w,
                                 const FbBuf& slab_meta, int dl, int B, int top_k, int n_exp);
@@ -95,11 +118,11 @@ class FullBoxKernels {
   void mxfp4_grouped_w1w3_swiglu_aq(const FbBuf& mid_bf16, const FbBuf& x_bf16, const FbBuf& xgath_bf16,
                                     const FbBuf& wbuf, const FbBuf& row_idxs,
                                     const FbBuf& tiles, size_t tiles_off, int n_tiles,
-                                    int N, int K, float limit, bool is_tail);
+                                    int N, int K, float limit, int tail_mode);
   void mxfp4_grouped_w2_scatter(const FbBuf& y_acc, const FbBuf& mid_bf16, const FbBuf& wbuf,
                                 const FbBuf& row_idxs, const FbBuf& route_wts,
                                 const FbBuf& tiles, size_t tiles_off, int n_tiles,
-                                int N, int K, bool is_tail);
+                                int N, int K, int tail_mode);
 
   // FP8 resident linear kernels
   void fp8_gemv(const FbBuf& y, size_t y_off, const FbBuf& x, size_t x_off,
@@ -451,6 +474,8 @@ class FullBoxKernels {
   FbKernel k_mx_batch_dedup4_w2_k2304_8l_slab_;
   FbKernel k_mx_batch_pf3_w1w3_;
   FbKernel k_mx_batch_pf3_w2_;
+  FbKernel k_mx_batch_pf8_w1w3_;
+  FbKernel k_mx_batch_pf8_w2_;
   FbKernel k_dspark_build_desc_;
   FbKernel k_mx_w2_scatter_[7]; // [nt - 2] for nt = 2..8
   FbKernel k_swiglu_aq_;
@@ -463,8 +488,10 @@ class FullBoxKernels {
   FbKernel k_mx_wmma_w2_scatter_;
   FbKernel k_gather_grouped_;
   FbKernel k_mx_grp_w1w3_128_;
+  FbKernel k_mx_grp_w1w3_32x128_;
   FbKernel k_mx_grp_w1w3_tail_;
   FbKernel k_mx_grp_w2_256_;
+  FbKernel k_mx_grp_w2_32x256_;
   FbKernel k_mx_grp_w2_tail_;
 
   // FP8 kernels

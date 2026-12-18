@@ -80,9 +80,13 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
   k_mx_wmma_w2_scatter_ = fb.get_kernel(ex_mx, "k_mxfp4_wmma_w2_scatter_add");
   k_gather_grouped_     = fb.get_kernel(ex_mx, "k_gather_rows_grouped_bf16");
   k_mx_grp_w1w3_128_    = fb.get_kernel(ex_mx, "k_mxfp4_grouped_w1w3_swiglu_aq_128");
+  k_mx_grp_w1w3_32x128_ = fb.get_kernel(ex_mx, "k_mxfp4_grouped_w1w3_swiglu_aq_32x128");
   k_mx_grp_w1w3_tail_   = fb.get_kernel(ex_mx, "k_mxfp4_grouped_w1w3_swiglu_aq_tail");
   k_mx_grp_w2_256_      = fb.get_kernel(ex_mx, "k_mxfp4_grouped_w2_scatter_128x256");
+  k_mx_grp_w2_32x256_   = fb.get_kernel(ex_mx, "k_mxfp4_grouped_w2_scatter_32x256");
   k_mx_grp_w2_tail_     = fb.get_kernel(ex_mx, "k_mxfp4_grouped_w2_scatter_tail");
+  k_mx_batch_pf8_w1w3_  = fb.get_kernel(ex_mx, "k_mxfp4_batch_pf8_w1w3_swiglu_aq_off");
+  k_mx_batch_pf8_w2_    = fb.get_kernel(ex_mx, "k_mxfp4_batch_pf8_w2_accum_off");
 
   // 2. FP8 kernels
   for (int t = 1; t <= 8; ++t) {
@@ -591,10 +595,38 @@ void FullBoxKernels::gather_rows_grouped_bf16(const FbBuf& dst, const FbBuf& src
   fb_->dispatch_gpu(k_gather_grouped_, static_cast<uint32_t>(total_rows), 1, 1, 256, 1, 1, refs, 4, c, sizeof(c));
 }
 
+void FullBoxKernels::mxfp4_batch_pf8_w1w3_swiglu_aq_off(
+    const FbBuf& mid_batch, const FbBuf& x_bf16,
+    const FbBuf& cache_buf, const FbBuf& row_idxs,
+    const FbBuf& desc_buf, size_t desc_off,
+    int count, int N, int K, float limit) {
+  if (count <= 0) return;
+  iree_hal_buffer_ref_t refs[5] = {
+      mid_batch.ref(), x_bf16.ref(), cache_buf.ref(), row_idxs.ref(), desc_buf.ref(desc_off),
+  };
+  #pragma pack(push, 1)
+  struct { int32_t count, N, K; float lim; } c{count, N, K, limit};
+  #pragma pack(pop)
+  fb_->dispatch_gpu(k_mx_batch_pf8_w1w3_, (N + 31) / 32, static_cast<uint32_t>(count), 1, 256, 1, 1, refs, 5, &c, sizeof(c));
+}
+
+void FullBoxKernels::mxfp4_batch_pf8_w2_accum_off(
+    const FbBuf& y_acc, const FbBuf& mid_batch,
+    const FbBuf& cache_buf, const FbBuf& row_idxs,
+    const FbBuf& route_wts, const FbBuf& desc_buf,
+    size_t desc_off, int count, int N, int K) {
+  if (count <= 0) return;
+  iree_hal_buffer_ref_t refs[6] = {
+      y_acc.ref(), mid_batch.ref(), cache_buf.ref(), row_idxs.ref(), route_wts.ref(), desc_buf.ref(desc_off),
+  };
+  int32_t c[3] = {count, N, K};
+  fb_->dispatch_gpu(k_mx_batch_pf8_w2_, (N + 7) / 8, static_cast<uint32_t>(count), 1, 256, 1, 1, refs, 6, c, sizeof(c));
+}
+
 void FullBoxKernels::mxfp4_grouped_w1w3_swiglu_aq(const FbBuf& mid_bf16, const FbBuf& x_bf16, const FbBuf& xgath_bf16,
                                                   const FbBuf& wbuf, const FbBuf& row_idxs,
                                                   const FbBuf& tiles, size_t tiles_off, int n_tiles,
-                                                  int N, int K, float limit, bool is_tail) {
+                                                  int N, int K, float limit, int tail_mode) {
   if (n_tiles <= 0) return;
   iree_hal_buffer_ref_t refs[6] = {
       mid_bf16.ref(), x_bf16.ref(), xgath_bf16.ref(), wbuf.ref(), row_idxs.ref(), tiles.ref(tiles_off),
@@ -602,21 +634,25 @@ void FullBoxKernels::mxfp4_grouped_w1w3_swiglu_aq(const FbBuf& mid_bf16, const F
   #pragma pack(push, 1)
   struct { int32_t N, K; float lim; } c{N, K, limit};
   #pragma pack(pop)
-  fb_->dispatch_gpu(is_tail ? k_mx_grp_w1w3_tail_ : k_mx_grp_w1w3_128_,
-                    static_cast<uint32_t>(n_tiles), 1, 1, 256, 1, 1, refs, 6, &c, sizeof(c));
+  const FbKernel& kern = (tail_mode == 2) ? k_mx_grp_w1w3_32x128_
+                       : (tail_mode == 1) ? k_mx_grp_w1w3_tail_
+                                          : k_mx_grp_w1w3_128_;
+  fb_->dispatch_gpu(kern, static_cast<uint32_t>(n_tiles), 1, 1, 256, 1, 1, refs, 6, &c, sizeof(c));
 }
 
 void FullBoxKernels::mxfp4_grouped_w2_scatter(const FbBuf& y_acc, const FbBuf& mid_bf16, const FbBuf& wbuf,
                                               const FbBuf& row_idxs, const FbBuf& route_wts,
                                               const FbBuf& tiles, size_t tiles_off, int n_tiles,
-                                              int N, int K, bool is_tail) {
+                                              int N, int K, int tail_mode) {
   if (n_tiles <= 0) return;
   iree_hal_buffer_ref_t refs[6] = {
       y_acc.ref(), mid_bf16.ref(), wbuf.ref(), row_idxs.ref(), route_wts.ref(), tiles.ref(tiles_off),
   };
   int32_t c[2] = {N, K};
-  fb_->dispatch_gpu(is_tail ? k_mx_grp_w2_tail_ : k_mx_grp_w2_256_,
-                    static_cast<uint32_t>(n_tiles), 1, 1, 256, 1, 1, refs, 6, c, sizeof(c));
+  const FbKernel& kern = (tail_mode == 2) ? k_mx_grp_w2_32x256_
+                       : (tail_mode == 1) ? k_mx_grp_w2_tail_
+                                          : k_mx_grp_w2_256_;
+  fb_->dispatch_gpu(kern, static_cast<uint32_t>(n_tiles), 1, 1, 256, 1, 1, refs, 6, c, sizeof(c));
 }
 
 void FullBoxKernels::fp8_gemv(const FbBuf& y, size_t y_off, const FbBuf& x, size_t x_off,

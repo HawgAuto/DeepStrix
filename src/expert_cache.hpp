@@ -132,7 +132,12 @@ class ExpertCache {
       std::vector<ExpertRequestResult>* unpin_prev = nullptr);
 
   void prefetch_layer(int next_layer, const std::vector<int>& expert_ids);
-  void prefetch_background(const std::vector<int>& expert_ids);
+  void prefetch_background(const std::vector<int>& expert_ids, int free_reserve = -1);
+  // Wave 56B (Brief #7 §4 Breakthrough A2): L0..L19 -> L20..L39 Free Idle-NVMe Background Pre-Warming!
+  void set_prefill_bg_mode(bool on) { prefill_bg_mode_.store(on, std::memory_order_release); }
+  int pending_bg_pieces() const;
+  void cancel_pending_bg();
+  int prefetch_yoco_tail_batch(int& cursor_idx, int max_experts, int free_reserve = 512);
 
   // Non-blocking lookup (for STBLarge DSpark draft experts that never wait on SSD):
   // If `expert_id` is already Landed in cache, pins it, fills `out`, and returns true.
@@ -312,7 +317,9 @@ class ExpertCache {
 
   std::atomic<int> demand_pending_pieces_{0};
   std::atomic<int> io_inflight_{0};
+  std::atomic<bool> prefill_bg_mode_{false};
   std::atomic<uint64_t> cache_write_gen_{1};
+  std::vector<int> hot_l20_l39_order_; // Optional L20..L39 priority order from --load-hot-experts
   DeviceExpertMeta* dev_meta_ = nullptr; // optional 960 KiB GPU-visible directory (15,360 * 64 B)
   uint64_t lru_clock_ = 1;
   uint32_t cur_prompt_id_ = 0;

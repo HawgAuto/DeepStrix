@@ -1159,17 +1159,36 @@ void ExpertCache::prefetch_layer(int next_layer, const std::vector<int>& expert_
   if (queued_any) cv_io_.notify_one();
 }
 
-void ExpertCache::prefetch_background(const std::vector<int>& expert_ids) {
+void ExpertCache::prefetch_background(const std::vector<int>& expert_ids, int free_reserve) {
   std::unique_lock<std::mutex> lk(mu_);
   bool queued_any = false;
   for (int eid : expert_ids) {
     if (!has_expert_on_disk(eid)) continue;
     if (find_slot_locked(eid) >= 0) continue;
     int sid = -1;
-    try {
-      sid = alloc_slot_locked(!disk_locs_[eid].scales_2bit, false, /*allow_evict_am=*/false, -1, false, -1.0f, -1);
-    } catch (...) {
-      break;
+    if (free_reserve >= 0) {
+      const size_t n_free = free_list_.size() + free_list_raw_.size();
+      if (n_free <= static_cast<size_t>(free_reserve)) break;
+      const bool need_raw = !disk_locs_[eid].scales_2bit;
+      if (need_raw) {
+        if (free_list_raw_.empty()) continue;
+        sid = free_list_raw_.back();
+        free_list_raw_.pop_back();
+      } else if (!free_list_.empty()) {
+        sid = free_list_.back();
+        free_list_.pop_back();
+      } else if (!free_list_raw_.empty()) {
+        sid = free_list_raw_.back();
+        free_list_raw_.pop_back();
+      } else {
+        break;
+      }
+    } else {
+      try {
+        sid = alloc_slot_locked(!disk_locs_[eid].scales_2bit, false, /*allow_evict_am=*/false, -1, false, -1.0f, -1);
+      } catch (...) {
+        break;
+      }
     }
     if (sid < 0) continue;
     auto& sl = slots_[sid];
@@ -1184,7 +1203,12 @@ void ExpertCache::prefetch_background(const std::vector<int>& expert_ids) {
     slot_ready_flags_[sid].store(0u, std::memory_order_release);
     sl.pin_count = 0;
     sl.lru_tick = ++lru_clock_;
-    sl.use_count = 0.25f * decay_scale_;
+    if (free_reserve >= 0 && cur_prompt_id_ > 0) {
+      sl.last_prompt_id = cur_prompt_id_;
+      sl.use_count = 1.5f * decay_scale_;
+    } else {
+      sl.use_count = 0.25f * decay_scale_;
+    }
     sl.hit_count = 0;
     sl.promoted = false;
     sl.demoted = false;
@@ -1200,6 +1224,75 @@ void ExpertCache::prefetch_background(const std::vector<int>& expert_ids) {
   }
   lk.unlock();
   if (queued_any) cv_io_.notify_one();
+}
+
+int ExpertCache::pending_bg_pieces() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return static_cast<int>(bg_q_.size());
+}
+
+void ExpertCache::cancel_pending_bg() {
+  std::lock_guard<std::mutex> lk(mu_);
+  // Abandon unstarted bg_q_ jobs cleanly so L20 demand reads get 100% immediate NVMe priority!
+  std::vector<std::shared_ptr<Job>> jobs;
+  while (!bg_q_.empty()) {
+    auto& pc = bg_q_.front();
+    if (pc.job && !pc.job->abandoned.load(std::memory_order_acquire)) {
+      pc.job->abandoned.store(true, std::memory_order_release);
+      jobs.push_back(pc.job);
+    }
+    bg_q_.pop_front();
+  }
+  for (auto& job : jobs) {
+    int sid = job->slot_id;
+    if (sid < 0 || sid >= num_slots_) continue;
+    auto& sl = slots_[sid];
+    if (sl.job != job) continue;
+    clear_slot_if_match_locked(sl.expert_id, sid);
+    dev_meta_clear_locked(sl.expert_id);
+    if (job->inflight.load(std::memory_order_acquire) == 0) {
+      sl.expert_id = -1;
+      sl.state = SlotState::Free;
+      slot_ready_flags_[sid].store(0u, std::memory_order_release);
+      sl.job.reset();
+      if (sl.is_raw_slot) free_list_raw_.push_back(sid);
+      else free_list_.push_back(sid);
+    } else {
+      sl.state = SlotState::Abandoning;
+    }
+  }
+}
+
+int ExpertCache::prefetch_yoco_tail_batch(int& cursor_idx, int max_experts, int free_reserve) {
+  if (max_experts <= 0) return 0;
+  constexpr int kTailLayers = 20; // L20..L39
+  constexpr int kTotalScan = kTailLayers * Config::N_ROUTED_EXPERTS;
+  std::vector<int> cands;
+  cands.reserve(static_cast<size_t>(max_experts));
+  // 1. Prioritize known hot L20..L39 experts first (if preloaded from --load-hot-experts)
+  while (cursor_idx < static_cast<int>(hot_l20_l39_order_.size()) &&
+         static_cast<int>(cands.size()) < max_experts) {
+    int eid = hot_l20_l39_order_[static_cast<size_t>(cursor_idx++)];
+    if (has_expert_on_disk(eid) && !is_cached_or_loading(eid)) {
+      cands.push_back(eid);
+    }
+  }
+  // 2. YOCO-density order: fill L20, L21, ..., L29 FIRST (~96-99% hit probability!), then L30..L39!
+  const int hot_n = static_cast<int>(hot_l20_l39_order_.size());
+  while (cursor_idx < hot_n + kTotalScan && static_cast<int>(cands.size()) < max_experts) {
+    int off = cursor_idx - hot_n;
+    cursor_idx++;
+    int l   = 20 + (off / Config::N_ROUTED_EXPERTS);
+    int e   = off % Config::N_ROUTED_EXPERTS;
+    int eid = l * Config::N_ROUTED_EXPERTS + e;
+    if (has_expert_on_disk(eid) && !is_cached_or_loading(eid)) {
+      cands.push_back(eid);
+    }
+  }
+  if (cands.empty()) return 0;
+  sort_by_disk_offset(cands);
+  prefetch_background(cands, free_reserve);
+  return static_cast<int>(cands.size());
 }
 
 bool ExpertCache::try_pin_cached(int expert_id, ExpertRequestResult& out) {
@@ -1422,6 +1515,10 @@ size_t ExpertCache::preload_hot_experts(const std::string& path, int max_count) 
     base_clock = lru_clock_;
   }
   const size_t total_items = items.size();
+  hot_l20_l39_order_.clear();
+  for (const auto& it : items) {
+    if (it.eid >= 20 * Config::N_ROUTED_EXPERTS) hot_l20_l39_order_.push_back(it.eid);
+  }
   for (size_t off = 0; off < items.size(); off += kBatch) {
     size_t n = std::min(kBatch, items.size() - off);
     std::vector<int> batch;
@@ -2152,7 +2249,10 @@ void ExpertCache::io_thread_main() {
         return true;
       }
     }
-    while (demand_inflight == 0 && bg_inflight < opts_.bg_max_inflight && !bg_q_.empty()) {
+    const int bg_cap = prefill_bg_mode_.load(std::memory_order_acquire)
+                           ? std::max(opts_.bg_max_inflight, 6)
+                           : opts_.bg_max_inflight;
+    while (demand_inflight == 0 && bg_inflight < bg_cap && !bg_q_.empty()) {
       Piece pc = std::move(bg_q_.front());
       bg_q_.pop_front();
       if (!pc.job || pc.job->abandoned.load(std::memory_order_acquire)) continue;
