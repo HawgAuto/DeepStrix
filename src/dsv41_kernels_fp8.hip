@@ -310,6 +310,21 @@ __device__ __forceinline__ void fp8_half_block_dot(
   }
 }
 
+// Wave 54B (Brief #7 §0.3): Preloaded-X FP8 T=1 half-block dot (decouples L0-hit x0,x1 BEFORE cold DRAM wc_n in vmcnt FIFO!)
+__device__ __forceinline__ void fp8_half_block_dot_t1_preloaded(
+    float& acc0, u32x4 wc, uint8_t sb,
+    u32x4 x0, u32x4 x1,
+    const uint32_t* __restrict__ s_lut) {
+  float s = e8m0_to_f32(sb);
+  float b0 = 0.0f, b1 = 0.0f;
+  uint32_t p0, p1, p2, p3;
+  unpack_e4m3_8_lds(wc[0], wc[1], p0, p1, p2, p3, s_lut);
+  dual_dot2_4<0>(b0, b1, p0, p1, p2, p3, x0);
+  unpack_e4m3_8_lds(wc[2], wc[3], p0, p1, p2, p3, s_lut);
+  dual_dot2_4<0>(b0, b1, p0, p1, p2, p3, x1);
+  acc0 = fmaf(b0 + b1, s, acc0);
+}
+
 // Wave 18C: Lean streaming half-block dot for NT >= 2 inside high-pressure dual kernels!
 // Keeps only 4 unpacked VGPRs live & avoids pinned {v0..v15} v_movs -> drops dual_swiglu_aq <= 96 VGPRs (2x occupancy!)
 template <int NT>
@@ -401,12 +416,19 @@ __device__ __forceinline__ void d_fp8_gemv_body(
 #pragma unroll 1
     for (int c = 0; c < full_chunks - 1; ++c) {
       int nhblk = (cidx(c + 1) << 5) + lane;
-      u32x4 wc_n = __builtin_nontemporal_load(wp4 + nhblk);
-      uint8_t sb_n = sr[nhblk >> 1];
-      fp8_half_block_dot<NT>(acc, wc, sb, x4, k_u32x4, hblk, s_lut);
-      hblk = nhblk;
-      wc = wc_n;
-      sb = sb_n;
+      if constexpr (NT == 1) {
+        const u32x4* xp = x4 + (size_t)hblk * 2;
+        u32x4 x0 = xp[0], x1 = xp[1];
+        u32x4 wc_n = __builtin_nontemporal_load(wp4 + nhblk);
+        uint8_t sb_n = sr[nhblk >> 1];
+        fp8_half_block_dot_t1_preloaded(acc[0], wc, sb, x0, x1, s_lut);
+        hblk = nhblk; wc = wc_n; sb = sb_n;
+      } else {
+        u32x4 wc_n = __builtin_nontemporal_load(wp4 + nhblk);
+        uint8_t sb_n = sr[nhblk >> 1];
+        fp8_half_block_dot<NT>(acc, wc, sb, x4, k_u32x4, hblk, s_lut);
+        hblk = nhblk; wc = wc_n; sb = sb_n;
+      }
     }
     // Prefetch tail BEFORE final full-chunk compute (hides DRAM latency on K=2304 sh_w2!)
     u32x4 wc_t{0, 0, 0, 0};
@@ -522,12 +544,19 @@ void k_fp8_dual_gemv(
 #pragma unroll 1
     for (int c = 0; c < full_chunks - 1; ++c) {
       int nhblk = (cidx(c + 1) << 5) + lane;
-      u32x4 wc_n = __builtin_nontemporal_load(wp4 + nhblk);
-      uint8_t sb_n = sr[nhblk >> 1];
-      fp8_half_block_dot<NT>(acc, wc, sb, x4, k_u32x4, hblk, s_lut);
-      hblk = nhblk;
-      wc = wc_n;
-      sb = sb_n;
+      if constexpr (NT == 1) {
+        const u32x4* xp = x4 + (size_t)hblk * 2;
+        u32x4 x0 = xp[0], x1 = xp[1];
+        u32x4 wc_n = __builtin_nontemporal_load(wp4 + nhblk);
+        uint8_t sb_n = sr[nhblk >> 1];
+        fp8_half_block_dot_t1_preloaded(acc[0], wc, sb, x0, x1, s_lut);
+        hblk = nhblk; wc = wc_n; sb = sb_n;
+      } else {
+        u32x4 wc_n = __builtin_nontemporal_load(wp4 + nhblk);
+        uint8_t sb_n = sr[nhblk >> 1];
+        fp8_half_block_dot<NT>(acc, wc, sb, x4, k_u32x4, hblk, s_lut);
+        hblk = nhblk; wc = wc_n; sb = sb_n;
+      }
     }
     fp8_half_block_dot<NT>(acc, wc, sb, x4, k_u32x4, hblk, s_lut);
   }
@@ -666,12 +695,19 @@ __device__ __forceinline__ void d_fp8_dual_asym_impl(
 #pragma unroll 1
     for (int c = 0; c < full_chunks - 1; ++c) {
       int nhblk = (cidx(c + 1) << 5) + lane;
-      u32x4 wc_n = __builtin_nontemporal_load(wp4 + nhblk);
-      uint8_t sb_n = sr[nhblk >> 1];
-      fp8_half_block_dot<NT>(acc, wc, sb, x4, k_u32x4, hblk, s_lut);
-      hblk = nhblk;
-      wc = wc_n;
-      sb = sb_n;
+      if constexpr (NT == 1) {
+        const u32x4* xp = x4 + (size_t)hblk * 2;
+        u32x4 x0 = xp[0], x1 = xp[1];
+        u32x4 wc_n = __builtin_nontemporal_load(wp4 + nhblk);
+        uint8_t sb_n = sr[nhblk >> 1];
+        fp8_half_block_dot_t1_preloaded(acc[0], wc, sb, x0, x1, s_lut);
+        hblk = nhblk; wc = wc_n; sb = sb_n;
+      } else {
+        u32x4 wc_n = __builtin_nontemporal_load(wp4 + nhblk);
+        uint8_t sb_n = sr[nhblk >> 1];
+        fp8_half_block_dot<NT>(acc, wc, sb, x4, k_u32x4, hblk, s_lut);
+        hblk = nhblk; wc = wc_n; sb = sb_n;
+      }
     }
     fp8_half_block_dot<NT>(acc, wc, sb, x4, k_u32x4, hblk, s_lut);
   }
@@ -795,12 +831,19 @@ __device__ __forceinline__ void d_fp8_grouped_wo_a_aq_impl(
         cur_c++;
         if (cur_c >= full_chunks) cur_c = 0;
         int nhblk = (cur_c << 5) + lane;
-        u32x4 wc_n = __builtin_nontemporal_load(wp4 + nhblk);
-        uint8_t sb_n = sr[nhblk >> 1];
-        fp8_half_block_dot<NT>(acc, wc, sb, x4, x_stride_u32x4, hblk, s_lut);
-        hblk = nhblk;
-        wc = wc_n;
-        sb = sb_n;
+        if constexpr (NT == 1) {
+          const u32x4* xp = x4 + (size_t)hblk * 2;
+          u32x4 x0 = xp[0], x1 = xp[1];
+          u32x4 wc_n = __builtin_nontemporal_load(wp4 + nhblk);
+          uint8_t sb_n = sr[nhblk >> 1];
+          fp8_half_block_dot_t1_preloaded(acc[0], wc, sb, x0, x1, s_lut);
+          hblk = nhblk; wc = wc_n; sb = sb_n;
+        } else {
+          u32x4 wc_n = __builtin_nontemporal_load(wp4 + nhblk);
+          uint8_t sb_n = sr[nhblk >> 1];
+          fp8_half_block_dot<NT>(acc, wc, sb, x4, x_stride_u32x4, hblk, s_lut);
+          hblk = nhblk; wc = wc_n; sb = sb_n;
+        }
       }
       // Prefetch next row's (or tail's) first chunk BEFORE computing this row's final chunk!
       if (!has_tail && has_next_row) {
@@ -953,12 +996,19 @@ __device__ __forceinline__ void d_fp8_gemv_k1280_hw16_impl(
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
       int nhblk = (c + 1) * 16 + lane16;
-      u32x4 wc_n = __builtin_nontemporal_load(wp4 + nhblk);
-      uint8_t sb_n = sr[nhblk >> 1];
-      fp8_half_block_dot<NT>(acc, wc, sb, x_src, kXu32x4, hblk, s_lut);
-      hblk = nhblk;
-      wc = wc_n;
-      sb = sb_n;
+      if constexpr (NT == 1) {
+        const u32x4* xp = x_src + (size_t)hblk * 2;
+        u32x4 x0 = xp[0], x1 = xp[1];
+        u32x4 wc_n = __builtin_nontemporal_load(wp4 + nhblk);
+        uint8_t sb_n = sr[nhblk >> 1];
+        fp8_half_block_dot_t1_preloaded(acc[0], wc, sb, x0, x1, s_lut);
+        hblk = nhblk; wc = wc_n; sb = sb_n;
+      } else {
+        u32x4 wc_n = __builtin_nontemporal_load(wp4 + nhblk);
+        uint8_t sb_n = sr[nhblk >> 1];
+        fp8_half_block_dot<NT>(acc, wc, sb, x_src, kXu32x4, hblk, s_lut);
+        hblk = nhblk; wc = wc_n; sb = sb_n;
+      }
     }
     if (ri == 0 && has_row1) {
       cur_wc = __builtin_nontemporal_load(wp4_1 + lane16);

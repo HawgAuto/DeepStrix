@@ -164,19 +164,43 @@ __device__ __forceinline__ u32x4 nt_load_b128(const void* ptr) {
   return __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(ptr));
 }
 
-// Wave 10A + 38: Coherent 2-bit scale decoder (1x glc 64-bit load per 32 blocks -> zero stale K$/GL2!)
-__device__ __forceinline__ uint8_t read_scale_e8m0_chunk(
+// Wave 10A + 38 + 54B: Coherent or L0/GL1-cached 2-bit scale decoder (COH_SCALES=false kills 5.53M SYSTEM glc slc loads!)
+template <bool COH_SCALES>
+__device__ __forceinline__ uint8_t read_scale_e8m0_chunk_t(
     const uint8_t* __restrict__ sr, int chunk_c, int lane, uint32_t pal32, bool aligned8) {
-  if (pal32 == 0u) return coh_load_u8(sr + (chunk_c << 5) + lane);
+  if (pal32 == 0u) {
+    return COH_SCALES ? coh_load_u8(sr + (chunk_c << 5) + lane) : sr[(chunk_c << 5) + lane];
+  }
   if (aligned8) {
-    uint64_t s64 = nt_load_u64(reinterpret_cast<const uint64_t*>(sr + (chunk_c << 3)));
+    uint64_t s64 = COH_SCALES
+        ? nt_load_u64(reinterpret_cast<const uint64_t*>(sr + (chunk_c << 3)))
+        : *reinterpret_cast<const uint64_t*>(sr + (chunk_c << 3));
     uint32_t code2 = static_cast<uint32_t>((s64 >> (lane << 1)) & 3ULL);
     return static_cast<uint8_t>(__builtin_amdgcn_perm(0u, pal32, code2));
   }
   int blk = (chunk_c << 5) + lane;
-  uint8_t packed = coh_load_u8(sr + (blk >> 2));
+  uint8_t packed = COH_SCALES ? coh_load_u8(sr + (blk >> 2)) : sr[blk >> 2];
   uint32_t code2 = (packed >> ((blk & 3) << 1)) & 3u;
   return static_cast<uint8_t>(__builtin_amdgcn_perm(0u, pal32, code2));
+}
+
+__device__ __forceinline__ uint8_t read_scale_e8m0_chunk(
+    const uint8_t* __restrict__ sr, int chunk_c, int lane, uint32_t pal32, bool aligned8) {
+  return read_scale_e8m0_chunk_t<true>(sr, chunk_c, lane, pal32, aligned8);
+}
+
+// Wave 54B: Preloaded-X MXFP4 T=1 block dot (decouples L0-hit x0..x3 BEFORE cold DRAM wc_n in vmcnt FIFO!)
+__device__ __forceinline__ void mxfp4_block_dot_t1_preloaded(
+    float& acc0, u32x4 wc, uint8_t sb,
+    u32x4 x0, u32x4 x1, u32x4 x2, u32x4 x3) {
+  float s = e8m0_to_f32(sb);
+  float b0 = 0.0f, b1 = 0.0f;
+  uint32_t p0, p1, p2, p3;
+  unpack_e2m1_8(wc[0], p0, p1, p2, p3); dual_dot2_4<0>(b0, b1, p0, p1, p2, p3, x0);
+  unpack_e2m1_8(wc[1], p0, p1, p2, p3); dual_dot2_4<0>(b0, b1, p0, p1, p2, p3, x1);
+  unpack_e2m1_8(wc[2], p0, p1, p2, p3); dual_dot2_4<0>(b0, b1, p0, p1, p2, p3, x2);
+  unpack_e2m1_8(wc[3], p0, p1, p2, p3); dual_dot2_4<0>(b0, b1, p0, p1, p2, p3, x3);
+  acc0 = fmaf(b0 + b1, s, acc0);
 }
 
 // Wave 11D: Single-X Dual W1+W3 block dot (T=1), parallel 4x b128 x-burst + ZERO v0/v1 ping-pong!
@@ -587,32 +611,40 @@ void k_mxfp4_batch_w1w3_off(
   if (lane == 0) y_out[row] = sum;
 }
 
-// Halogen 5.4 / Ciru Fused Batch W1 + W3 + SwiGLU + Block-32 FP8 ActQuant in ONE launch!
-// Reads x_bf16 ONCE per K-block across W1+W3, eliminates gate_batch/up_batch DRAM traffic completely!
-// Grid: ((N + 31) / 32, count, 1), Block: (256, 1, 1) -> 128 B LDS, 8 waves/WG (4 rows/wave -> 32-elem FP8 block!)
-extern "C" __global__ __launch_bounds__(256, 4)
-void k_mxfp4_batch_w1w3_swiglu_aq_off(
+// Wave 54B (Brief #7 §0.3 A1): Fused Batch W1 + W3 + SwiGLU + FP8 AQ with:
+//   - COH_SCALES=false for warm SuperGraph/cmd_moe_tail_t1_ (kills 5.53M SYSTEM glc slc scale loads = 354 MB/pass!)
+//   - LDS-hoisted desc[] (kills 40 redundant glc loads/WG!)
+//   - 10 KiB LDS s_x[640] (0 LDS LUT clash -> stays 4 WGs/CU, moves x0..x3 to lgkmcnt, 100% kills vmcnt inversion!)
+template <bool COH_SCALES>
+__device__ __forceinline__ void d_mxfp4_batch_w1w3_swiglu_aq_impl(
     uint16_t* __restrict__ mid_batch_bf16,
     const uint16_t* __restrict__ x_bf16,
     const uint8_t* __restrict__ cache_base,
     const uint64_t* __restrict__ desc,
-    const uint32_t* __restrict__ bail_failed,
     int N, int K, float lim) {
-  if (supergraph_bailed(bail_failed)) return;
   __shared__ float s_mid[32];
+  __shared__ uint64_t s_desc[5];
+  __shared__ u32x4 s_x[640]; // 10,240 B (K<=5120 -> 10.4 KiB total LDS <= 16 KiB -> 4 WGs/CU!)
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
   const int e = blockIdx.y;
   const int row_base = blockIdx.x * 32;
-  const uint64_t tok_pal = nt_load_u64(&desc[192 + e]);
+
+  if (tid < 5) {
+    static constexpr int kDIdx[5] = {0, 32, 64, 96, 192};
+    s_desc[tid] = nt_load_u64(&desc[kDIdx[tid] + e]);
+  }
+  __syncthreads();
+
+  const uint64_t tok_pal = s_desc[4];
   const int tok = static_cast<int>(tok_pal & 0xffffffffu);
   const uint32_t pal32 = static_cast<uint32_t>(tok_pal >> 32);
 
-  const uint8_t* w1_code  = cache_base + nt_load_u64(&desc[0  + e]);
-  const uint8_t* w1_scale = cache_base + nt_load_u64(&desc[32 + e]);
-  const uint8_t* w3_code  = cache_base + nt_load_u64(&desc[64 + e]);
-  const uint8_t* w3_scale = cache_base + nt_load_u64(&desc[96 + e]);
+  const uint8_t* w1_code  = cache_base + s_desc[0];
+  const uint8_t* w1_scale = cache_base + s_desc[1];
+  const uint8_t* w3_code  = cache_base + s_desc[2];
+  const uint8_t* w3_scale = cache_base + s_desc[3];
 
   const int nblk = K >> 5;
   const int s_stride = pal32 ? (nblk >> 2) : nblk;
@@ -621,10 +653,15 @@ void k_mxfp4_batch_w1w3_swiglu_aq_off(
   const int k_u32x4 = K >> 3;
   const int tail_start = full_chunks << 5;
   const bool has_tail = ((nblk & 31) != 0) && (tail_start + lane < nblk);
-  const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16 + (size_t)tok * K);
+  const u32x4* x4_glob = reinterpret_cast<const u32x4*>(x_bf16 + (size_t)tok * K);
+  const bool use_lds_x = (k_u32x4 <= 640);
+  if (use_lds_x) {
+    for (int i = tid; i < k_u32x4; i += 256) s_x[i] = x4_glob[i];
+    __syncthreads();
+  }
+  const u32x4* x4 = use_lds_x ? s_x : x4_glob;
   const bool s_al8 = ((s_stride & 7) == 0);
 
-  // Wave 30C + 32C: Inter-row weight prefetch across ri=0..3 + phase=0 (fixes 4->2 LPDDR5X channel collapse!)
   int cur_c0 = 0, cur_blk = tail_start + lane;
   u32x4 cur_wc1{0, 0, 0, 0}, cur_wc3{0, 0, 0, 0};
   uint8_t cur_sb1 = 0, cur_sb3 = 0;
@@ -637,8 +674,8 @@ void k_mxfp4_batch_w1w3_swiglu_aq_off(
     const uint8_t* s3_0 = w3_scale + (size_t)(row_base + wave) * s_stride;
     cur_wc1 = nt_load_b128(w1_0 + (size_t)cur_blk * 16);
     cur_wc3 = nt_load_b128(w3_0 + (size_t)cur_blk * 16);
-    cur_sb1 = read_scale_e8m0_chunk(s1_0, 0, lane, pal32, s_al8);
-    cur_sb3 = read_scale_e8m0_chunk(s3_0, 0, lane, pal32, s_al8);
+    cur_sb1 = read_scale_e8m0_chunk_t<COH_SCALES>(s1_0, 0, lane, pal32, s_al8);
+    cur_sb3 = read_scale_e8m0_chunk_t<COH_SCALES>(s3_0, 0, lane, pal32, s_al8);
   }
 
 #pragma unroll 1
@@ -672,8 +709,8 @@ void k_mxfp4_batch_w1w3_swiglu_aq_off(
         int nblk_i = (cur_c << 5) + lane;
         u32x4 wc1_n = nt_load_b128(w1r + (size_t)nblk_i * 16);
         u32x4 wc3_n = nt_load_b128(w3r + (size_t)nblk_i * 16);
-        uint8_t sb1_n = read_scale_e8m0_chunk(s1r, cur_c, lane, pal32, s_al8);
-        uint8_t sb3_n = read_scale_e8m0_chunk(s3r, cur_c, lane, pal32, s_al8);
+        uint8_t sb1_n = read_scale_e8m0_chunk_t<COH_SCALES>(s1r, cur_c, lane, pal32, s_al8);
+        uint8_t sb3_n = read_scale_e8m0_chunk_t<COH_SCALES>(s3r, cur_c, lane, pal32, s_al8);
         mxfp4_dual_block_dot_t1(acc_g, acc_u, wc1, sb1, wc3, sb3, x4, blk);
         wc1 = wc1_n; sb1 = sb1_n;
         wc3 = wc3_n; sb3 = sb3_n;
@@ -688,8 +725,8 @@ void k_mxfp4_batch_w1w3_swiglu_aq_off(
         const uint8_t* ns3 = w3_scale + (size_t)next_row * s_stride;
         cur_wc1 = nt_load_b128(nw1 + (size_t)cur_blk * 16);
         cur_wc3 = nt_load_b128(nw3 + (size_t)cur_blk * 16);
-        cur_sb1 = read_scale_e8m0_chunk(ns1, 0, lane, pal32, s_al8);
-        cur_sb3 = read_scale_e8m0_chunk(ns3, 0, lane, pal32, s_al8);
+        cur_sb1 = read_scale_e8m0_chunk_t<COH_SCALES>(ns1, 0, lane, pal32, s_al8);
+        cur_sb3 = read_scale_e8m0_chunk_t<COH_SCALES>(ns3, 0, lane, pal32, s_al8);
       }
       mxfp4_dual_block_dot_t1(acc_g, acc_u, wc1, sb1, wc3, sb3, x4, blk);
     }
@@ -708,8 +745,8 @@ void k_mxfp4_batch_w1w3_swiglu_aq_off(
         const uint8_t* ns3 = w3_scale + (size_t)next_row * s_stride;
         cur_wc1 = nt_load_b128(nw1 + (size_t)cur_blk * 16);
         cur_wc3 = nt_load_b128(nw3 + (size_t)cur_blk * 16);
-        cur_sb1 = read_scale_e8m0_chunk(ns1, 0, lane, pal32, s_al8);
-        cur_sb3 = read_scale_e8m0_chunk(ns3, 0, lane, pal32, s_al8);
+        cur_sb1 = read_scale_e8m0_chunk_t<COH_SCALES>(ns1, 0, lane, pal32, s_al8);
+        cur_sb3 = read_scale_e8m0_chunk_t<COH_SCALES>(ns3, 0, lane, pal32, s_al8);
       }
       mxfp4_dual_block_dot_t1(acc_g, acc_u, wc1, sb1, wc3, sb3, x4, blk);
     }
@@ -730,7 +767,6 @@ void k_mxfp4_batch_w1w3_swiglu_aq_off(
   }
   __syncthreads();
 
-  // Wave 0 performs exact block-32 FP8 activation quantization & writes 32 BF16 values!
   if (tid < 32 && row_base + tid < N) {
     float vf = s_mid[tid];
     float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
@@ -739,6 +775,30 @@ void k_mxfp4_batch_w1w3_swiglu_aq_off(
     float q = round_e4m3_f32_mx(vf * inv_s) * s;
     mid_batch_bf16[(size_t)e * N + row_base + tid] = f32_to_bf16_rne(q);
   }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_mxfp4_batch_w1w3_swiglu_aq_off(
+    uint16_t* __restrict__ mid_batch_bf16,
+    const uint16_t* __restrict__ x_bf16,
+    const uint8_t* __restrict__ cache_base,
+    const uint64_t* __restrict__ desc,
+    const uint32_t* __restrict__ bail_failed,
+    int N, int K, float lim) {
+  if (supergraph_bailed(bail_failed)) return;
+  d_mxfp4_batch_w1w3_swiglu_aq_impl<true>(mid_batch_bf16, x_bf16, cache_base, desc, N, K, lim);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_mxfp4_batch_w1w3_swiglu_aq_warm(
+    uint16_t* __restrict__ mid_batch_bf16,
+    const uint16_t* __restrict__ x_bf16,
+    const uint8_t* __restrict__ cache_base,
+    const uint64_t* __restrict__ desc,
+    const uint32_t* __restrict__ bail_failed,
+    int N, int K, float lim) {
+  if (supergraph_bailed(bail_failed)) return;
+  d_mxfp4_batch_w1w3_swiglu_aq_impl<false>(mid_batch_bf16, x_bf16, cache_base, desc, N, K, lim);
 }
 
 extern "C" __global__ __launch_bounds__(256, 4)
@@ -873,17 +933,22 @@ __device__ __forceinline__ void d_mxfp4_batch_w2_k2304_8l_t1_impl(
     u32x4 wc = wc_cur;
     uint8_t sb = sb_cur;
 
-    float acc[1] = {0.0f};
+    // Wave 54B (Brief #7 §0.3 A4): vmcnt-clean reorder — load L0-hit x0..x3 BEFORE cold DRAM wc_n!
+    float acc0 = 0.0f;
 #pragma unroll 1
     for (int step = 1; step < 9; ++step) {
+      const u32x4* xp = x4 + (size_t)blk * 4;
+      u32x4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
       int nblk_i = (step << 3) + sub_lane;
       u32x4 wc_n = nt_load_b128(wr + (size_t)nblk_i * 16);
       uint8_t sb_n = load_sc8(sr, pal32, step);
-      mxfp4_block_dot<1>(acc, wc, sb, x4, k_u32x4, blk);
+      mxfp4_block_dot_t1_preloaded(acc0, wc, sb, x0, x1, x2, x3);
       blk = nblk_i;
       wc = wc_n;
       sb = sb_n;
     }
+    const u32x4* xp_last = x4 + (size_t)blk * 4;
+    u32x4 xl0 = xp_last[0], xl1 = xp_last[1], xl2 = xp_last[2], xl3 = xp_last[3];
     // Inter-expert prefetch (e -> e+1) hides 5x 180ns DRAM stalls per wave!
     if (e + 1 < count) {
       pal_cur = s_pal32[e + 1];
@@ -892,8 +957,8 @@ __device__ __forceinline__ void d_mxfp4_batch_w2_k2304_8l_t1_impl(
       wc_cur = nt_load_b128(wr_cur + (size_t)sub_lane * 16);
       sb_cur = load_sc8(sr_cur, pal_cur, 0);
     }
-    mxfp4_block_dot<1>(acc, wc, sb, x4, k_u32x4, blk);
-    total_acc = fmaf(acc[0], s_rw[e], total_acc);
+    mxfp4_block_dot_t1_preloaded(acc0, wc, sb, xl0, xl1, xl2, xl3);
+    total_acc = fmaf(acc0, s_rw[e], total_acc);
   }
   asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:1 row_mask:0xf bank_mask:0xf fi:1" : "+v"(total_acc));
   asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:2 row_mask:0xf bank_mask:0xf fi:1" : "+v"(total_acc));

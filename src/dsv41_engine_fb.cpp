@@ -1059,10 +1059,8 @@ void Dsv41EngineFB::reset_kv() {
 bool Dsv41EngineFB::should_use_npu_lookahead(int T) const {
   if (!fb_.has_npu() || !opts_.enable_npu_router || !opts_.enable_prefetch) return false;
   if (!kern_.npu_dec_router5().valid()) return false;
-  // Wave 41 (Report #4 §1): Fast-Attack / Slow-Decay EWMA miss-rate gate!
-  // Fires IMMEDIATELY on layer 1 of a post-prefill cold burst (fixes 0/39 blind spot) AND skips wasted warm-start probes!
-  const float thresh = (T <= 1) ? 1.0f : 2.5f;
-  return ewma_miss_rate_ >= thresh;
+  // Wave 41 + 54C: Fire NPU lookahead only when cold-miss rate justifies 0.42 ms/L sync cost!
+  return ewma_miss_rate_ >= (T > 1 ? 1.8f : 1.0f);
 }
 
 void Dsv41EngineFB::launch_npu_router5(int start_l, int T) {
@@ -1085,15 +1083,16 @@ void Dsv41EngineFB::launch_npu_router5(int start_l, int T) {
   if (trace_t) tr_npu_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tn0).count();
 }
 
-void Dsv41EngineFB::launch_npu_next_pass_lookahead(int32_t next_tok) {
+void Dsv41EngineFB::launch_npu_next_pass_lookahead(const int32_t* toks, int T) {
   if (!fb_.has_npu() || !opts_.enable_npu_router || !opts_.enable_prefetch || !kern_.npu_dec_router5().valid()) return;
+  const int T_eff = std::clamp(T, 1, kMaxDecT);
   if (npu_router_sig_ != 0) drain_npu_router5(npu_router_T_);
   constexpr int D = Config::HIDDEN_SIZE;
-  uint16_t h_emb[D];
-  weights_.read_embed_rows(&next_tok, 1, h_emb);
-  b_sub_.write(h_emb, (size_t)D * 2);
-  kern_.rmsnorm(b_x_, b_sub_, weights_.layer(0).ffn_norm, 1, D, Config::RMS_EPS);
-  launch_npu_router5(0, 1);
+  uint16_t h_emb[kMaxDecT * D];
+  weights_.read_embed_rows(toks, T_eff, h_emb);
+  b_sub_.write(h_emb, static_cast<size_t>(T_eff) * D * 2);
+  kern_.rmsnorm(b_x_, b_sub_, weights_.layer(0).ffn_norm, T_eff, D, Config::RMS_EPS);
+  launch_npu_router5(0, T_eff);
 }
 
 void Dsv41EngineFB::update_affinity(int layer, const int* cur_local_eids, int n_eids) {
@@ -1136,13 +1135,14 @@ void Dsv41EngineFB::drain_npu_router5(int T) {
   const int32_t* yp = yp_buf;
   constexpr int E = Config::N_ROUTED_EXPERTS; // 384
 
-  // Decode ONLY active leads (Wave 14C: skips unused leads 2..4 -> 2.5x faster Zen 5 CPU decode!)
-  // Y layout: [np(0..3)][col(0..7)][pair(0..1)][nh(0..1)][ti(0..3)][m(0..7)][n8(0..7)]
-  int n_leads = std::min({win->n_layers, 5, std::max(opts_.npu_look_leads, 1)});
-  // Wave 14C: Only prefetch for m==0 (guaranteed-real token!) so K=2 never wastes 10 GiB NVMe on rejected drafts!
-  const int pref_T = 1;
+  // Wave 54C (Brief #7 §2 Breakthrough A): Batched T=8 Multi-Token Consensus-Gated XDNA 2 Lookahead!
+  // i8_dec8_2048x5120.xdna ALREADY computes ALL m=0..7 x 5L in 605 us -> decode all T tokens (~23 us on Zen 5!)
+  const bool is_2x_nvme = (opts_.packed_dirs.size() >= 2);
+  const int max_d = is_2x_nvme ? std::min(win->n_layers, std::max(opts_.npu_look_leads, 3))
+                               : std::min(win->n_layers, std::min(std::max(opts_.npu_look_leads, 1), 2));
+  const int pref_T = std::clamp(T, 1, kMaxDecT);
   float scores[kMaxDecT][E];
-  for (int li = 0; li < n_leads; ++li) {
+  for (int li = 0; li < max_d; ++li) {
     int target_l = win->start_layer + li;
     int row_base = li * E;
     for (int e = 0; e < E; ++e) {
@@ -1163,7 +1163,7 @@ void Dsv41EngineFB::drain_npu_router5(int T) {
       }
     }
 
-    // Online Bayesian Cross-Layer Affinity Prior P(e_{l+1} | e_l) from 491 KiB Zen 5 L3 table!
+    // Online Bayesian Cross-Layer Affinity Prior P(e_{l+1} | e_l) across ALL m = 0..pref_T-1!
     if (li == 0 && target_l > 0 && prev_layer_id_ == target_l - 1 && !aff_table_.empty()) {
       const int pl = target_l - 1;
       for (int m = 0; m < pref_T && m < kMaxDecT; ++m) {
@@ -1178,10 +1178,10 @@ void Dsv41EngineFB::drain_npu_router5(int T) {
       }
     }
 
-    // Wave 7B + 14C Precision-Gated Cold-Only NPU Prefetch (m==0 only -> zero K=2 draft thrash!):
-    int cold_limit = (li == 0) ? 2 : (li == 1 ? 1 : 0);
-    int max_rank   = (li == 0) ? 4 : (li == 1 ? 2 : 0);
-    float margin_req = (li == 0) ? opts_.npu_margin_d1 : opts_.npu_margin_d2;
+    // SP-MoE Cutoff-Layer Consensus Precision Gate (prec >= 89%, Guardrail #93!):
+    // Rank cold candidates by (-consensus_cnt, min_tok_idx, -best_margin)!
+    int cold_limit = (li == 0) ? (pref_T > 1 ? 5 : 2)
+                               : ((li == 1) ? (pref_T > 1 ? 3 : 1) : (is_2x_nvme ? 2 : 0));
     std::vector<int> preds;
     std::vector<int> top6_rec;
     preds.reserve(cold_limit);
@@ -1189,6 +1189,15 @@ void Dsv41EngineFB::drain_npu_router5(int T) {
     auto has_id = [](const std::vector<int>& v, int x) {
       return std::find(v.begin(), v.end(), x) != v.end();
     };
+    struct NpuCand {
+      int gid;
+      int cnt;
+      int min_m;
+      float best_margin;
+    };
+    NpuCand cands[48];
+    int n_cands = 0;
+
     int top_idx_all[kMaxDecT][7];
     float top_val_all[kMaxDecT][7];
     for (int m = 0; m < pref_T && m < kMaxDecT; ++m) {
@@ -1206,25 +1215,47 @@ void Dsv41EngineFB::drain_npu_router5(int T) {
           top_idx_all[m][p] = e;
         }
       }
+      const float cut = top_val_all[m][6];
       for (int k = 0; k < 6; ++k) {
         int gid = target_l * E + top_idx_all[m][k];
         if (!has_id(top6_rec, gid)) top6_rec.push_back(gid);
-      }
-    }
-    if (opts_.enable_prefetch && li < opts_.npu_look_leads && cold_limit > 0) {
-      for (int k = 0; k < max_rank && (int)preds.size() < cold_limit; ++k) {
-        float req_m = std::max(margin_req, (li == 0) ? ((k <= 1) ? 0.02f : 0.08f) : 0.10f);
-        for (int m = 0; m < pref_T && m < kMaxDecT && (int)preds.size() < cold_limit; ++m) {
-          float cut = top_val_all[m][6];
-          if ((top_val_all[m][k] - cut) < req_m) continue;
-          int gid = target_l * E + top_idx_all[m][k];
-          if (has_id(preds, gid) || cache_.is_cached_or_loading(gid)) continue;
-          preds.push_back(gid);
+        if (opts_.enable_prefetch && cold_limit > 0 && !cache_.is_cached_or_loading(gid)) {
+          float marg = top_val_all[m][k] - cut;
+          int ci = -1;
+          for (int i = 0; i < n_cands; ++i) if (cands[i].gid == gid) { ci = i; break; }
+          if (ci < 0 && n_cands < 48) {
+            cands[n_cands++] = {gid, 1, m, marg};
+          } else if (ci >= 0) {
+            cands[ci].cnt++;
+            if (marg > cands[ci].best_margin) cands[ci].best_margin = marg;
+          }
         }
       }
     }
+    if (opts_.enable_prefetch && cold_limit > 0 && n_cands > 0) {
+      std::sort(cands, cands + n_cands, [](const NpuCand& a, const NpuCand& b) {
+        if (a.cnt != b.cnt) return a.cnt > b.cnt;
+        if (a.min_m != b.min_m) return a.min_m < b.min_m;
+        return a.best_margin > b.best_margin;
+      });
+      const float margin_gate = is_2x_nvme ? 0.04f : ((li == 0) ? std::max(0.08f, opts_.npu_margin_d1) : 1e9f);
+      for (int i = 0; i < n_cands && static_cast<int>(preds.size()) < cold_limit; ++i) {
+        const auto& c = cands[i];
+        bool ok = false;
+        if (pref_T == 1) {
+          ok = (c.best_margin >= ((li == 0) ? std::max(0.04f, opts_.npu_margin_d1) : std::max(0.10f, opts_.npu_margin_d2)));
+        } else if (li == 0) {
+          ok = (c.cnt >= 2) || (c.best_margin >= margin_gate);
+        } else if (li == 1) {
+          ok = (c.cnt >= 2) || (is_2x_nvme && c.best_margin >= margin_gate);
+        } else {
+          ok = (c.cnt >= 2);
+        }
+        if (ok) preds.push_back(c.gid);
+      }
+    }
     recorded_preds_[target_l][li] = std::move(top6_rec);
-    if (opts_.enable_prefetch && li < opts_.npu_look_leads && !preds.empty()) {
+    if (opts_.enable_prefetch && !preds.empty()) {
       cache_.prefetch_layer(target_l, preds);
     }
   }
@@ -1822,9 +1853,13 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
     }
     const bool all_ready = (layer_misses == 0);
     const float mf = static_cast<float>(layer_misses);
+    const float mfrac = mf / static_cast<float>(std::max<size_t>(1, reqs.size()));
     ewma_miss_rate_ = (mf > ewma_miss_rate_)
                           ? (0.50f * ewma_miss_rate_ + 0.50f * mf)
                           : (0.85f * ewma_miss_rate_ + 0.15f * mf);
+    ewma_miss_frac_ = (mfrac > ewma_miss_frac_)
+                          ? (0.50f * ewma_miss_frac_ + 0.50f * mfrac)
+                          : (0.85f * ewma_miss_frac_ + 0.15f * mfrac);
     const uint8_t cm = static_cast<uint8_t>(std::min(layer_misses, 255));
     recent_miss_sum_ += static_cast<int>(cm) - static_cast<int>(recent_miss_ring_[recent_miss_pos_]);
     recent_miss_ring_[recent_miss_pos_] = cm;
@@ -1856,7 +1891,7 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
       auto*& cmd = cmd_moe_tail_t1_[l][need_acq];
       if (!cmd) {
         cmd = fb_.begin_record(/*acquire_host=*/(need_acq != 0));
-        kern_.mxfp4_batch_w1w3_swiglu_aq_off(b_mid_batch_, b_x_aq_, cache_buf_, b_batch_desc_, Config::TOP_K, INTER, D, Config::SWIGLU_LIMIT, db_base_bytes);
+        kern_.mxfp4_batch_w1w3_swiglu_aq_off(b_mid_batch_, b_x_aq_, cache_buf_, b_batch_desc_, Config::TOP_K, INTER, D, Config::SWIGLU_LIMIT, db_base_bytes, /*coh_scales=*/false);
         // Wave 42: cmd already acquired any new cache writes via acquire_host=(need_acq!=0) -> cached uint16 scales safe!
         kern_.mxfp4_batch_w2_accum_t1_off(b_ffn_acc_, b_mid_batch_, cache_buf_, b_batch_desc_, Config::TOP_K, D, INTER, db_base_bytes, /*coh_scales=*/false);
         emit_ffn_tail_body();
@@ -2026,25 +2061,31 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
           uint32_t rwb = 0;
           std::memcpy(&rwb, &et.w[0], 4);
           mdesc[224 + bi] = rwb;
-        } else if (et.cnt >= 2 && et.cnt <= 4 && mdc < 32 && mmid + et.cnt <= 96) {
-          int di = mdc++;
-          mddesc[0   + di] = ptr_off(ep.w1_code);
-          mddesc[32  + di] = ptr_off(ep.w1_scale);
-          mddesc[64  + di] = ptr_off(ep.w3_code);
-          mddesc[96  + di] = ptr_off(ep.w3_scale);
-          mddesc[128 + di] = ptr_off(ep.w2_code);
-          mddesc[160 + di] = ptr_off(ep.w2_scale);
-          mddesc[288 + di] = static_cast<uint64_t>(ep.pal32);
-          uint64_t meta = static_cast<uint64_t>(et.cnt) | (static_cast<uint64_t>(mmid) << 40);
-          uint32_t rw_bits[4] = {0, 0, 0, 0};
-          for (int i = 0; i < et.cnt; ++i) {
-            meta |= (static_cast<uint64_t>(et.tok[i] & 0xff) << (8 + i * 8));
-            std::memcpy(&rw_bits[i], &et.w[i], 4);
+        } else if (et.cnt >= 2 && et.cnt <= 8 && mdc + ((et.cnt + 4) / 5) <= 32 && mmid + et.cnt <= 96) {
+          constexpr int max_ch = 5;
+          for (int off = 0; off < et.cnt; off += max_ch) {
+            int chunk = std::min(max_ch, et.cnt - off);
+            int di = mdc++;
+            mddesc[0   + di] = ptr_off(ep.w1_code);
+            mddesc[32  + di] = ptr_off(ep.w1_scale);
+            mddesc[64  + di] = ptr_off(ep.w3_code);
+            mddesc[96  + di] = ptr_off(ep.w3_scale);
+            mddesc[128 + di] = ptr_off(ep.w2_code);
+            mddesc[160 + di] = ptr_off(ep.w2_scale);
+            uint64_t meta = static_cast<uint64_t>(chunk) | (static_cast<uint64_t>(mmid) << 40);
+            uint32_t rw_bits[5] = {0, 0, 0, 0, 0};
+            for (int i = 0; i < chunk; ++i) {
+              int sh = (i < 4) ? (8 + i * 8) : 48;
+              meta |= (static_cast<uint64_t>(et.tok[off + i] & 0xff) << sh);
+              std::memcpy(&rw_bits[i], &et.w[off + i], 4);
+            }
+            mddesc[192 + di] = meta;
+            mddesc[224 + di] = static_cast<uint64_t>(rw_bits[0]) | (static_cast<uint64_t>(rw_bits[1]) << 32);
+            mddesc[256 + di] = static_cast<uint64_t>(rw_bits[2]) | (static_cast<uint64_t>(rw_bits[3]) << 32);
+            mddesc[288 + di] = (static_cast<uint64_t>(ep.pal32) & 0xffffffffULL) |
+                               (static_cast<uint64_t>(rw_bits[4]) << 32);
+            mmid += chunk;
           }
-          mddesc[192 + di] = meta;
-          mddesc[224 + di] = static_cast<uint64_t>(rw_bits[0]) | (static_cast<uint64_t>(rw_bits[1]) << 32);
-          mddesc[256 + di] = static_cast<uint64_t>(rw_bits[2]) | (static_cast<uint64_t>(rw_bits[3]) << 32);
-          mmid += et.cnt;
         } else {
           mover.push_back(ri);
         }
@@ -2317,7 +2358,7 @@ void Dsv41EngineFB::emit_super_layer_t1(int l, bool long_ctx) {
 
   // 9. Routed MoE W1W3 + W2 (both bail in ~10 cycles via s_load_b32 glc if any of 6 experts missed!)
   kern_.mxfp4_batch_w1w3_swiglu_aq_off(b_mid_batch_, b_x_aq_, cache_buf_, b_batch_desc_,
-                                       Config::TOP_K, INTER, D, Config::SWIGLU_LIMIT, db_base_bytes);
+                                       Config::TOP_K, INTER, D, Config::SWIGLU_LIMIT, db_base_bytes, /*coh_scales=*/false);
   kern_.mxfp4_batch_w2_accum_t1_off(b_ffn_acc_, b_mid_batch_, cache_buf_, b_batch_desc_,
                                     Config::TOP_K, D, INTER, db_base_bytes, /*coh_scales=*/false);
 
@@ -2395,6 +2436,7 @@ bool Dsv41EngineFB::run_supergraph_t1(int start_pos, std::vector<int32_t>& out_n
       cache_.replay_warm_pass(pass_eids, pass_cred, l0, n_done);
       for (int i = 0; i < n_done; ++i) {
         ewma_miss_rate_ *= 0.85f;
+        ewma_miss_frac_ *= 0.85f;
         recent_miss_sum_ -= static_cast<int>(recent_miss_ring_[recent_miss_pos_]);
         recent_miss_ring_[recent_miss_pos_] = 0;
         recent_miss_pos_ = (recent_miss_pos_ + 1) & 15;
@@ -2702,7 +2744,7 @@ void Dsv41EngineFB::forward_decode(const int32_t* tokens, int T, int start_pos,
       last_tgt_margin_ = reinterpret_cast<const float*>(static_cast<const int32_t*>(b_argmax_.host_ptr) + 16)[0];
     } else if (use_stochastic) {
       kern_.mhc_pre_rmsnorm(b_x_, b_h_, 0, b_pre_, 0, weights_.final_norm(), active_T, D, Config::RMS_EPS);
-      run_certified_stochastic_head(active_T, out_next_tokens);
+      run_certified_stochastic_head(active_T, out_next_tokens, static_cast<uint32_t>(start_pos));
     } else {
       kern_.mhc_pre_rmsnorm(b_x_, b_h_, 0, b_pre_, 0, weights_.final_norm(), active_T, D, Config::RMS_EPS);
       if (head_screen_ready_ && active_T <= kMaxDecT) {
@@ -2820,6 +2862,20 @@ void Dsv41EngineFB::draft_dspark(int32_t last_token, int main_pos, int n_max,
   const int V_draft = use_frspec ? (frspec_v_hot_ + kFrspecDynCap)
                                  : (use_shortlist ? 65536 : Config::VOCAB_SIZE);
 
+  // Wave 54A (DICE arXiv:2611.27891): Write synchronized Philox-4x32 Gumbel-Max config into b_cur_pos_[4..7]
+  // so DSpark-5 drafts with the EXACT same (seed, stoch_pass_id_+1, step, vocab_id) noise as verify!
+  {
+    static const bool no_dice = (std::getenv("DSV41_NO_DICE") != nullptr);
+    uint32_t* cp_u32 = static_cast<uint32_t*>(b_cur_pos_.host_ptr);
+    cp_u32[4] = stoch_seed_lo_;
+    cp_u32[5] = stoch_seed_hi_;
+    cp_u32[6] = static_cast<uint32_t>(main_pos + 1);
+    const float dice_inv_t = (!no_dice && active_sampling_.temperature > 0.0f)
+                                 ? (1.0f / std::max(active_sampling_.temperature, 1e-6f))
+                                 : 0.0f;
+    std::memcpy(&cp_u32[7], &dice_inv_t, 4);
+  }
+
   // Wave 15D: ENTIRE 3-layer DSpark + main_proj + 6-bit Head + Q4 Markov + PickConf in ONE SINGLE COMMAND BUFFER!
   // Eliminates ~65 separate queue submissions + fuses dspark_attn+rope+aq + fuses fp8_dual_swiglu_aq!
   if (opts_.enable_cmd_graphs && dspark_slab_ready_ && markov_q4_ready_ && head_screen_ready_ &&
@@ -2910,11 +2966,11 @@ void Dsv41EngineFB::draft_dspark(int32_t last_token, int main_pos, int n_max,
       for (int i = 0; i < take; ++i) {
         if (use_frspec) {
           kern_.dspark_markov_q4_frspec_step(b_mtp_logits_, ds.markov_embed, b_mkv_q4_, b_mkv_sc_, b_mtp_toks_,
-                                             b_head_bounds_, b_frspec_dyn_ids_, i, -1,
+                                             b_head_bounds_, b_frspec_dyn_ids_, b_cur_pos_, 16, i, -1,
                                              frspec_v_hot_, V_draft, Config::DSPARK_MARKOV_RANK);
         } else {
           kern_.dspark_markov_q4_add_step(b_mtp_logits_, ds.markov_embed, b_mkv_q4_, b_mkv_sc_, b_mtp_toks_,
-                                          b_head_bounds_, i, -1, V_draft, Config::DSPARK_MARKOV_RANK);
+                                          b_head_bounds_, b_cur_pos_, 16, i, -1, V_draft, Config::DSPARK_MARKOV_RANK);
         }
         kern_.dspark_pick_conf_fast(b_mtp_toks_, b_mtp_margins_, b_mtp_confs_,
                                     b_head_bounds_, ds.conf_proj, b_sub_, ds.markov_embed,
@@ -3147,7 +3203,7 @@ void Dsv41EngineFB::draft_dspark(int32_t last_token, int main_pos, int n_max,
   for (int i = 0; i < take; ++i) {
     if (markov_q4_ready_) {
       kern_.dspark_markov_q4_add_step(b_mtp_logits_, ds.markov_embed, b_mkv_q4_, b_mkv_sc_, b_mtp_toks_,
-                                      b_head_bounds_, i, last_token, V_draft, Config::DSPARK_MARKOV_RANK);
+                                      b_head_bounds_, b_cur_pos_, 16, i, last_token, V_draft, Config::DSPARK_MARKOV_RANK);
       kern_.dspark_pick_conf_fast(b_mtp_toks_, b_mtp_margins_, b_mtp_confs_,
                                   b_head_bounds_, ds.conf_proj, b_sub_, ds.markov_embed,
                                   i, last_token, V_draft, D, Config::DSPARK_MARKOV_RANK);
@@ -4758,7 +4814,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
                             p_pre, (size_t)(M - 1) * 16, weights_.final_norm(), 1, D, Config::RMS_EPS);
       if (active_sampling_.temperature > 0.0f) {
         std::vector<int32_t> tmp_tok(1, 0);
-        run_certified_stochastic_head(1, tmp_tok);
+        run_certified_stochastic_head(1, tmp_tok, static_cast<uint32_t>(n_total - 1));
         final_tok = tmp_tok[0];
       } else if (head_screen_ready_) {
         head_argmax_auto(1);
@@ -5715,7 +5771,7 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
                             s_pre, (size_t)(S - 1) * 16, weights_.final_norm(), 1, D, Config::RMS_EPS);
       if (active_sampling_.temperature > 0.0f) {
         std::vector<int32_t> tmp_tok(1, 0);
-        run_certified_stochastic_head(1, tmp_tok);
+        run_certified_stochastic_head(1, tmp_tok, static_cast<uint32_t>(n_total - 1));
         final_tok = tmp_tok[0];
       } else if (head_screen_ready_) {
         head_argmax_auto(1);
@@ -6110,8 +6166,8 @@ int32_t Dsv41EngineFB::sample_logits_philox_gumbel(
     float best_v = -1e30f;
     int32_t best_id = 0;
     for (int v = 0; v < V; ++v) {
-      float g = philox_gumbel_f32(stoch_seed_lo_, stoch_seed_hi_, pass_id,
-                                  static_cast<uint32_t>(tok_idx), static_cast<uint32_t>(v));
+      float g = philox_gumbel_f32(stoch_seed_lo_, stoch_seed_hi_, pass_id + static_cast<uint32_t>(tok_idx),
+                                  0u, static_cast<uint32_t>(v));
       float val = std::fmaf(logits[v], inv_T, g);
       if (val > best_v || (val == best_v && v < best_id)) {
         best_v = val;
@@ -6160,8 +6216,8 @@ int32_t Dsv41EngineFB::sample_logits_philox_gumbel(
   int32_t best_id = cand[0].second;
   for (size_t j = 0; j < m_star; ++j) {
     int32_t v = cand[j].second;
-    float g = philox_gumbel_f32(stoch_seed_lo_, stoch_seed_hi_, pass_id,
-                                static_cast<uint32_t>(tok_idx), static_cast<uint32_t>(v));
+    float g = philox_gumbel_f32(stoch_seed_lo_, stoch_seed_hi_, pass_id + static_cast<uint32_t>(tok_idx),
+                                0u, static_cast<uint32_t>(v));
     float val = std::fmaf(cand[j].first, inv_T, g);
     if (val > best_v || (val == best_v && v < best_id)) {
       best_v = val;
@@ -6171,11 +6227,12 @@ int32_t Dsv41EngineFB::sample_logits_philox_gumbel(
   return best_id;
 }
 
-void Dsv41EngineFB::run_certified_stochastic_head(int T, std::vector<int32_t>& out_tokens) {
+void Dsv41EngineFB::run_certified_stochastic_head(int T, std::vector<int32_t>& out_tokens, uint32_t base_pos) {
   constexpr int V = Config::VOCAB_SIZE;
   constexpr int D = Config::HIDDEN_SIZE;
   out_tokens.resize(T);
-  const uint32_t pass_id = ++stoch_pass_id_;
+  ++stoch_pass_id_;
+  const uint32_t pass_id = base_pos;
   const float inv_T = 1.0f / std::max(active_sampling_.temperature, 1e-6f);
   static const bool no_head_screen = (std::getenv("DSV41_NO_HEAD_SCREEN") != nullptr);
 
@@ -6199,10 +6256,12 @@ void Dsv41EngineFB::run_certified_stochastic_head(int T, std::vector<int32_t>& o
     fb_.sync_gpu();
     std::atomic_thread_fence(std::memory_order_acquire);
     const int32_t* h_ids = static_cast<const int32_t*>(b_argmax_.host_ptr);
+    const float* h_margs = reinterpret_cast<const float*>(h_ids + 16);
     std::vector<int> fb_rows;
     for (int t = 0; t < T; ++t) {
       if (h_ids[t] >= 0 && h_ids[t] < V) {
         out_tokens[t] = h_ids[t];
+        if (t < kMaxDecT) last_stoch_margins_[t] = h_margs[t];
         stoch_cert_ok_++;
       } else {
         fb_rows.push_back(t);
@@ -6329,23 +6388,28 @@ void Dsv41EngineFB::run_certified_stochastic_head(int T, std::vector<int32_t>& o
     if (m_core <= 0) { state[t] = -1; continue; }
 
     float best_v = -1e30f;
+    float second_v = -1e30f;
     int32_t best_id = sorted_S[0].second;
     for (int i = 0; i < m_core; ++i) {
       int32_t v = sorted_S[i].second;
-      float g = philox_gumbel_f32(stoch_seed_lo_, stoch_seed_hi_, pass_id,
-                                  static_cast<uint32_t>(t), static_cast<uint32_t>(v));
+      float g = philox_gumbel_f32(stoch_seed_lo_, stoch_seed_hi_, pass_id + static_cast<uint32_t>(t),
+                                  0u, static_cast<uint32_t>(v));
       float val = std::fmaf(sorted_S[i].first, inv_T, g);
       if (val > best_v || (val == best_v && v < best_id)) {
+        second_v = best_v;
         best_v = val;
         best_id = v;
+      } else if (val > second_v) {
+        second_v = val;
       }
     }
+    if (t < kMaxDecT) last_stoch_margins_[t] = (second_v > -1e20f) ? (best_v - second_v) : 10.0f;
     // Check challengers inside S_t \ Core (respecting top_k limit if set)
     bool blocked = false;
     for (int i = m_core; i < m_lim; ++i) {
       int32_t v = sorted_S[i].second;
-      float g = philox_gumbel_f32(stoch_seed_lo_, stoch_seed_hi_, pass_id,
-                                  static_cast<uint32_t>(t), static_cast<uint32_t>(v));
+      float g = philox_gumbel_f32(stoch_seed_lo_, stoch_seed_hi_, pass_id + static_cast<uint32_t>(t),
+                                  0u, static_cast<uint32_t>(v));
       float val = std::fmaf(sorted_S[i].first, inv_T, g);
       if (val > best_v || (val == best_v && v < best_id)) { blocked = true; break; }
     }
@@ -6364,8 +6428,8 @@ void Dsv41EngineFB::run_certified_stochastic_head(int T, std::vector<int32_t>& o
     auto& gm = s_gm[t];
     for (int v = 0; v < V; ++v) {
       if (mask_S[v] || U[v] < u_thresh) continue;
-      float g = philox_gumbel_f32(stoch_seed_lo_, stoch_seed_hi_, pass_id,
-                                  static_cast<uint32_t>(t), static_cast<uint32_t>(v));
+      float g = philox_gumbel_f32(stoch_seed_lo_, stoch_seed_hi_, pass_id + static_cast<uint32_t>(t),
+                                  0u, static_cast<uint32_t>(v));
       float val_u = std::fmaf(U[v], inv_T, g);
       if (val_u > best_v || (val_u == best_v && v < best_id)) {
         gm.push_back(v);
@@ -6401,8 +6465,8 @@ void Dsv41EngineFB::run_certified_stochastic_head(int T, std::vector<int32_t>& o
       bool beaten = false;
       for (size_t i = 0; i < s_gm[t].size(); ++i) {
         int32_t v = s_gm[t][i];
-        float g = philox_gumbel_f32(stoch_seed_lo_, stoch_seed_hi_, pass_id,
-                                    static_cast<uint32_t>(t), static_cast<uint32_t>(v));
+        float g = philox_gumbel_f32(stoch_seed_lo_, stoch_seed_hi_, pass_id + static_cast<uint32_t>(t),
+                                    0u, static_cast<uint32_t>(v));
         float val = std::fmaf(v_t[i], inv_T, g);
         if (val > M_core[t] || (val == M_core[t] && v < y_core[t])) { beaten = true; break; }
       }
@@ -6477,6 +6541,10 @@ GenerateStatsFB Dsv41EngineFB::generate(
   int32_t cur_tok = prefill(prompt_tokens, images);
   st.prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
   st.prefix_hit_tokens = last_prefix_hit_;
+  // Wave 54C (Brief #7 §2 B1): Advance cur_prompt_id_ on true multi-turn Prefix-Hit boundary!
+  if (st.prefix_hit_tokens > 0) {
+    cache_.begin_decode_turn();
+  }
 
   if (on_token) on_token(cur_tok);
   if (prev_tok2_ >= 0 && prev_tok1_ >= 0) recycle_.record(prev_tok2_, prev_tok1_, cur_tok);
@@ -6531,7 +6599,8 @@ GenerateStatsFB Dsv41EngineFB::generate(
     std::vector<float> step_confs;
     int sam_mlen = 0;
     std::vector<int32_t> sam_drafts;
-    const double cur_p_hit = 1.0 - static_cast<double>(std::clamp(ewma_miss_rate_, 0.0f, 0.6f));
+    // Wave 54C (Brief #7 §2 C1): Fix raw-count vs fractional p_hit units bug (was feeding p_hit = -3.5!)
+    const double cur_p_hit = 1.0 - static_cast<double>(std::clamp(ewma_miss_frac_, 0.0f, 0.6f));
     const float step_tgt_margin = last_tgt_margin_;
 
     // Wave 45B-3 (Brief #5 §0.4): Zero-Overhead |DSML| TagDispatch Speculative FSM (0.00 ms draft, TVD = 0.0!)
@@ -6579,8 +6648,6 @@ GenerateStatsFB Dsv41EngineFB::generate(
     }
 
     if (!used_sam && opts_.enable_dspark && weights_.dspark().loaded && rem > 0 && cur_pos_ > 0) {
-      // Fire Inter-Token Next-Pass Layer 0..2 lookahead on idle 32-core XDNA 2 NPU ONLY during cold miss bursts!
-      if (should_use_npu_lookahead(3)) launch_npu_next_pass_lookahead(cur_tok);
       int base_cap = std::min({rem, Config::DSPARK_BLOCK_SIZE, std::max(1, opts_.dspark_max_k)});
       // Wave 49 (MoE-SSP-Stop): 0.00 ms Pre-Draft Target-Entropy Gate BEFORE launching draft_dspark()!
       bool pre_ok = !opts_.enable_dynamic_verify || dvm_.should_run_dspark(step_tgt_margin, cur_p_hit, base_cap);
@@ -6638,8 +6705,7 @@ GenerateStatsFB Dsv41EngineFB::generate(
         }
       }
     } else if (!used_sam && rem > 0 && cur_pos_ > 0) {
-      // Even in pure T=1 mode (--no-dspark), fire L0..L2 lookahead on XDNA 2 NPU ONLY during cold miss bursts!
-      if (should_use_npu_lookahead(1)) launch_npu_next_pass_lookahead(cur_tok);
+      // Handled unconditionally below for ALL T=1..8 (including SAM/Repo-SAM!) before forward_decode!
     }
 
     // Wave 35B: Token Recycling (arXiv:2408.08696) zero-cost fallback ONLY when Deep-SAM is enabled & nothing else drafted!
@@ -6657,13 +6723,17 @@ GenerateStatsFB Dsv41EngineFB::generate(
     }
 
     int T_orig = static_cast<int>(verify_in.size());
+    // Wave 54C (Brief #7 §2 A3): Batched T=1..8 Pre-Pass L0..L2 XDNA 2 lookahead (including Repo-SAM / Deep-SAM passes!)
+    if (should_use_npu_lookahead(T_orig) && cur_pos_ > 0) {
+      launch_npu_next_pass_lookahead(verify_in.data(), T_orig);
+    }
     int pass_start_pos = cur_pos_;
     auto fv0 = std::chrono::steady_clock::now();
     forward_decode(verify_in.data(), T_orig, pass_start_pos, verify_out, (T_orig > 1));
     double fv_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - fv0).count();
     int T_eff = static_cast<int>(verify_out.size());
     st.total_verify_T += static_cast<uint64_t>(T_eff);
-    dvm_.observe_verify(T_eff, fv_s, 1.0 - static_cast<double>(ewma_miss_rate_), used_sam);
+    dvm_.observe_verify(T_eff, fv_s, 1.0 - static_cast<double>(ewma_miss_frac_), used_sam);
     st.forward_passes++;
 
     // Wave 45B-2 (Brief #6 §0.2): Exact TVD=0 Coupled Philox-4x32 Gumbel-Max Speculative Verification!
@@ -6672,9 +6742,11 @@ GenerateStatsFB Dsv41EngineFB::generate(
       if (verify_out[i] == verify_in[i + 1]) accepted++;
       else break;
     }
-    // Capture exact 0.00 ms top-1 margin of the final emitted token at position `accepted`!
+    // Wave 49 + 54A (EVICT arXiv:2605.00342): Capture exact realized top-1 margin (or Gumbel Delta_g at T>0)!
     if (active_sampling_.temperature <= 0.0f && head_screen_ready_ && accepted < kMaxDecT) {
       last_tgt_margin_ = reinterpret_cast<const float*>(static_cast<const int32_t*>(b_argmax_.host_ptr) + 16)[accepted];
+    } else if (active_sampling_.temperature > 0.0f && accepted < kMaxDecT) {
+      last_tgt_margin_ = last_stoch_margins_[accepted];
     } else {
       last_tgt_margin_ = 4.0f;
     }

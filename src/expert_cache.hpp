@@ -158,6 +158,7 @@ class ExpertCache {
   // Zero-Thrash Continuous Prefill Streaming Ring (Wave 37: borrows 64-80 cold raw slots in-place -> 0 B extra mmap!)
   static constexpr int kPrefillRingSlots = 128;
   void begin_prefill_epoch();
+  void begin_decode_turn();
   uint64_t write_gen() const { return cache_write_gen_.load(std::memory_order_acquire); }
   // Wave 46A: Device-visible 960 KiB MALL cache directory + quiescence gate + warm-pass 2Q replay!
   void attach_device_meta(DeviceExpertMeta* meta_ptr);
@@ -263,7 +264,10 @@ class ExpertCache {
   void build_pieces_locked(int slot_id, int expert_id, int layer, uint8_t prio,
                            const std::shared_ptr<Job>& job);
   int alloc_slot_locked(bool need_raw = false, bool is_prefill = false, bool allow_evict_am = true,
-                        int max_evict_layer = -1, bool protect_cur_prompt = false, float new_utility = -1.0f);
+                        int max_evict_layer = -1, bool protect_cur_prompt = false, float new_utility = -1.0f,
+                        int cur_layer = -1);
+  void record_a1out_locked(int eid);
+  bool consume_a1out_locked(int eid);
   void free_slot_locked(int slot_id);
   void dev_meta_clear_locked(int expert_id);
   void dev_meta_landed_locked(int slot_id, int expert_id, uint64_t gen);
@@ -313,6 +317,12 @@ class ExpertCache {
   uint64_t lru_clock_ = 1;
   uint32_t cur_prompt_id_ = 0;
   float decay_scale_ = 1.0f;
+  // Wave 54C (Brief #7 §2 Breakthrough B): ARC-adaptive A1in target + 2800-entry A1out ghost ring (~22 KiB)!
+  static constexpr int kA1OutCap = 2800;
+  std::array<int32_t, kA1OutCap> a1out_ring_{};
+  std::array<uint8_t, kMaxExperts> a1out_present_{};
+  int a1out_pos_ = 0;
+  float a1_target_frac_ = 0.20f;
 
   bool stop_ = false;
   std::thread io_thread_;

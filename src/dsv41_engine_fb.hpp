@@ -345,7 +345,7 @@ class Dsv41EngineFB {
   // Zero-GPU-contention 32-core AIE2P 5-layer lookahead router dispatch & drain (+ next-pass L0..L2 lookahead!)
   bool should_use_npu_lookahead(int T) const;
   void launch_npu_router5(int start_l, int T);
-  void launch_npu_next_pass_lookahead(int32_t next_tok);
+  void launch_npu_next_pass_lookahead(const int32_t* toks, int T);
   void drain_npu_router5(int T);
   void update_affinity(int layer, const int* cur_local_eids, int n_eids);
 
@@ -392,7 +392,8 @@ class Dsv41EngineFB {
   uint8_t recent_miss_ring_[16] = {};
   int recent_miss_pos_ = 0;
   int recent_miss_sum_ = 0;
-  float ewma_miss_rate_ = 0.0f;
+  float ewma_miss_rate_ = 0.0f;  // Raw misses/layer EWMA (for NPU & SuperGraph gates)
+  float ewma_miss_frac_ = 0.0f;  // Fractional miss rate in [0, 1] (for DVM & MoE-SSP-Stop!)
   int npu_layers_seen_ = 0;
   SamplingParams active_sampling_{};
   std::mt19937_64 rng_{};
@@ -405,7 +406,7 @@ class Dsv41EngineFB {
   int32_t sample_logits_tvd0(const float* logits, int V, int32_t exclude_tok = -1,
                              float* out_query_prob = nullptr, int32_t query_tok = -1);
   int32_t sample_logits_philox_gumbel(const float* logits, int V, int tok_idx, uint32_t pass_id);
-  void run_certified_stochastic_head(int T, std::vector<int32_t>& out_tokens);
+  void run_certified_stochastic_head(int T, std::vector<int32_t>& out_tokens, uint32_t base_pos);
   // Wave 46B-1: Auto-dispatch raw BF16 or 100% lossless ZipFusion-12 BF16!
   void bf16_lin_auto(const FbBuf& y, size_t y_off, const FbBuf& x, size_t x_off,
                      const FbBuf& raw_w, const Bf16Zf12FB& zf_w,
@@ -501,6 +502,7 @@ class Dsv41EngineFB {
   bool dspark_slab_ready_ = false;
   RepoSamIndex repo_sam_;
   float last_tgt_margin_ = 10.0f;
+  float last_stoch_margins_[kMaxDecT] = {4.0f, 4.0f, 4.0f, 4.0f, 4.0f, 4.0f, 4.0f, 4.0f};
   uint64_t repo_sam_hits_ = 0;
   uint64_t repo_sam_acc_ = 0;
   void ensure_bmw_ready(int kv_src, int comp_len);

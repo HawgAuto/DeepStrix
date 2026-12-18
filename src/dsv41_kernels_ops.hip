@@ -3424,7 +3424,7 @@ void k_head_screen_6bit_gumbel_multi(
       float est = wave32_sum_dpp(acc[t]);
       if (lane == 0) {
         float rad = rerr * s_xnorm[t];
-        float g = philox_gumbel_f32(seed_lo, seed_hi, pass_id, static_cast<uint32_t>(t), static_cast<uint32_t>(row));
+        float g = philox_gumbel_f32(seed_lo, seed_hi, pass_id + static_cast<uint32_t>(t), 0u, static_cast<uint32_t>(row));
         out_upper[(size_t)t * V + row] = fmaf(est + rad, inv_T, g);
         lval[t] = fmaf(est - rad, inv_T, g);
       }
@@ -3489,7 +3489,7 @@ void k_head_verify_gumbel_part(
     }
     float sum = wave32_sum_dpp(a0 + a1);
     if (lane == 0) {
-      float g = philox_gumbel_f32(seed_lo, seed_hi, pass_id, static_cast<uint32_t>(t), static_cast<uint32_t>(row));
+      float g = philox_gumbel_f32(seed_lo, seed_hi, pass_id + static_cast<uint32_t>(t), 0u, static_cast<uint32_t>(row));
       float val = fmaf(sum, inv_T, g);
       if (val > best_v || (val == best_v && row < best_r)) {
         best_v = val;
@@ -3674,6 +3674,8 @@ void k_head_eval_subset_bf16(
 //   - Mandatory phase = row & 7 on K=5120 (exact 8/8 LPDDR5X balance, Guardrail #68!)
 //   - Reclaims ~362 MiB UMA (+21 cached experts) + 1.33x faster head/gate/comp GEMV!
 // ---------------------------------------------------------------------------
+// Wave 54B (Brief #7 §0.3 ZipFusion-12 v2): 12-cycle full-rate unpack (0 v_mul_lo_u32, 0 esc_m, 0 LDS LUT!)
+// Requires pal[15]==0 and sm==0 on escape nibbles (15) -> unpacks exact BF16 +0.0f with ZERO masking!
 __device__ __forceinline__ void unpack_zf12_4(
     uint32_t sm_u32, uint32_t nb_4b,
     uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3,
@@ -3681,14 +3683,11 @@ __device__ __forceinline__ void unpack_zf12_4(
   const uint32_t idx3 = nb_4b & 0x07070707u;
   const uint32_t elo  = __builtin_amdgcn_perm(s1, s0, idx3);
   const uint32_t ehi  = __builtin_amdgcn_perm(s3, s2, idx3);
-  const uint32_t m_hi = ((nb_4b >> 3) & 0x01010101u) * 255u;
-  uint32_t eb = (m_hi & ehi) | (~m_hi & elo);
-  const uint32_t esc_m = (((nb_4b + 0x01010101u) >> 4) & 0x01010101u) * 255u;
-  const uint32_t keep  = ~esc_m;
-  eb &= keep;
-  const uint32_t sm_k = sm_u32 & keep;
-  const uint32_t hi_b = (sm_k & 0x80808080u) | ((eb >> 1) & 0x7f7f7f7fu);
-  const uint32_t lo_b = ((eb & 0x01010101u) << 7) | (sm_k & 0x7f7f7f7fu);
+  const uint32_t b3   = (nb_4b >> 3) & 0x01010101u;
+  const uint32_t m_hi = (0x80808080u - b3) ^ 0x80808080u;
+  const uint32_t eb   = (m_hi & ehi) | (~m_hi & elo);
+  const uint32_t hi_b = (sm_u32 & 0x80808080u) | ((eb >> 1) & 0x7f7f7f7fu);
+  const uint32_t lo_b = ((eb & 0x01010101u) << 7) | (sm_u32 & 0x7f7f7f7fu);
   p0 = __builtin_amdgcn_perm(hi_b, lo_b, 0x05010400u);
   p1 = __builtin_amdgcn_perm(hi_b, lo_b, 0x07030602u);
 }
@@ -3722,20 +3721,17 @@ __device__ __forceinline__ float d_zf12_dot_row(
   u32x4 sm_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(cp) + lane);
   uint64_t nb_v = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(cp + 512) + lane);
 
+  // Wave 54B: Peeled loop (0 diamond CFG vmcnt(0)!) + vmcnt-clean xv0,xv1 BEFORE sm_n,nb_n + prefetched esc_row_off!
 #pragma unroll 1
-  for (int c = 0; c < full_chunks; ++c) {
+  for (int c = 0; c < full_chunks - 1; ++c) {
     int next_c = cur_c + 1;
     if (next_c >= full_chunks) next_c = 0;
-    u32x4 sm_n = sm_v;
-    uint64_t nb_n = nb_v;
-    if (c + 1 < full_chunks) {
-      const uint8_t* ncp = row_base + (size_t)next_c * 768ULL;
-      sm_n = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(ncp) + lane);
-      nb_n = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(ncp + 512) + lane);
-    }
     const u32x4* xp = x4 + (size_t)((cur_c << 5) + lane) * 2;
     u32x4 xv0 = xp[0];
     u32x4 xv1 = xp[1];
+    const uint8_t* ncp = row_base + (size_t)next_c * 768ULL;
+    u32x4 sm_n = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(ncp) + lane);
+    uint64_t nb_n = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(ncp + 512) + lane);
     uint32_t p0, p1, p2, p3;
     unpack_zf12_8(sm_v[0], sm_v[1], static_cast<uint32_t>(nb_v), s0, s1, s2, s3, p0, p1, p2, p3);
     a0 = dot2_bf16(p0, xv0[0], a0);
@@ -3751,9 +3747,25 @@ __device__ __forceinline__ float d_zf12_dot_row(
     sm_v = sm_n;
     nb_v = nb_n;
   }
-  float acc = a0 + a1;
   const uint32_t e0 = esc_row_off[row];
   const uint32_t e1 = esc_row_off[row + 1];
+  {
+    const u32x4* xp = x4 + (size_t)((cur_c << 5) + lane) * 2;
+    u32x4 xv0 = xp[0];
+    u32x4 xv1 = xp[1];
+    uint32_t p0, p1, p2, p3;
+    unpack_zf12_8(sm_v[0], sm_v[1], static_cast<uint32_t>(nb_v), s0, s1, s2, s3, p0, p1, p2, p3);
+    a0 = dot2_bf16(p0, xv0[0], a0);
+    a1 = dot2_bf16(p1, xv0[1], a1);
+    a0 = dot2_bf16(p2, xv0[2], a0);
+    a1 = dot2_bf16(p3, xv0[3], a1);
+    unpack_zf12_8(sm_v[2], sm_v[3], static_cast<uint32_t>(nb_v >> 32), s0, s1, s2, s3, p0, p1, p2, p3);
+    a0 = dot2_bf16(p0, xv1[0], a0);
+    a1 = dot2_bf16(p1, xv1[1], a1);
+    a0 = dot2_bf16(p2, xv1[2], a0);
+    a1 = dot2_bf16(p3, xv1[3], a1);
+  }
+  float acc = a0 + a1;
   for (uint32_t ei = e0 + lane; ei < e1; ei += 32u) {
     uint32_t ent = esc_entries[ei];
     uint32_t col = ent & 0xffffu;
@@ -3772,16 +3784,27 @@ __device__ __forceinline__ void d_zf12_gemv_mt_impl(
     const uint32_t* __restrict__ esc_row_off,
     const uint32_t* __restrict__ esc_entries,
     int N, int K) {
-  const int lane = threadIdx.x & 31;
-  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
   const int wpg = __builtin_amdgcn_readfirstlane(blockDim.x >> 5);
   const int row = blockIdx.x * wpg + wave;
+
+  const int k_u32x4 = K >> 3;
+  const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16);
+  // Wave 54B (Brief #7 §0.3): For NT==1 & K<=5120, stage 10 KiB x in LDS (lgkmcnt decoupling, 0 LDS LUT clash!)
+  __shared__ u32x4 s_x[NT == 1 ? 640 : 1];
+  if constexpr (NT == 1) {
+    if (k_u32x4 <= 640) {
+      const int bsz_i = __builtin_amdgcn_readfirstlane(blockDim.x);
+      for (int i = tid; i < k_u32x4; i += bsz_i) s_x[i] = x4[i];
+      __syncthreads();
+    }
+  }
   if (row >= N) return;
 
   const uint32_t s0 = pal_u32[0], s1 = pal_u32[1], s2 = pal_u32[2], s3 = pal_u32[3];
   const int full_chunks = K >> 9;
-  const int k_u32x4 = K >> 3;
-  const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16);
   const uint8_t* row_base = chunk_data + (size_t)row * (size_t)full_chunks * 768ULL;
 
   float a0[NT], a1[NT];
@@ -3793,42 +3816,50 @@ __device__ __forceinline__ void d_zf12_gemv_mt_impl(
   u32x4 sm_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(cp) + lane);
   uint64_t nb_v = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(cp + 512) + lane);
 
-#pragma unroll 1
-  for (int c = 0; c < full_chunks; ++c) {
-    int next_c = cur_c + 1;
-    if (next_c >= full_chunks) next_c = 0;
-    u32x4 sm_n = sm_v;
-    uint64_t nb_n = nb_v;
-    if (c + 1 < full_chunks) {
-      const uint8_t* ncp = row_base + (size_t)next_c * 768ULL;
-      sm_n = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(ncp) + lane);
-      nb_n = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(ncp + 512) + lane);
-    }
-    const size_t x_off = (size_t)((cur_c << 5) + lane) * 2;
+  auto dot_chunk = [&](u32x4 sm_c, uint64_t nb_c, int ch_idx) {
+    const size_t x_off = (size_t)((ch_idx << 5) + lane) * 2;
     uint32_t p0, p1, p2, p3, q0, q1, q2, q3;
-    unpack_zf12_8(sm_v[0], sm_v[1], static_cast<uint32_t>(nb_v), s0, s1, s2, s3, p0, p1, p2, p3);
-    unpack_zf12_8(sm_v[2], sm_v[3], static_cast<uint32_t>(nb_v >> 32), s0, s1, s2, s3, q0, q1, q2, q3);
-#pragma unroll
-    for (int t = 0; t < NT; ++t) {
-      const u32x4* xp = x4 + (size_t)t * k_u32x4 + x_off;
+    unpack_zf12_8(sm_c[0], sm_c[1], static_cast<uint32_t>(nb_c), s0, s1, s2, s3, p0, p1, p2, p3);
+    unpack_zf12_8(sm_c[2], sm_c[3], static_cast<uint32_t>(nb_c >> 32), s0, s1, s2, s3, q0, q1, q2, q3);
+    if constexpr (NT == 1) {
+      const u32x4* xp = (k_u32x4 <= 640) ? (s_x + x_off) : (x4 + x_off);
       u32x4 xv0 = xp[0];
       u32x4 xv1 = xp[1];
-      a0[t] = dot2_bf16(p0, xv0[0], a0[t]);
-      a1[t] = dot2_bf16(p1, xv0[1], a1[t]);
-      a0[t] = dot2_bf16(p2, xv0[2], a0[t]);
-      a1[t] = dot2_bf16(p3, xv0[3], a1[t]);
-      a0[t] = dot2_bf16(q0, xv1[0], a0[t]);
-      a1[t] = dot2_bf16(q1, xv1[1], a1[t]);
-      a0[t] = dot2_bf16(q2, xv1[2], a0[t]);
-      a1[t] = dot2_bf16(q3, xv1[3], a1[t]);
+      a0[0] = dot2_bf16(p0, xv0[0], a0[0]); a1[0] = dot2_bf16(p1, xv0[1], a1[0]);
+      a0[0] = dot2_bf16(p2, xv0[2], a0[0]); a1[0] = dot2_bf16(p3, xv0[3], a1[0]);
+      a0[0] = dot2_bf16(q0, xv1[0], a0[0]); a1[0] = dot2_bf16(q1, xv1[1], a1[0]);
+      a0[0] = dot2_bf16(q2, xv1[2], a0[0]); a1[0] = dot2_bf16(q3, xv1[3], a1[0]);
+    } else {
+#pragma unroll
+      for (int t = 0; t < NT; ++t) {
+        const u32x4* xp = x4 + (size_t)t * k_u32x4 + x_off;
+        u32x4 xv0 = xp[0];
+        u32x4 xv1 = xp[1];
+        a0[t] = dot2_bf16(p0, xv0[0], a0[t]); a1[t] = dot2_bf16(p1, xv0[1], a1[t]);
+        a0[t] = dot2_bf16(p2, xv0[2], a0[t]); a1[t] = dot2_bf16(p3, xv0[3], a1[t]);
+        a0[t] = dot2_bf16(q0, xv1[0], a0[t]); a1[t] = dot2_bf16(q1, xv1[1], a1[t]);
+        a0[t] = dot2_bf16(q2, xv1[2], a0[t]); a1[t] = dot2_bf16(q3, xv1[3], a1[t]);
+      }
     }
+  };
+
+  // Peeled loop: ZERO if(c+1<full_chunks) diamond CFG vmcnt(0) stall!
+#pragma unroll 1
+  for (int c = 0; c < full_chunks - 1; ++c) {
+    int next_c = cur_c + 1;
+    if (next_c >= full_chunks) next_c = 0;
+    const uint8_t* ncp = row_base + (size_t)next_c * 768ULL;
+    u32x4 sm_n = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(ncp) + lane);
+    uint64_t nb_n = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(ncp + 512) + lane);
+    dot_chunk(sm_v, nb_v, cur_c);
     cur_c = next_c;
     sm_v = sm_n;
     nb_v = nb_n;
   }
-
   const uint32_t e0 = esc_row_off[row];
   const uint32_t e1 = esc_row_off[row + 1];
+  dot_chunk(sm_v, nb_v, cur_c);
+
   for (uint32_t ei = e0 + lane; ei < e1; ei += 32u) {
     uint32_t ent = esc_entries[ei];
     uint32_t col = ent & 0xffffu;
@@ -4097,7 +4128,7 @@ void k_head_verify_gumbel_zf12_part(
     int32_t row = my_cands[ci];
     float sum = d_zf12_dot_row(x_row, chunk_data, s0, s1, s2, s3, esc_row_off, esc_entries, row, D, lane);
     if (lane == 0) {
-      float g = philox_gumbel_f32(seed_lo, seed_hi, pass_id, static_cast<uint32_t>(t), static_cast<uint32_t>(row));
+      float g = philox_gumbel_f32(seed_lo, seed_hi, pass_id + static_cast<uint32_t>(t), 0u, static_cast<uint32_t>(row));
       float val = fmaf(sum, inv_T, g);
       if (val > best_v || (val == best_v && row < best_r)) { best_v = val; best_r = row; }
     }
@@ -6197,6 +6228,7 @@ void k_dspark_markov_q4_add_step(
     const uint16_t* __restrict__ w_sc,
     const int32_t* __restrict__ out_toks,
     float* __restrict__ part_top2,
+    const uint32_t* __restrict__ dice_cfg,
     int step, int init_tok, int V, int R) {
   __shared__ uint32_t s_emb[128]; // 256 BF16 = 512 B LDS
   __shared__ float s_xsum[8];     // 136.0f * sum(x_blk) per 32-elem block
@@ -6243,8 +6275,15 @@ void k_dspark_markov_q4_add_step(
     asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:2 row_mask:0xf bank_mask:0xf fi:1" : "+v"(bval));
     asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:4 row_mask:0xf bank_mask:0xf fi:1" : "+v"(bval));
     if (blk == 0) {
-      // Wave 26B: Delete dead mtp_logits write-back (nothing reads mtp_logits after part_top2!) -> saves RFO+write!
-      s_row_l[local_r] = mtp_logits[(size_t)step * V + row] + bval;
+      // Wave 26B + 54A (DICE arXiv:2611.27891): Coupled Philox-4x32 Gumbel-Max at T>0 (TVD=0, 0 B extra RAM!)
+      float sc = mtp_logits[(size_t)step * V + row] + bval;
+      const float inv_T = __uint_as_float(dice_cfg[3]);
+      if (inv_T > 0.0f) {
+        float g = philox_gumbel_f32(dice_cfg[0], dice_cfg[1], dice_cfg[2] + static_cast<uint32_t>(step),
+                                    0u, static_cast<uint32_t>(row));
+        sc = fmaf(sc, inv_T, g);
+      }
+      s_row_l[local_r] = sc;
     }
   } else if (blk == 0) {
     s_row_l[local_r] = -1e30f;
@@ -6286,6 +6325,7 @@ void k_dspark_markov_q4_frspec_step(
     const int32_t* __restrict__ out_toks,
     float* __restrict__ part_top2,
     const int32_t* __restrict__ dyn_ids,
+    const uint32_t* __restrict__ dice_cfg,
     int step, int init_tok, int V_hot, int V_eff, int R) {
   __shared__ uint32_t s_emb[128];
   __shared__ float s_xsum[8];
@@ -6332,7 +6372,15 @@ void k_dspark_markov_q4_frspec_step(
     asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:2 row_mask:0xf bank_mask:0xf fi:1" : "+v"(bval));
     asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:4 row_mask:0xf bank_mask:0xf fi:1" : "+v"(bval));
     if (blk == 0) {
-      s_row_l[local_r] = mtp_logits[(size_t)step * V_eff + row] + bval;
+      // Wave 54A (DICE arXiv:2611.27891): Coupled Philox-4x32 Gumbel-Max on TRUE vocab ID src_row!
+      float sc = mtp_logits[(size_t)step * V_eff + row] + bval;
+      const float inv_T = __uint_as_float(dice_cfg[3]);
+      if (inv_T > 0.0f) {
+        float g = philox_gumbel_f32(dice_cfg[0], dice_cfg[1], dice_cfg[2] + static_cast<uint32_t>(step),
+                                    0u, static_cast<uint32_t>(src_row));
+        sc = fmaf(sc, inv_T, g);
+      }
+      s_row_l[local_r] = sc;
       s_row_id[local_r] = src_row;
     }
   } else if (blk == 0) {

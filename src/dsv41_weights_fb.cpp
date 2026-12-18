@@ -280,8 +280,8 @@ Bf16Zf12FB ModelWeightsFB::compress_bf16_zf12(const uint16_t* raw, int N, int K)
                 uint16_t w1 = src[col0 + 2 * k + 1];
                 uint8_t n0 = exp2nib[(w0 >> 7) & 0xffu];
                 uint8_t n1 = exp2nib[(w1 >> 7) & 0xffu];
-                sm_l[2 * k]     = static_cast<uint8_t>(((w0 >> 8) & 0x80u) | (w0 & 0x7fu));
-                sm_l[2 * k + 1] = static_cast<uint8_t>(((w1 >> 8) & 0x80u) | (w1 & 0x7fu));
+                sm_l[2 * k]     = (n0 == 15u) ? 0u : static_cast<uint8_t>(((w0 >> 8) & 0x80u) | (w0 & 0x7fu));
+                sm_l[2 * k + 1] = (n1 == 15u) ? 0u : static_cast<uint8_t>(((w1 >> 8) & 0x80u) | (w1 & 0x7fu));
                 nib_l[k]        = static_cast<uint8_t>((n0 & 0x0fu) | ((n1 & 0x0fu) << 4));
                 if (n0 == 15u) esc.push_back(static_cast<uint32_t>(col0 + 2 * k) | (static_cast<uint32_t>(w0) << 16));
                 if (n1 == 15u) esc.push_back(static_cast<uint32_t>(col0 + 2 * k + 1) | (static_cast<uint32_t>(w1) << 16));

@@ -43,7 +43,8 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
     }
   }
   k_mx_batch_w1w3_           = fb.get_kernel(ex_mx, "k_mxfp4_batch_w1w3_off");
-  k_mx_batch_w1w3_swiglu_aq_ = fb.get_kernel(ex_mx, "k_mxfp4_batch_w1w3_swiglu_aq_off");
+  k_mx_batch_w1w3_swiglu_aq_      = fb.get_kernel(ex_mx, "k_mxfp4_batch_w1w3_swiglu_aq_off");
+  k_mx_batch_w1w3_swiglu_aq_warm_ = fb.get_kernel(ex_mx, "k_mxfp4_batch_w1w3_swiglu_aq_warm");
   k_mx_batch_w2_t1_        = fb.get_kernel(ex_mx, "k_mxfp4_batch_w2_accum_t1_off");
   k_mx_batch_w2_k2304_8l_t1_     = fb.get_kernel(ex_mx, "k_mxfp4_batch_w2_k2304_8l_t1");
   k_mx_batch_w2_k2304_8l_t1_coh_ = fb.get_kernel(ex_mx, "k_mxfp4_batch_w2_k2304_8l_t1_coh");
@@ -363,14 +364,16 @@ void FullBoxKernels::mxfp4_batch_w1w3_off(const FbBuf& gate_batch, const FbBuf& 
 
 void FullBoxKernels::mxfp4_batch_w1w3_swiglu_aq_off(const FbBuf& mid_batch, const FbBuf& x_bf16,
                                                     const FbBuf& cache_buf, const FbBuf& desc_buf,
-                                                    int count, int N, int K, float limit, size_t desc_off) {
+                                                    int count, int N, int K, float limit, size_t desc_off,
+                                                    bool coh_scales) {
   iree_hal_buffer_ref_t refs[5] = {
       mid_batch.ref(), x_bf16.ref(), cache_buf.ref(), desc_buf.ref(desc_off), bail_ref(),
   };
   #pragma pack(push, 1)
   struct { int32_t N, K; float lim; } c{N, K, limit};
   #pragma pack(pop)
-  fb_->dispatch_gpu(k_mx_batch_w1w3_swiglu_aq_, (N + 31) / 32, count, 1, 256, 1, 1, refs, 5, &c, sizeof(c));
+  fb_->dispatch_gpu(coh_scales ? k_mx_batch_w1w3_swiglu_aq_ : k_mx_batch_w1w3_swiglu_aq_warm_,
+                    (N + 31) / 32, count, 1, 256, 1, 1, refs, 5, &c, sizeof(c));
 }
 
 void FullBoxKernels::mxfp4_batch_w2_accum_t1_off(const FbBuf& y_acc, const FbBuf& mid_batch,
@@ -2270,24 +2273,27 @@ void FullBoxKernels::build_markov_q4(const FbBuf& w_q4, const FbBuf& w_sc, const
 
 void FullBoxKernels::dspark_markov_q4_add_step(const FbBuf& mtp_logits, const FbBuf& markov_embed,
                                                const FbBuf& w_q4, const FbBuf& w_sc, const FbBuf& out_toks,
-                                               const FbBuf& part_top2,
+                                               const FbBuf& part_top2, const FbBuf& dice_cfg, size_t dice_off,
                                                int step, int init_tok, int V, int R) {
-  iree_hal_buffer_ref_t refs[6] = {
+  iree_hal_buffer_ref_t refs[7] = {
       mtp_logits.ref(), markov_embed.ref(), w_q4.ref(), w_sc.ref(), out_toks.ref(), part_top2.ref(),
+      dice_cfg.ref(dice_off, 16),
   };
   int32_t c[4] = {step, init_tok, V, R};
-  fb_->dispatch_gpu(k_dspark_mkv_q4_add_, (V + 31) / 32, 1, 1, 256, 1, 1, refs, 6, c, sizeof(c));
+  fb_->dispatch_gpu(k_dspark_mkv_q4_add_, (V + 31) / 32, 1, 1, 256, 1, 1, refs, 7, c, sizeof(c));
 }
 
 void FullBoxKernels::dspark_markov_q4_frspec_step(const FbBuf& mtp_logits, const FbBuf& markov_embed,
                                                   const FbBuf& w_q4, const FbBuf& w_sc, const FbBuf& out_toks,
                                                   const FbBuf& part_top2, const FbBuf& dyn_ids,
+                                                  const FbBuf& dice_cfg, size_t dice_off,
                                                   int step, int init_tok, int V_hot, int V_eff, int R) {
-  iree_hal_buffer_ref_t refs[7] = {
+  iree_hal_buffer_ref_t refs[8] = {
       mtp_logits.ref(), markov_embed.ref(), w_q4.ref(), w_sc.ref(), out_toks.ref(), part_top2.ref(), dyn_ids.ref(),
+      dice_cfg.ref(dice_off, 16),
   };
   int32_t c[5] = {step, init_tok, V_hot, V_eff, R};
-  fb_->dispatch_gpu(k_dspark_mkv_q4_frspec_, (V_eff + 31) / 32, 1, 1, 256, 1, 1, refs, 7, c, sizeof(c));
+  fb_->dispatch_gpu(k_dspark_mkv_q4_frspec_, (V_eff + 31) / 32, 1, 1, 256, 1, 1, refs, 8, c, sizeof(c));
 }
 
 void FullBoxKernels::dspark_pick_conf_fast(const FbBuf& out_toks, const FbBuf& out_margins, const FbBuf& out_confs,

@@ -44,7 +44,8 @@ class FullBoxKernels {
                             int count, int N, int K);
   void mxfp4_batch_w1w3_swiglu_aq_off(const FbBuf& mid_batch, const FbBuf& x_bf16,
                                       const FbBuf& cache_buf, const FbBuf& desc_buf,
-                                      int count, int N, int K, float limit, size_t desc_off = 0);
+                                      int count, int N, int K, float limit, size_t desc_off = 0,
+                                      bool coh_scales = true);
   void mxfp4_batch_w2_accum_t1_off(const FbBuf& y_acc, const FbBuf& mid_batch,
                                    const FbBuf& cache_buf, const FbBuf& desc_buf,
                                    int count, int N, int K, size_t desc_off = 0, bool coh_scales = true);
@@ -360,11 +361,12 @@ class FullBoxKernels {
   void build_markov_q4(const FbBuf& w_q4, const FbBuf& w_sc, const FbBuf& markov_head, int V, int R);
   void dspark_markov_q4_add_step(const FbBuf& mtp_logits, const FbBuf& markov_embed,
                                  const FbBuf& w_q4, const FbBuf& w_sc, const FbBuf& out_toks,
-                                 const FbBuf& part_top2,
+                                 const FbBuf& part_top2, const FbBuf& dice_cfg, size_t dice_off,
                                  int step, int init_tok, int V, int R);
   void dspark_markov_q4_frspec_step(const FbBuf& mtp_logits, const FbBuf& markov_embed,
                                     const FbBuf& w_q4, const FbBuf& w_sc, const FbBuf& out_toks,
                                     const FbBuf& part_top2, const FbBuf& dyn_ids,
+                                    const FbBuf& dice_cfg, size_t dice_off,
                                     int step, int init_tok, int V_hot, int V_eff, int R);
   void dspark_pick_conf_fast(const FbBuf& out_toks, const FbBuf& out_margins, const FbBuf& out_confs,
                              const FbBuf& part_top2, const FbBuf& conf_proj,
@@ -434,6 +436,7 @@ class FullBoxKernels {
   FbKernel k_mx_gemv_[8][2][2]; // [T-1][out_bf16][accum]
   FbKernel k_mx_batch_w1w3_;
   FbKernel k_mx_batch_w1w3_swiglu_aq_;
+  FbKernel k_mx_batch_w1w3_swiglu_aq_warm_;
   FbKernel k_mx_batch_w2_t1_;
   FbKernel k_mx_batch_w2_k2304_8l_t1_;
   FbKernel k_mx_batch_w2_k2304_8l_t1_coh_;
