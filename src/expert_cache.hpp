@@ -144,8 +144,9 @@ class ExpertCache {
                                std::vector<int>& out_misses,
                                const std::vector<float>* utilities = nullptr);
   void sort_by_disk_offset(std::vector<int>& expert_ids) const;
-  // Wave 34C + 35A + 38 (P0-2): Zero-I/O RAM-to-RAM promotion with prompt-epoch protection & tail-recency utility!
-  bool promote_from_prefill_ring(int cur_layer, int expert_id, int ring_idx, float utility = 2.0f);
+  // Wave 34C + 35A + 38 + 43B: Zero-Copy O(1) Borrowed-Ring Swap + Empirical-Bayes tail-recency handoff!
+  bool promote_from_prefill_ring(int cur_layer, int expert_id, int ring_idx, float utility = 2.0f,
+                                 bool* out_zero_copy_swapped = nullptr);
   ExpertGpuPtrs prefill_ring_submit(int ring_idx, int layer, int expert_id);
 
   // Zero-Sync GPU-Direct 384-Expert DSpark Slab loader (loads all 384 draft experts sequentially in ~1s!)
@@ -233,6 +234,7 @@ class ExpertCache {
   std::vector<ExpertDiskLoc> disk_locs_;
   std::vector<int> packed_fds_;
   std::vector<Slot> slots_;
+  std::unique_ptr<std::atomic<uint8_t>[]> slot_ready_flags_; // Wave 43B: lock-free bit0=gu_ready, bit1=all_ready!
   std::unordered_map<int, int> expert_to_slot_;
   std::vector<int> free_list_;
   std::vector<int> free_list_raw_;

@@ -18,6 +18,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <unordered_set>
 #if defined(__AVX512F__) && defined(__AVX512BW__)
 #include <immintrin.h>
 #endif
@@ -318,6 +319,8 @@ void ExpertCache::init(const CheckpointIndex& ckpt, const Options& opts) {
     slots_[num_slots_ + r].is_raw_slot = true;
     slots_[num_slots_ + r].state = SlotState::Free;
   }
+  slot_ready_flags_ = std::make_unique<std::atomic<uint8_t>[]>(slots_.size());
+  for (size_t i = 0; i < slots_.size(); ++i) slot_ready_flags_[i].store(0u, std::memory_order_relaxed);
 
   stop_ = false;
   io_thread_ = std::thread(&ExpertCache::io_thread_main, this);
@@ -600,6 +603,7 @@ int ExpertCache::alloc_slot_locked(bool need_raw, bool is_prefill, bool allow_ev
     expert_to_slot_.erase(slots_[victim].expert_id);
     slots_[victim].expert_id = -1;
     slots_[victim].state = SlotState::Free;
+    slot_ready_flags_[victim].store(0u, std::memory_order_release);
     slots_[victim].hit_count = 0;
     slots_[victim].last_prompt_id = 0;
     slots_[victim].promoted = false;
@@ -607,8 +611,9 @@ int ExpertCache::alloc_slot_locked(bool need_raw, bool is_prefill, bool allow_ev
     return victim;
   };
 
-  // Wave 38 (P0-2 C1): Prompt-epoch protection — NEVER cannibalize L0..L9 active prompt experts while
-  // dead slots from unrelated prior prompts (last_prompt_id < cur_prompt_id_) still exist!
+  // Wave 38 + Wave 43B (Brief #5 §1.4 C4): Un-starved 6-tier dead-slot borrowing across ALL layers!
+  // Dead prior-prompt slots (last_prompt_id < cur_prompt_id_) can be reclaimed by L0..L5 from future layers (tiers 3..5)
+  // while NEVER evicting current-prompt current-layer active slots!
   if (protect_cur_prompt && cur_prompt_id_ > 0) {
     int dead_victim = -1;
     int dead_tier = 99;
@@ -619,9 +624,13 @@ int ExpertCache::alloc_slot_locked(bool need_raw, bool is_prefill, bool allow_ev
     uint64_t live_tick = std::numeric_limits<uint64_t>::max();
     for (int i = pool_begin; i < pool_end; ++i) {
       const auto& sl = slots_[i];
-      if (sl.state != SlotState::Landed || sl.pin_count != 0 || !layer_ok(sl.expert_id)) continue;
+      if (sl.state != SlotState::Landed || sl.pin_count != 0) continue;
+      if (sl.expert_id >= Config::TOTAL_ROUTED_EXPERTS) continue;
+      const int sl_layer = (sl.expert_id >= 0) ? (sl.expert_id / Config::N_ROUTED_EXPERTS) : -1;
       if (sl.last_prompt_id < cur_prompt_id_) {
-        int tier = sl.demoted ? 0 : (!sl.promoted ? 1 : 2);
+        const bool passed_layer = (max_evict_layer < 0 || sl_layer <= max_evict_layer);
+        int base_t = sl.demoted ? 0 : (!sl.promoted ? 1 : 2);
+        int tier = passed_layer ? base_t : (3 + base_t);
         if (tier < dead_tier ||
             (tier == dead_tier && (sl.use_count < dead_use ||
              (sl.use_count == dead_use && sl.lru_tick < dead_tick)))) {
@@ -631,6 +640,8 @@ int ExpertCache::alloc_slot_locked(bool need_raw, bool is_prefill, bool allow_ev
           dead_victim = i;
         }
       } else {
+        // NEVER evict a slot freshly promoted/used in the CURRENT layer (protects zero-copy O(1) swap while GPU batch runs!)
+        if (max_evict_layer >= 0 && sl_layer >= max_evict_layer) continue;
         if (sl.use_count < live_use || (sl.use_count == live_use && sl.lru_tick < live_tick)) {
           live_use = sl.use_count;
           live_tick = sl.lru_tick;
@@ -743,6 +754,7 @@ void ExpertCache::free_slot_locked(int slot_id) {
   }
   sl.expert_id = -1;
   sl.state = SlotState::Free;
+  slot_ready_flags_[slot_id].store(0u, std::memory_order_release);
   sl.pin_count = 0;
   sl.use_count = 0.0f;
   sl.hit_count = 0;
@@ -904,6 +916,7 @@ std::vector<ExpertRequestResult> ExpertCache::request_layer(
 
       sl.expert_id = eid;
       sl.state = SlotState::LoadingDemand;
+      slot_ready_flags_[sid].store(0u, std::memory_order_release);
       sl.pin_count = 1;
       sl.lru_tick = ++lru_clock_;
       sl.use_count = is_prefill ? (0.1f * decay_scale_) : ((is_draft_only ? 0.35f : 1.0f) * decay_scale_);
@@ -968,6 +981,7 @@ void ExpertCache::prefetch_layer(int next_layer, const std::vector<int>& expert_
 
     sl.expert_id = eid;
     sl.state = SlotState::LoadingPred;
+    slot_ready_flags_[sid].store(0u, std::memory_order_release);
     sl.pin_count = 0;
     sl.lru_tick = ++lru_clock_;
     sl.use_count = 0.5f * decay_scale_;
@@ -1011,6 +1025,7 @@ void ExpertCache::prefetch_background(const std::vector<int>& expert_ids) {
 
     sl.expert_id = eid;
     sl.state = SlotState::LoadingBg;
+    slot_ready_flags_[sid].store(0u, std::memory_order_release);
     sl.pin_count = 0;
     sl.lru_tick = ++lru_clock_;
     sl.use_count = 0.25f * decay_scale_;
@@ -1052,16 +1067,11 @@ bool ExpertCache::try_pin_cached(int expert_id, ExpertRequestResult& out) {
 }
 
 bool ExpertCache::is_gu_ready(int slot_id) const {
-  std::lock_guard<std::mutex> lk(mu_);
-  const auto& sl = slots_[slot_id];
-  if (sl.state == SlotState::Landed) return true;
-  return sl.job && sl.job->gu_left.load(std::memory_order_acquire) == 0;
+  return (slot_ready_flags_[slot_id].load(std::memory_order_acquire) & 1u) != 0u;
 }
 
 bool ExpertCache::is_all_ready(int slot_id) const {
-  std::lock_guard<std::mutex> lk(mu_);
-  const auto& sl = slots_[slot_id];
-  return sl.state == SlotState::Landed;
+  return (slot_ready_flags_[slot_id].load(std::memory_order_acquire) & 2u) != 0u;
 }
 
 void ExpertCache::wait_gu_ready(int slot_id) {
@@ -1436,6 +1446,7 @@ uint8_t* ExpertCache::acquire_prefill_ring(size_t& out_bytes, int& out_ring_slot
           }
           sl.expert_id = -1;
           sl.state = SlotState::Free;
+          slot_ready_flags_[sid].store(0u, std::memory_order_release);
           sl.pin_count = 1; // Pinned so alloc_slot_locked NEVER evicts a borrowed ring slot!
           sl.use_count = 0.0f;
           sl.hit_count = 0;
@@ -1480,24 +1491,42 @@ void ExpertCache::release_prefill_ring() {
   if (!ring_base_) return;
   if (ring_borrowed_) {
     std::lock_guard<std::mutex> lk(mu_);
+    // Wave 43B (Brief #5 §1.4 C4): Retain at most 16 top landed L39 ring misses (prevents L39 227-slot bloat!)
+    // and return the remaining 64+ slots cleanly to free_list_/free_list_raw_ so Turn-1 decode absorbs misses with 0 evictions!
+    std::vector<int> landed_cands;
+    landed_cands.reserve(borrowed_ring_sids_.size());
     for (int sid : borrowed_ring_sids_) {
-      auto& sl = slots_[sid];
-      // Wave 38 (P0-2 C3): Zero-copy retain landed Layer-39 prompt experts instead of wiping 80 slots (1.44 GiB) empty!
+      const auto& sl = slots_[sid];
       if (sl.state == SlotState::Landed && sl.expert_id >= 0 &&
           expert_to_slot_.find(sl.expert_id) == expert_to_slot_.end()) {
+        landed_cands.push_back(sid);
+      }
+    }
+    constexpr size_t kMaxRetainL39 = 16;
+    if (landed_cands.size() > kMaxRetainL39) {
+      std::partial_sort(landed_cands.begin(), landed_cands.begin() + kMaxRetainL39, landed_cands.end(),
+                        [&](int a, int b) { return slots_[a].use_count > slots_[b].use_count; });
+      landed_cands.resize(kMaxRetainL39);
+    }
+    std::unordered_set<int> retain_set(landed_cands.begin(), landed_cands.end());
+    for (int sid : borrowed_ring_sids_) {
+      auto& sl = slots_[sid];
+      if (retain_set.count(sid)) {
         sl.pin_count = 0;
         sl.lru_tick = ++lru_clock_;
-        sl.use_count = std::max(sl.use_count, 2.0f * decay_scale_);
+        sl.use_count = std::max(sl.use_count, 1.5f * decay_scale_);
         sl.hit_count = std::max<uint32_t>(sl.hit_count, 2u);
         sl.promoted = true;
         sl.demoted = false;
         if (cur_prompt_id_ > 0) sl.last_prompt_id = cur_prompt_id_;
         sl.job.reset();
         sl.ptrs = make_ptrs(sid, sl.expert_id);
+        slot_ready_flags_[sid].store(3u, std::memory_order_release);
         expert_to_slot_[sl.expert_id] = sid;
       } else {
         sl.expert_id = -1;
         sl.state = SlotState::Free;
+        slot_ready_flags_[sid].store(0u, std::memory_order_release);
         sl.pin_count = 0;
         sl.use_count = 0.0f;
         sl.hit_count = 0;
@@ -1505,7 +1534,8 @@ void ExpertCache::release_prefill_ring() {
         sl.promoted = false;
         sl.demoted = false;
         sl.job.reset();
-        free_list_raw_.push_back(sid);
+        if (!packed_compact_ || sl.is_raw_slot) free_list_raw_.push_back(sid);
+        else free_list_.push_back(sid);
       }
     }
     borrowed_ring_sids_.clear();
@@ -1520,6 +1550,7 @@ void ExpertCache::release_prefill_ring() {
       auto& sl = slots_[num_slots_ + r];
       sl.expert_id = -1;
       sl.state = SlotState::Free;
+      slot_ready_flags_[num_slots_ + r].store(0u, std::memory_order_release);
       sl.pin_count = 0;
       sl.job.reset();
     }
@@ -1534,13 +1565,44 @@ ExpertGpuPtrs ExpertCache::prefill_ring_submit(int ring_idx, int layer, int expe
   auto job = std::make_shared<Job>();
   job->expert_id = expert_id;
   job->layer = layer;
-  job->slot_id = sid;
   job->prio = 0;
   {
     std::lock_guard<std::mutex> lk(mu_);
+    // Wave 43B (C6): If zero-copy swap placed a 2-bit slot at ring_idx and next miss is raw, upgrade ring_idx to a raw slot in O(1)!
+    if (ring_borrowed_ && packed_compact_ && !disk_locs_[expert_id].scales_2bit && !slots_[sid].is_raw_slot) {
+      int raw_sid = -1;
+      try {
+        raw_sid = alloc_slot_locked(/*need_raw=*/true, /*is_prefill=*/true, /*allow_evict_am=*/true,
+                                    layer, /*protect_cur_prompt=*/true, 0.0f);
+      } catch (...) {}
+      if (raw_sid < 0) {
+        try {
+          raw_sid = alloc_slot_locked(/*need_raw=*/true, /*is_prefill=*/true, /*allow_evict_am=*/true,
+                                      -1, /*protect_cur_prompt=*/false, 0.0f);
+        } catch (...) {}
+      }
+      if (raw_sid >= 0) {
+        auto& old_sl = slots_[sid];
+        old_sl.expert_id = -1;
+        old_sl.state = SlotState::Free;
+        slot_ready_flags_[sid].store(0u, std::memory_order_release);
+        old_sl.pin_count = 0;
+        old_sl.use_count = 0.0f;
+        old_sl.hit_count = 0;
+        old_sl.last_prompt_id = 0;
+        old_sl.promoted = false;
+        old_sl.demoted = false;
+        old_sl.job.reset();
+        free_list_.push_back(sid);
+        borrowed_ring_sids_[ring_idx] = raw_sid;
+        sid = raw_sid;
+      }
+    }
+    job->slot_id = sid;
     auto& sl = slots_[sid];
     sl.expert_id = expert_id;
     sl.state = SlotState::LoadingDemand;
+    slot_ready_flags_[sid].store(0u, std::memory_order_release);
     sl.pin_count = 1;
     sl.job = job;
     sl.ptrs = make_ptrs(sid, expert_id);
@@ -1559,31 +1621,67 @@ ExpertGpuPtrs ExpertCache::prefill_ring_submit(int ring_idx, int layer, int expe
   return make_ptrs(sid, expert_id);
 }
 
-bool ExpertCache::promote_from_prefill_ring(int cur_layer, int expert_id, int ring_idx, float utility) {
+bool ExpertCache::promote_from_prefill_ring(int cur_layer, int expert_id, int ring_idx, float utility,
+                                            bool* out_zero_copy_swapped) {
+  if (out_zero_copy_swapped) *out_zero_copy_swapped = false;
   if (!packed_compact_ || !ring_base_ || !has_expert_on_disk(expert_id)) return false;
   const int ring_sid = prefill_ring_slot_id(ring_idx);
   const auto& loc = disk_locs_[expert_id];
   const size_t copy_bytes = loc.scales_f_len + Config::W1_CODE_BYTES + Config::W3_CODE_BYTES + Config::W2_CODE_BYTES;
-  const float eff_u = std::max(2.0f, utility);
+  // Wave 43B (C2): Bounded decode-scale seed_use in [1.0, 4.5] (never freezes decode's 1.0/tok scale!)
+  const float eff_u = std::clamp(utility, 1.0f, 4.5f);
   const uint8_t* src_ptr = nullptr;
   uint8_t* dst_ptr = nullptr;
   int dst_sid = -1;
   {
     std::lock_guard<std::mutex> lk(mu_);
     if (expert_to_slot_.find(expert_id) != expert_to_slot_.end()) return false;
-    const auto& rsl = slots_[ring_sid];
+    auto& rsl = slots_[ring_sid];
     if (rsl.state != SlotState::Landed || rsl.expert_id != expert_id) return false;
     try {
-      // Wave 35A + 38 (P0-2 C1): ONLY evict layers <= cur_layer AND protect current-prompt active experts!
       dst_sid = alloc_slot_locked(!loc.scales_2bit, /*is_prefill=*/false, /*allow_evict_am=*/true,
                                   cur_layer, /*protect_cur_prompt=*/true, eff_u);
     } catch (...) {
       return false;
     }
     if (dst_sid < 0) return false;
+
+    // Wave 43B (C6): O(1) 10ns ZERO-COPY borrowed-ring pointer swap! Deletes 37-92 GiB of synchronous memcpy!
+    if (ring_borrowed_) {
+      // Promote ring_sid directly into expert_to_slot_ (stays untouched at its exact base_+byte_off while GPU finishes reading!)
+      rsl.pin_count = 0;
+      rsl.lru_tick = ++lru_clock_;
+      rsl.use_count = eff_u * decay_scale_;
+      rsl.hit_count = 2;
+      if (cur_prompt_id_ > 0) rsl.last_prompt_id = cur_prompt_id_;
+      rsl.promoted = true;
+      rsl.demoted = false;
+      rsl.job.reset();
+      rsl.ptrs = make_ptrs(ring_sid, expert_id);
+      slot_ready_flags_[ring_sid].store(3u, std::memory_order_release);
+      expert_to_slot_[expert_id] = ring_sid;
+
+      // Move unpinned idle victim dst_sid into borrowed_ring_sids_[ring_idx] -> IMMEDIATELY ready for next NVMe read!
+      auto& dsl = slots_[dst_sid];
+      dsl.expert_id = -1;
+      dsl.state = SlotState::Free;
+      slot_ready_flags_[dst_sid].store(0u, std::memory_order_release);
+      dsl.pin_count = 1;
+      dsl.use_count = 0.0f;
+      dsl.hit_count = 0;
+      dsl.last_prompt_id = 0;
+      dsl.promoted = false;
+      dsl.demoted = false;
+      dsl.job.reset();
+      borrowed_ring_sids_[ring_idx] = dst_sid;
+      if (out_zero_copy_swapped) *out_zero_copy_swapped = true;
+      return true;
+    }
+
     auto& dsl = slots_[dst_sid];
     dsl.expert_id = expert_id;
     dsl.state = SlotState::LoadingBg;
+    slot_ready_flags_[dst_sid].store(0u, std::memory_order_release);
     dsl.pin_count = 1;
     dsl.job.reset();
     src_ptr = ((ring_sid >= num_slots_) ? ring_base_ : base_) + rsl.byte_off;
@@ -1595,6 +1693,7 @@ bool ExpertCache::promote_from_prefill_ring(int cur_layer, int expert_id, int ri
     std::lock_guard<std::mutex> lk(mu_);
     auto& dsl = slots_[dst_sid];
     dsl.state = SlotState::Landed;
+    slot_ready_flags_[dst_sid].store(3u, std::memory_order_release);
     dsl.pin_count = 0;
     dsl.lru_tick = ++lru_clock_;
     dsl.use_count = eff_u * decay_scale_;
@@ -1987,6 +2086,7 @@ void ExpertCache::io_thread_main() {
           int gu = job.gu_left.fetch_sub(1, std::memory_order_acq_rel) - 1;
           if (gu == 0) {
             cache_write_gen_.fetch_add(1, std::memory_order_release);
+            slot_ready_flags_[pc.slot_id].fetch_or(1u, std::memory_order_release);
             notify_waiters = true;
           }
         }
@@ -1995,6 +2095,7 @@ void ExpertCache::io_thread_main() {
           cache_write_gen_.fetch_add(1, std::memory_order_release);
           auto& sl = slots_[pc.slot_id];
           sl.state = SlotState::Landed;
+          slot_ready_flags_[pc.slot_id].store(3u, std::memory_order_release);
           sl.job.reset();
           notify_waiters = true;
         }

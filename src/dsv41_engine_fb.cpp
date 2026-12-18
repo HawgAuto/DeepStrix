@@ -2972,17 +2972,21 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       std::vector<std::vector<float>>   exp_wts(Config::N_ROUTED_EXPERTS);
       int32_t tail64[Config::N_ROUTED_EXPERTS] = {};
       int32_t tail512[Config::N_ROUTED_EXPERTS] = {};
-      const int t64_beg  = std::max(0, M - 64);
-      const int t512_beg = std::max(0, M - 512);
+      int32_t tail2048[Config::N_ROUTED_EXPERTS] = {};
+      const int t64_beg   = std::max(0, M - 64);
+      const int t512_beg  = std::max(0, M - 512);
+      const int t2048_beg = std::max(0, M - 2048);
       for (int t = 0; t < M; ++t) {
-        const bool in64  = (t >= t64_beg);
-        const bool in512 = (t >= t512_beg);
+        const bool in64   = (t >= t64_beg);
+        const bool in512  = (t >= t512_beg);
+        const bool in2048 = (t >= t2048_beg);
         for (int k = 0; k < Config::TOP_K; ++k) {
           int e = h_ti[(size_t)t * Config::TOP_K + k];
           exp_rows[e].push_back(t);
           exp_wts[e].push_back(h_tw[(size_t)t * Config::TOP_K + k]);
-          if (in64)  tail64[e]++;
-          if (in512) tail512[e]++;
+          if (in64)   tail64[e]++;
+          if (in512)  tail512[e]++;
+          if (in2048) tail2048[e]++;
         }
       }
       std::vector<int> active_gids;
@@ -2994,13 +2998,19 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       int32_t* h_ridxs = static_cast<int32_t*>(p_ridxs.host_ptr);
       float*   h_rwts  = static_cast<float*>(p_rwts.host_ptr);
       size_t cur_off = 0;
+      const float inv64   = 1.0f / (6.0f * std::max(1, std::min(64, M)));
+      const float inv512  = 1.0f / (6.0f * std::max(1, std::min(512, M)));
+      const float inv2048 = 1.0f / (6.0f * std::max(1, std::min(2048, M)));
+      const float inv_all = 1.0f / (6.0f * std::max(1, M));
       for (int e = 0; e < Config::N_ROUTED_EXPERTS; ++e) {
         if (!exp_rows[e].empty()) {
           size_t nt = exp_rows[e].size();
-          // Wave 38 (P0-2 C2): Tail-recency weighted decode utility U(l,e) = 16*tail64 + 4*tail512 + 0.02*nt!
-          float u = is_last_chunk
-              ? (16.0f * tail64[e] + 4.0f * tail512[e] + 0.02f * static_cast<float>(nt))
-              : (0.02f * static_cast<float>(nt));
+          // Wave 43B (Brief #5 §1.4 C1+C2): Scale-invariant Empirical-Bayes tail estimator -> bounded decode-scale seed_use [1.0, 4.5]!
+          float p_bayes = is_last_chunk
+              ? (0.20f * tail64[e] * inv64 + 0.52f * tail512[e] * inv512 +
+                 0.25f * tail2048[e] * inv2048 + 0.03f * static_cast<float>(nt) * inv_all)
+              : (0.03f * static_cast<float>(nt) * inv_all);
+          float u = std::clamp(1.0f + 220.0f * p_bayes, 1.0f, 4.5f);
           exp_util[e] = u;
           active_gids.push_back(l * Config::N_ROUTED_EXPERTS + e);
           active_utils.push_back(u);
@@ -3016,15 +3026,16 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       std::vector<int> misses;
       cache_.partition_prefill_layer(l, active_gids, hits, misses, &active_utils);
 
-      // Wave 38 (P0-2 C2): Pre-rank cold misses by tail-recency utility U(l,e) (breaks disk-offset bias!)
+      // Wave 43B (C3+C5): Rank misses for M>=16 with dynamic cap up to 140 for active tail2048/512/64 experts!
       uint8_t want_promote[Config::N_ROUTED_EXPERTS] = {};
-      if (M >= 512 && !misses.empty()) {
+      if (M >= 16 && !misses.empty()) {
         std::vector<std::pair<float, int>> prom_cands;
         prom_cands.reserve(misses.size());
         for (int gid : misses) {
           int le = gid - l * Config::N_ROUTED_EXPERTS;
           if (is_last_chunk) {
-            if (tail64[le] > 0 || tail512[le] > 0 || static_cast<int>(exp_rows[le].size()) >= std::max(16, M / 128)) {
+            if (tail64[le] > 0 || tail512[le] > 0 || tail2048[le] > 0 ||
+                static_cast<int>(exp_rows[le].size()) >= std::max(16, M / 128)) {
               prom_cands.push_back({exp_util[le], le});
             }
           } else if (static_cast<int>(exp_rows[le].size()) >= std::max(64, M / 64)) {
@@ -3033,12 +3044,9 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         }
         std::sort(prom_cands.begin(), prom_cands.end(),
                   [](const auto& a, const auto& b) { return a.first > b.first; });
-        const size_t prom_cap = is_last_chunk ? 48ULL : 24ULL;
-        for (size_t i = 0; i < prom_cands.size(); ++i) {
-          int le = prom_cands[i].second;
-          if (i < prom_cap || (is_last_chunk && tail64[le] > 0 && i < 64ULL)) {
-            want_promote[le] = 1;
-          }
+        const size_t prom_cap = is_last_chunk ? 140ULL : 24ULL;
+        for (size_t i = 0; i < prom_cands.size() && i < prom_cap; ++i) {
+          want_promote[prom_cands[i].second] = 1;
         }
       }
 
@@ -3445,9 +3453,9 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
             cache_.wait_all_ready(sid);
             pf3_batch.clear();
             pf3_batch.push_back({local_e, ring_ptrs[r]});
-            std::vector<int> batch_rings;
+            std::vector<std::pair<int, int>> batch_rings;
             batch_rings.reserve(32);
-            batch_rings.push_back(r);
+            batch_rings.push_back({gid, r});
             pf_cnt_lt8++;
             for (size_t qi = 0; qi < active_ring_q.size() && pf3_batch.size() < 32; ) {
               int ngid = active_ring_q[qi].first;
@@ -3455,7 +3463,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
               int nle  = ngid - l * Config::N_ROUTED_EXPERTS;
               if (exp_rows[nle].size() <= 3 && cache_.is_all_ready(cache_.prefill_ring_slot_id(nr))) {
                 pf3_batch.push_back({nle, ring_ptrs[nr]});
-                batch_rings.push_back(nr);
+                batch_rings.push_back({ngid, nr});
                 active_ring_q.erase(active_ring_q.begin() + static_cast<std::ptrdiff_t>(qi));
                 pf_cnt_lt8++;
               } else {
@@ -3465,9 +3473,14 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
             int dslot = run_pf3_batch(pf3_batch, /*is_ring=*/true);
             uint64_t msig = fb_.mark_gpu();
             pfdesc_sig[dslot] = msig;
-            for (int br : batch_rings) {
-              ring_gpu_sig[br] = msig;
-              free_ring.push_back(br);
+            for (const auto& br : batch_rings) {
+              int ble = br.first - l * Config::N_ROUTED_EXPERTS;
+              bool zc_swapped = false;
+              if (!no_pf_promote && want_promote[ble]) {
+                if (cache_.promote_from_prefill_ring(l, br.first, br.second, exp_util[ble], &zc_swapped)) layer_promoted++;
+              }
+              ring_gpu_sig[br.second] = zc_swapped ? 0ULL : msig;
+              free_ring.push_back(br.second);
             }
             if (hi < hits.size()) pace_after(msig);
           } else if (grouped_moe_all && !no_grouped_moe && cache_.is_all_ready(sid)) {
@@ -3502,10 +3515,11 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
             run_grouped_moe_batch(grp_batch, /*is_ring=*/true, msig);
             for (const auto& br : batch_rings) {
               int ble = br.first - l * Config::N_ROUTED_EXPERTS;
+              bool zc_swapped = false;
               if (!no_pf_promote && want_promote[ble]) {
-                if (cache_.promote_from_prefill_ring(l, br.first, br.second, exp_util[ble])) layer_promoted++;
+                if (cache_.promote_from_prefill_ring(l, br.first, br.second, exp_util[ble], &zc_swapped)) layer_promoted++;
               }
-              ring_gpu_sig[br.second] = msig;
+              ring_gpu_sig[br.second] = zc_swapped ? 0ULL : msig;
               free_ring.push_back(br.second);
             }
             if (hi < hits.size()) pace_after(msig);
@@ -3513,10 +3527,11 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
             if (nt_p < 8) pf_cnt_lt8++; else if (nt_p <= 48) pf_cnt_8_48++; else pf_cnt_ge49++;
             run_expert_gpu(local_e, ring_ptrs[r], sid, /*is_ring=*/true);
             uint64_t msig = fb_.mark_gpu();
+            bool zc_swapped = false;
             if (!no_pf_promote && want_promote[local_e]) {
-              if (cache_.promote_from_prefill_ring(l, gid, r, exp_util[local_e])) layer_promoted++;
+              if (cache_.promote_from_prefill_ring(l, gid, r, exp_util[local_e], &zc_swapped)) layer_promoted++;
             }
-            ring_gpu_sig[r] = msig;
+            ring_gpu_sig[r] = zc_swapped ? 0ULL : msig;
             free_ring.push_back(r);
             if (hi < hits.size()) pace_after(msig);
           }
@@ -4147,17 +4162,21 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
       std::vector<std::vector<float>>   exp_wts(Config::N_ROUTED_EXPERTS);
       int32_t tail64[Config::N_ROUTED_EXPERTS] = {};
       int32_t tail512[Config::N_ROUTED_EXPERTS] = {};
-      const int t64_beg  = std::max(0, S - 64);
-      const int t512_beg = std::max(0, S - 512);
+      int32_t tail2048[Config::N_ROUTED_EXPERTS] = {};
+      const int t64_beg   = std::max(0, S - 64);
+      const int t512_beg  = std::max(0, S - 512);
+      const int t2048_beg = std::max(0, S - 2048);
       for (int t = 0; t < S; ++t) {
-        const bool in64  = (t >= t64_beg);
-        const bool in512 = (t >= t512_beg);
+        const bool in64   = (t >= t64_beg);
+        const bool in512  = (t >= t512_beg);
+        const bool in2048 = (t >= t2048_beg);
         for (int k = 0; k < Config::TOP_K; ++k) {
           int e = h_ti[(size_t)t * Config::TOP_K + k];
           exp_rows[e].push_back(t);
           exp_wts[e].push_back(h_tw[(size_t)t * Config::TOP_K + k]);
-          if (in64)  tail64[e]++;
-          if (in512) tail512[e]++;
+          if (in64)   tail64[e]++;
+          if (in512)  tail512[e]++;
+          if (in2048) tail2048[e]++;
         }
       }
       std::vector<int> active_gids;
@@ -4169,12 +4188,18 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
       int32_t* h_ridxs = static_cast<int32_t*>(s_ridxs.host_ptr);
       float*   h_rwts  = static_cast<float*>(s_rwts.host_ptr);
       size_t cur_off = 0;
+      const float inv64   = 1.0f / (6.0f * std::max(1, std::min(64, S)));
+      const float inv512  = 1.0f / (6.0f * std::max(1, std::min(512, S)));
+      const float inv2048 = 1.0f / (6.0f * std::max(1, std::min(2048, S)));
+      const float inv_all = 1.0f / (6.0f * std::max(1, S));
       for (int e = 0; e < Config::N_ROUTED_EXPERTS; ++e) {
         if (!exp_rows[e].empty()) {
           size_t nt = exp_rows[e].size();
-          float u = is_last_sb
-              ? (16.0f * tail64[e] + 4.0f * tail512[e] + 0.02f * static_cast<float>(nt))
-              : (0.02f * static_cast<float>(nt));
+          float p_bayes = is_last_sb
+              ? (0.20f * tail64[e] * inv64 + 0.52f * tail512[e] * inv512 +
+                 0.25f * tail2048[e] * inv2048 + 0.03f * static_cast<float>(nt) * inv_all)
+              : (0.03f * static_cast<float>(nt) * inv_all);
+          float u = std::clamp(1.0f + 220.0f * p_bayes, 1.0f, 4.5f);
           exp_util[e] = u;
           active_gids.push_back(l * Config::N_ROUTED_EXPERTS + e);
           active_utils.push_back(u);
@@ -4188,7 +4213,7 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
       std::vector<int> misses;
       cache_.partition_prefill_layer(l, active_gids, hits, misses, &active_utils);
 
-      // Wave 38 (P0-2 C2): Rank Layer-First cold misses by tail-recency utility U(l,e) -> Top-48 (+ all tail64 up to 64)!
+      // Wave 43B (C1+C2+C3): Empirical-Bayes tail ranking up to 140 candidates/layer!
       static const bool no_pf_promote_lf = (std::getenv("DSV41_NO_PF_PROMOTE") != nullptr);
       uint8_t want_promote[Config::N_ROUTED_EXPERTS] = {};
       if (!no_pf_promote_lf && !misses.empty()) {
@@ -4197,7 +4222,8 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
         for (int gid : misses) {
           int le = gid - l * Config::N_ROUTED_EXPERTS;
           if (is_last_sb) {
-            if (tail64[le] > 0 || tail512[le] > 0 || static_cast<int>(exp_rows[le].size()) >= std::max(32, S / 128)) {
+            if (tail64[le] > 0 || tail512[le] > 0 || tail2048[le] > 0 ||
+                static_cast<int>(exp_rows[le].size()) >= std::max(32, S / 128)) {
               prom_cands.push_back({exp_util[le], le});
             }
           } else if (static_cast<int>(exp_rows[le].size()) >= std::max(64, S / 64)) {
@@ -4206,12 +4232,9 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
         }
         std::sort(prom_cands.begin(), prom_cands.end(),
                   [](const auto& a, const auto& b) { return a.first > b.first; });
-        const size_t prom_cap = is_last_sb ? 48ULL : 24ULL;
-        for (size_t i = 0; i < prom_cands.size(); ++i) {
-          int le = prom_cands[i].second;
-          if (i < prom_cap || (is_last_sb && tail64[le] > 0 && i < 64ULL)) {
-            want_promote[le] = 1;
-          }
+        const size_t prom_cap = is_last_sb ? 140ULL : 24ULL;
+        for (size_t i = 0; i < prom_cands.size() && i < prom_cap; ++i) {
+          want_promote[prom_cands[i].second] = 1;
         }
       }
       std::sort(hits.begin(), hits.end(), [&](const ExpertRequestResult& a, const ExpertRequestResult& b) {
@@ -4481,19 +4504,21 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
             run_lf_grouped_batch(lf_grp_batch, /*is_ring=*/true, msig);
             for (const auto& br : batch_rings) {
               int ble = br.first - l * Config::N_ROUTED_EXPERTS;
+              bool zc_swapped = false;
               if (want_promote[ble]) {
-                if (cache_.promote_from_prefill_ring(l, br.first, br.second, exp_util[ble])) layer_promoted++;
+                if (cache_.promote_from_prefill_ring(l, br.first, br.second, exp_util[ble], &zc_swapped)) layer_promoted++;
               }
-              ring_gpu_sig[br.second] = msig;
+              ring_gpu_sig[br.second] = zc_swapped ? 0ULL : msig;
               free_ring.push_back(br.second);
             }
           } else {
             run_expert_super(le, ring_ptrs[r], sid, true);
             uint64_t msig = fb_.mark_gpu();
+            bool zc_swapped = false;
             if (want_promote[le]) {
-              if (cache_.promote_from_prefill_ring(l, gid, r, exp_util[le])) layer_promoted++;
+              if (cache_.promote_from_prefill_ring(l, gid, r, exp_util[le], &zc_swapped)) layer_promoted++;
             }
-            ring_gpu_sig[r] = msig;
+            ring_gpu_sig[r] = zc_swapped ? 0ULL : msig;
             free_ring.push_back(r);
           }
           refill();
