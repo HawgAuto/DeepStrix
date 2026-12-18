@@ -129,6 +129,22 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
   k_fp8_woa_wmma_ = fb.get_kernel(ex_fp8, "k_fp8_grouped_wo_a_wmma");
   k_fp8_woa_wmma_64x128_ = fb.get_kernel(ex_fp8, "k_fp8_grouped_wo_a_wmma_64x128");
   k_fp8_woa_wmma_128_ = fb.get_kernel(ex_fp8, "k_fp8_grouped_wo_a_wmma_128");
+  // Wave 50 (W6-L5 §2.6): Opt-in Loom-compiled WMMA dual-load shim (overrides BOTH 128 & base wo_a_wmma!)
+  if (const char* loom_en = std::getenv("DSV41_LOOM_WMMA"); loom_en && std::atoi(loom_en) != 0) {
+    const char* loom_path_env = std::getenv("DSV41_LOOM_HSACO");
+    std::string loom_path = (loom_path_env && loom_path_env[0])
+                                ? std::string(loom_path_env)
+                                : (build_dir + "/loom_woa_wmma.hsaco");
+    FbExec* ex_loom = fb.load_gpu_hsaco(loom_path);
+    if (ex_loom) {
+      FbKernel k128 = fb.get_kernel(ex_loom, "k_fp8_grouped_wo_a_wmma_128");
+      FbKernel kbase = fb.get_kernel(ex_loom, "k_fp8_grouped_wo_a_wmma");
+      if (k128.exec) k_fp8_woa_wmma_128_ = k128;
+      if (kbase.exec) k_fp8_woa_wmma_ = kbase;
+      std::fprintf(stderr, "[FullBoxKernels] DSV41_LOOM_WMMA=1 loaded %s (k128=%d kbase=%d)\n",
+                   loom_path.c_str(), k128.exec ? 1 : 0, kbase.exec ? 1 : 0);
+    }
+  }
   k_fp8_wmma_64x128_[0] = fb.get_kernel(ex_fp8, "k_fp8_wmma_gemm_64x128_f32");
   k_fp8_wmma_64x128_[1] = fb.get_kernel(ex_fp8, "k_fp8_wmma_gemm_64x128_bf16");
   k_fp8_wmma_w1w3_swi_aq_ = fb.get_kernel(ex_fp8, "k_fp8_wmma_w1w3_swiglu_aq");

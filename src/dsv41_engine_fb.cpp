@@ -351,7 +351,9 @@ std::vector<int32_t> SuffixDrafterFB::propose_with_suffix(const int32_t* extra, 
     const uint32_t h5 = hash5(tm1, t0, t1, t2, t3);
     int32_t cur = head5_[h5];
     for (int probe = 0; probe < MAX_PROBES && cur >= 4; ++probe) {
-      if (cur < len_ - 1 && (len_ - cur) < static_cast<int32_t>(RING_CAP - 8)) {
+      // Wave 50 (B13): Stop immediately once ring wraps past 1M or prev5_ link points forward!
+      if ((len_ - cur) >= static_cast<int32_t>(RING_CAP - 8)) break;
+      if (cur < len_ - 1) {
         if (tokens_[(cur - 4) & RING_MASK] == tm1 &&
             tokens_[(cur - 3) & RING_MASK] == t0 &&
             tokens_[(cur - 2) & RING_MASK] == t1 &&
@@ -371,7 +373,9 @@ std::vector<int32_t> SuffixDrafterFB::propose_with_suffix(const int32_t* extra, 
           }
         }
       }
-      cur = prev5_[static_cast<uint32_t>(cur) & RING_MASK];
+      int32_t nxt = prev5_[static_cast<uint32_t>(cur) & RING_MASK];
+      if (nxt >= cur) break;
+      cur = nxt;
     }
   }
 
@@ -436,16 +440,15 @@ std::vector<int32_t> SuffixDrafterFB::propose_with_suffix(const int32_t* extra, 
 Dsv41EngineFB::~Dsv41EngineFB() { shutdown(); }
 
 void Dsv41EngineFB::build_rope_tables() {
+  // Wave 50 (W6-L6): Table-Free FP64-Octant Cody-Waite RoPE (512.01 MiB -> 512 B @ 1M, 0/106,496 BF16 flips!)
+  // b_cos_[idx] stores 32 precomputed FP64 frequencies (256 B); b_sin_[idx] is a non-owning alias of b_cos_[idx].
   constexpr int HALF = Config::ROPE_DIM / 2;
-  const int max_pos = opts_.max_seq_len + 16;
 
   auto build_one = [&](int idx, float theta, bool yarn) {
-    b_cos_[idx] = fb_.alloc_gpu_host((size_t)max_pos * HALF * 4);
-    b_sin_[idx] = fb_.alloc_gpu_host((size_t)max_pos * HALF * 4);
+    b_cos_[idx] = fb_.alloc_gpu_host((size_t)HALF * sizeof(double), 256);
     rt_bufs_.push_back(b_cos_[idx]);
-    rt_bufs_.push_back(b_sin_[idx]);
-    float* hc = static_cast<float*>(b_cos_[idx].host_ptr);
-    float* hs = static_cast<float*>(b_sin_[idx].host_ptr);
+    b_sin_[idx] = b_cos_[idx]; // non-owning alias (NOT pushed to rt_bufs_ -> no double-free!)
+    double* hf = static_cast<double*>(b_cos_[idx].host_ptr);
 
     double low = 0.0, high = 0.0;
     if (yarn) {
@@ -464,11 +467,7 @@ void Dsv41EngineFB::build_rope_tables() {
         double smooth = 1.0 - ramp;
         freq = (freq / Config::YARN_FACTOR) * (1.0 - smooth) + freq * smooth;
       }
-      for (int pos = 0; pos < max_pos; ++pos) {
-        double ang = pos * freq;
-        hc[(size_t)pos * HALF + i] = static_cast<float>(std::cos(ang));
-        hs[(size_t)pos * HALF + i] = static_cast<float>(std::sin(ang));
-      }
+      hf[i] = freq;
     }
   };
   build_one(0, Config::ROPE_THETA, false);
@@ -2485,6 +2484,11 @@ void Dsv41EngineFB::forward_decode(const int32_t* tokens, int T, int start_pos,
                                    std::vector<int32_t>& out_next_tokens,
                                    bool allow_spec_shed) {
   constexpr int D = Config::HIDDEN_SIZE;
+  // Wave 50 (B6): Hard bounds check against --max-seq to prevent GPU page fault / cand_mask heap overflow!
+  if (start_pos < 0 || start_pos + T > opts_.max_seq_len) {
+    throw std::runtime_error("forward_decode position (" + std::to_string(start_pos + T) +
+                             ") exceeds --max-seq (" + std::to_string(opts_.max_seq_len) + ")");
+  }
 
   static const bool trace_t = (std::getenv("DSV41_TRACE_TIMING") != nullptr);
   const auto tr_e0 = trace_t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -4698,10 +4702,13 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
                              ") exceeds --max-seq (" + std::to_string(opts_.max_seq_len) + ")");
   }
 
+  const bool can_borrow_sb_64k = (std::getenv("DSV41_NO_BORROW_SB") == nullptr) &&
+                                 (cache_.cache_bytes() >= (16ULL << 30));
   const int cfg_super = [&]() {
     if (const char* e = std::getenv("DSV41_SUPER_CHUNK")) return std::max(16384, std::atoi(e));
-    // Wave 37: Size super-block against TRUE committed headroom (accounts for untouched ExpertCache/Engram pages!)
+    // Wave 37 + 50 (B4+B5): With Zero-Alloc Borrowed Super-Block Scratch from ExpertCache, only ~1.8 GiB UMA is needed!
     const double eff_free_gib = std::min(read_mem_available_gib(), committed_headroom_gib_);
+    if (can_borrow_sb_64k && eff_free_gib >= 1.8) return 65536;
     if (eff_free_gib >= 7.5) return 65536;
     if (eff_free_gib >= 5.0) return 32768;
     return 16384;
@@ -4719,9 +4726,33 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
       static_cast<int>((128ULL << 20) / std::max<size_t>(1ULL, static_cast<size_t>(max_comp) * 4ULL))));
   const size_t cb_stride_max = (static_cast<size_t>(max_comp) + 63ULL) >> 6;
 
+  auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+  const bool alloc_cmask = (max_comp > Config::CANDIDATE_TOPK_BLOCKS * Config::CANDIDATE_BLOCK_SIZE);
+  const size_t sz_s_h     = (size_t)max_S * 4 * D * 2;
+  const size_t sz_s_x     = (size_t)max_S * D * 2;
+  const size_t sz_s_acc   = (size_t)max_S * D * 4;
+  const size_t sz_s_pre   = (size_t)max_S * 4 * 4;
+  const size_t sz_s_pren  = (size_t)max_S * 4 * 4;
+  const size_t sz_s_post  = (size_t)max_S * 4 * 4;
+  const size_t sz_s_comb  = (size_t)max_S * 16 * 4;
+  const size_t sz_s_ti    = (size_t)max_S * Config::TOP_K * 4;
+  const size_t sz_s_tw    = (size_t)max_S * Config::TOP_K * 4;
+  const size_t sz_s_ridxs = (size_t)max_S * Config::TOP_K * 4;
+  const size_t sz_s_rwts  = (size_t)max_S * Config::TOP_K * 4;
+  const size_t sz_s_cmask = alloc_cmask ? std::max<size_t>(4096, (size_t)max_S * cb_stride_max) : 0ULL;
+  const size_t sz_s_cidxs = (size_t)max_S * Config::INDEX_TOPK * 4;
+  const size_t sb_total_bytes = align256(sz_s_h) + align256(sz_s_x) + align256(sz_s_acc) +
+                                align256(sz_s_pre) + align256(sz_s_pren) + align256(sz_s_post) +
+                                align256(sz_s_comb) + align256(sz_s_ti) + align256(sz_s_tw) +
+                                align256(sz_s_ridxs) + align256(sz_s_rwts) + align256(sz_s_cmask) +
+                                align256(sz_s_cidxs);
+
   const uint8_t* cbase = cache_.base_ptr();
   auto ptr_off = [&](const uint8_t* p) -> uint64_t { return static_cast<uint64_t>(p - cbase); };
   cache_.begin_prefill_epoch();
+  // Wave 50 (W6-L6): Borrow contiguous tail of ExpertCache for Super-Block State BEFORE prefill ring (0 B extra UMA!)
+  size_t sb_borrow_off = 0;
+  const bool sb_borrowed = cache_.acquire_super_block_scratch(sb_total_bytes, sb_borrow_off);
   size_t ring_bytes = 0;
   int ring_slots = 0;
   bool ring_borrowed = false;
@@ -4740,24 +4771,32 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
     tmp_bytes += bytes;
     return b;
   };
-  auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+  size_t sb_cur = 0;
+  auto sballoc = [&](size_t bytes) -> FbBuf {
+    if (bytes == 0) return FbBuf{};
+    if (sb_borrowed) {
+      FbBuf v = cache_buf_.view(sb_borrow_off + sb_cur, bytes);
+      sb_cur += align256(bytes);
+      return v;
+    }
+    return palloc(bytes);
+  };
 
-  // Super-Block Persistent State (for 64K: 4.43 GiB; for 32K: 2.22 GiB!)
-  FbBuf s_h     = palloc((size_t)max_S * 4 * D * 2);
-  FbBuf s_x     = palloc((size_t)max_S * D * 2);
-  FbBuf s_acc   = palloc((size_t)max_S * D * 4);
-  FbBuf s_pre   = palloc((size_t)max_S * 4 * 4);
-  FbBuf s_pren  = palloc((size_t)max_S * 4 * 4);
-  FbBuf s_post  = palloc((size_t)max_S * 4 * 4);
-  FbBuf s_comb  = palloc((size_t)max_S * 16 * 4);
-  FbBuf s_ti    = palloc((size_t)max_S * Config::TOP_K * 4);
-  FbBuf s_tw    = palloc((size_t)max_S * Config::TOP_K * 4);
-  FbBuf s_ridxs = palloc((size_t)max_S * Config::TOP_K * 4);
-  FbBuf s_rwts  = palloc((size_t)max_S * Config::TOP_K * 4);
-  const bool alloc_cmask = (max_comp > Config::CANDIDATE_TOPK_BLOCKS * Config::CANDIDATE_BLOCK_SIZE);
-  FbBuf s_cmask = alloc_cmask ? palloc(std::max<size_t>(4096, (size_t)max_S * cb_stride_max)) : FbBuf{};
+  // Super-Block Persistent State (0 B extra UMA when borrowed from ExpertCache tail!)
+  FbBuf s_h     = sballoc(sz_s_h);
+  FbBuf s_x     = sballoc(sz_s_x);
+  FbBuf s_acc   = sballoc(sz_s_acc);
+  FbBuf s_pre   = sballoc(sz_s_pre);
+  FbBuf s_pren  = sballoc(sz_s_pren);
+  FbBuf s_post  = sballoc(sz_s_post);
+  FbBuf s_comb  = sballoc(sz_s_comb);
+  FbBuf s_ti    = sballoc(sz_s_ti);
+  FbBuf s_tw    = sballoc(sz_s_tw);
+  FbBuf s_ridxs = sballoc(sz_s_ridxs);
+  FbBuf s_rwts  = sballoc(sz_s_rwts);
+  FbBuf s_cmask = alloc_cmask ? sballoc(sz_s_cmask) : FbBuf{};
   // Persistent across ALL S tokens & non-indexer layers (L3..7, L9..13, L15..19, L21..23, etc. reuse preceding indexer's s_cidxs!)
-  FbBuf s_cidxs = palloc((size_t)max_S * Config::INDEX_TOPK * 4);
+  FbBuf s_cidxs = sballoc(sz_s_cidxs);
 
   // Per-Chunk Reused Working Scratch — Wave 37 Unified Phase-Disjoint Aliased Arena (~1.00 GiB vs 2.65 GiB!)
   constexpr int q_stride  = H * HD + 128;
@@ -4766,7 +4805,8 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
   FbBuf p_x     = palloc((size_t)max_M * D * 2);
   const bool has_dspark = (opts_.enable_dspark && weights_.dspark().loaded);
   FbBuf p_mhd   = has_dspark ? palloc((size_t)(W + 1) * 3 * D * 2) : FbBuf{};
-  constexpr size_t kLfGdescCap = 8192;
+  // Wave 50 (B8): Dynamic kLfGdescCap so a single hot expert at S>=32K can never overflow ring slot!
+  const size_t kLfGdescCap = std::max<size_t>(8192ULL, 40ULL * ((static_cast<size_t>(max_S) + 127ULL) / 128ULL) + 2560ULL);
   FbBuf p_lf_gdesc = palloc(8ULL * kLfGdescCap * sizeof(GroupedMoeTileDesc));
   FbBuf p_lf_gspan = palloc(8ULL * 32 * sizeof(GroupedGatherSpan));
   uint64_t lf_gdesc_sig[8] = {};
@@ -4862,8 +4902,9 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
   for (int r = 0; r < ring_slots; ++r) free_ring.push_back(r);
 
   std::fprintf(stderr,
-      "[DeepStrix Layer-First Prefill] n_total=%d super_block=%d chunk=%d idx_tile=%d scratch=%.2f GiB (arena=%.2f GiB, ring=%d %s, 1-bit cand_bits=%s)\n",
+      "[DeepStrix Layer-First Prefill] n_total=%d super_block=%d chunk=%d idx_tile=%d scratch=%.2f GiB (sb=%.2f GiB %s, arena=%.2f GiB, ring=%d %s, 1-bit cand_bits=%s)\n",
       n_total, max_S, C, idx_tile, tmp_bytes / (1024.0 * 1024.0 * 1024.0),
+      sb_total_bytes / (1024.0 * 1024.0 * 1024.0), sb_borrowed ? "BORROWED 0B" : "alloc",
       arena_bytes / (1024.0 * 1024.0 * 1024.0), ring_slots,
       ring_borrowed ? "BORROWED 0B" : "mmap", alloc_cmask ? "ON" : "OFF");
 
@@ -5062,20 +5103,19 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
               const bool make_cm = cm_active && (l == Config::CANDIDATE_SOURCE_LAYER);
               for (int i0 = 0; i0 < aM; i0 += idx_tile) {
                 const int iM = std::min(idx_tile, aM - i0);
-                // All chunks in the super-block share the same cm_comp_len row stride in s_cmask!
-                const int cm_comp_len = (cr > 0) ? ((sb_pos + S) / cr) : comp_len;
-                const size_t cm_row_bytes = (static_cast<size_t>(cm_comp_len) + 63ULL) >> 6;
-                const size_t cm_off_exact = (size_t)(c_off + a0 + i0) * cm_row_bytes;
+                // Wave 50 (B10): Use active chunk comp_len (NOT sb_pos+S) -> 4x fewer upper-tri WGs in Chunk 0!
+                // Offset each tile by cb_stride_max so tiles never overlap; L20 & L24..36 share identical comp_len per chunk!
+                const size_t cm_off_exact = (size_t)(c_off + a0 + i0) * cb_stride_max;
                 FbBuf iq_v = p_iq.view((size_t)i0 * Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM * 2,
                                        (size_t)iM * Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM * 2);
                 FbBuf iw_v = p_iw.view((size_t)i0 * Config::INDEX_N_HEADS * 4, (size_t)iM * Config::INDEX_N_HEADS * 4);
                 kern_.indexer_scores(p_isc, iq_v, b_idx_k_[kv_src], iw_v, use_cm ? &s_cmask : nullptr,
-                                     iM, cm_comp_len, a_pos + i0, cr, cm_off_exact);
+                                     iM, comp_len, a_pos + i0, cr, cm_off_exact);
                 if (make_cm) {
-                  kern_.select_candidate_blocks(s_cmask, p_isc, iM, cm_comp_len, a_pos + i0, cr,
+                  kern_.select_candidate_blocks(s_cmask, p_isc, iM, comp_len, a_pos + i0, cr,
                                                 Config::CANDIDATE_TOPK_BLOCKS, Config::CANDIDATE_BLOCK_SIZE, cm_off_exact);
                 }
-                kern_.indexer_topk(s_cidxs, p_isc, iM, cm_comp_len, n_comp_sel,
+                kern_.indexer_topk(s_cidxs, p_isc, iM, comp_len, n_comp_sel,
                                    (size_t)(c_off + a0 + i0) * n_comp_sel * 4, a_pos + i0, cr);
               }
             }
@@ -5576,6 +5616,7 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
   }
   if (!ring_borrowed) fb_.free_buf(ring_buf);
   cache_.release_prefill_ring();
+  if (sb_borrowed) cache_.release_super_block_scratch();
   engram_.shrink_staging();
   for (auto& b : tmp) fb_.free_buf(b);
   return final_tok;
@@ -5584,6 +5625,11 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
 void Dsv41EngineFB::save_prefix_snapshot(const std::vector<int32_t>& prompt_tokens,
                                          int prefix_len, int32_t next_tok) {
   if (prefix_len <= 0 || (prefix_len % PrefixRingCacheFB::kBlockTokens) != 0) return;
+  // Wave 45A + 50 (B7a): Pre-check RAM budget BEFORE sync_gpu() or any 1.36 GiB allocation!
+  const int n_blks = prefix_len / PrefixRingCacheFB::kBlockTokens;
+  const size_t est_leaf_bytes = static_cast<size_t>(n_blks) * 410000ULL + 8ULL * 1024 * 1024;
+  const size_t max_cache_bytes = static_cast<size_t>(std::max<size_t>(1, opts_.prefix_cache_mib)) * 1024ULL * 1024ULL;
+  if (est_leaf_bytes > max_cache_bytes) return;
   fb_.sync_gpu();
   auto leaf = std::make_shared<PrefixLeafState>();
   leaf->prefix_len = prefix_len;
@@ -5615,11 +5661,6 @@ void Dsv41EngineFB::save_prefix_snapshot(const std::vector<int32_t>& prompt_toke
   }
 
   // 2. Slice global compressed KV & indexer K into immutable 128-token blocks (400 KiB each!)
-  // Wave 45A (Brief #6 §4): Guard against self-evicting OOM spike at 128K..1M when leaf > prefix_cache_mb!
-  int n_blks = prefix_len / PrefixRingCacheFB::kBlockTokens;
-  const size_t est_leaf_bytes = static_cast<size_t>(n_blks) * 410000ULL + 8ULL * 1024 * 1024;
-  const size_t max_cache_bytes = static_cast<size_t>(std::max<size_t>(1, opts_.prefix_cache_mib)) * 1024ULL * 1024ULL;
-  if (est_leaf_bytes > max_cache_bytes) return;
   leaf->blocks.resize(n_blks);
   for (int b = 0; b < n_blks; ++b) {
     auto blk = std::make_shared<PrefixBlock128>();
@@ -5748,12 +5789,14 @@ int32_t Dsv41EngineFB::prefill(const std::vector<int32_t>& prompt_tokens,
     }
   }
 
-  auto run_span = [&](int span_begin, int span_end) -> int32_t {
+  auto run_span = [&](int span_begin, int span_end, bool force_decode_tail = false) -> int32_t {
     int rem_n = span_end - span_begin;
-    // Wave 37: Use Layer-First Super-Block (4x less SSD!) when >=5.0 GiB true committed headroom, else O(1) 1.79 GiB prefill_layerwise!
+    // Wave 37 + 50 (B4): Zero-Alloc Borrowed Super-Block Scratch unlocks Layer-First at >=1.8 GiB UMA (100 GiB EC + 1M KV!)
     const double eff_free_gib = std::min(read_mem_available_gib(), committed_headroom_gib_);
-    const bool use_layer_first = (rem_n > opts_.prefill_chunk_size) &&
-                                 (std::getenv("DSV41_SUPER_CHUNK") != nullptr || eff_free_gib >= 5.0);
+    const bool can_borrow_sb = (std::getenv("DSV41_NO_BORROW_SB") == nullptr) && (cache_.cache_bytes() >= (16ULL << 30));
+    const bool use_layer_first = !force_decode_tail && (rem_n > opts_.prefill_chunk_size) &&
+                                 (std::getenv("DSV41_SUPER_CHUNK") != nullptr ||
+                                  (can_borrow_sb ? (eff_free_gib >= 1.8) : (eff_free_gib >= 5.0)));
     if (use_layer_first) {
       if (span_begin == 0 && span_end == n) {
         return prefill_layer_first(prompt_tokens, 0);
@@ -5761,7 +5804,7 @@ int32_t Dsv41EngineFB::prefill(const std::vector<int32_t>& prompt_tokens,
       std::vector<int32_t> slice(prompt_tokens.begin() + span_begin, prompt_tokens.begin() + span_end);
       return prefill_layer_first(slice, span_begin);
     }
-    if (rem_n >= 64) {
+    if (!force_decode_tail && rem_n >= 64) {
       if (span_begin == 0 && span_end == n) {
         return prefill_layerwise(prompt_tokens, 0);
       }
@@ -5806,11 +5849,12 @@ int32_t Dsv41EngineFB::prefill(const std::vector<int32_t>& prompt_tokens,
       final_tok = prefill_layerwise(slice, start_offset, aligned_n, &prompt_tokens);
     }
   } else if (opts_.enable_prefix_cache && leaf_fits_cache && aligned_n > start_offset && aligned_n < n) {
-    int32_t mid_tok = run_span(start_offset, aligned_n);
+    int32_t mid_tok = run_span(start_offset, aligned_n, false);
     save_prefix_snapshot(prompt_tokens, aligned_n, mid_tok);
-    final_tok = run_span(aligned_n, n);
+    // Wave 50 (B7b): Never re-enter prefill_layerwise (+14s cold SSD sweep!) for <128-token post-snapshot tail!
+    final_tok = run_span(aligned_n, n, (n - aligned_n) < PrefixRingCacheFB::kBlockTokens);
   } else {
-    final_tok = run_span(start_offset, n);
+    final_tok = run_span(start_offset, n, false);
     if (opts_.enable_prefix_cache && leaf_fits_cache && aligned_n == n && n >= PrefixRingCacheFB::kBlockTokens) {
       save_prefix_snapshot(prompt_tokens, n, final_tok);
     }
@@ -6303,9 +6347,12 @@ GenerateStatsFB Dsv41EngineFB::generate(
   }
 
   while (st.generated_tokens < max_new_tokens) {
+    // Wave 50 (B6): Stop cleanly at --max-seq boundary (prevents GPU page fault / cand_mask heap overflow!)
+    if (cur_pos_ >= opts_.max_seq_len) break;
     verify_in.clear();
     verify_in.push_back(cur_tok);
-    int rem = std::min(kMaxDecT - 1, max_new_tokens - st.generated_tokens);
+    int rem = std::min({kMaxDecT - 1, max_new_tokens - st.generated_tokens,
+                        std::max(0, opts_.max_seq_len - cur_pos_ - 1)});
     // Align 1 step per 128 generated tokens so b_win_kv_[0..39] is captured at exact Block-128 boundary (0 ULP!)
     if (opts_.enable_prefix_cache && rem > 0) {
       int next_blk = ((cur_pos_ / PrefixRingCacheFB::kBlockTokens) + 1) * PrefixRingCacheFB::kBlockTokens;

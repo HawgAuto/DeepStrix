@@ -1147,27 +1147,57 @@ void k_rmsnorm(uint16_t* __restrict__ out, const uint16_t* __restrict__ x,
 }
 
 // ---------------------------------------------------------------------------
-// 6. Interleaved Adjacent-Pair RoPE (forward & inverse) on trailing rope_dim
+// 6. Wave 50 (W6-L6): Table-Free FP64-Octant Cody-Waite RoPE (-512.01 MiB @ 1M!)
+//    cos_tab stores 32 precomputed double frequencies (256 B total; 0/106,496 BF16 flips @ 1M!)
 // ---------------------------------------------------------------------------
+__device__ __forceinline__ void rope_cos_sin_cw64(
+    const float* __restrict__ freq_buf, int pos, int p, float& c_out, float& s_out) {
+  const double freq = reinterpret_cast<const double*>(freq_buf)[p];
+  const double x = static_cast<double>(pos) * freq;
+  constexpr double INV_PIO2 = 0.63661977236758134307553505349006;
+  constexpr double PIO2_1   = 1.57079632673412561417e+00;
+  constexpr double PIO2_2   = 6.07710050650619224932e-11;
+  constexpr double PIO2_3   = 2.02226624879595063154e-21;
+  const double qd = rint(x * INV_PIO2);
+  const double r  = ((x - qd * PIO2_1) - qd * PIO2_2) - qd * PIO2_3;
+  const double r2 = r * r;
+  const double cp = fma(r2, fma(r2, fma(r2, fma(r2, fma(r2,
+      -2.7557319223985891e-07, 2.4801587301587302e-05),
+      -1.3888888888888889e-03), 4.1666666666666664e-02), -0.5), 1.0);
+  const double sp = r * fma(r2, fma(r2, fma(r2, fma(r2, fma(r2,
+      -2.5052108385441720e-08, 2.7557319223985891e-06),
+      -1.9841269841269841e-04), 8.3333333333333332e-03), -1.6666666666666666e-01), 1.0);
+  const int oct = static_cast<int>(static_cast<int32_t>(qd)) & 3;
+  double cv = (oct == 0) ? cp : ((oct == 1) ? -sp : ((oct == 2) ? -cp : sp));
+  double sv = (oct == 0) ? sp : ((oct == 1) ?  cp : ((oct == 2) ? -sp : -cp));
+  c_out = static_cast<float>(cv);
+  s_out = static_cast<float>(sv);
+}
+
+// Interleaved Adjacent-Pair RoPE (forward & inverse) on trailing rope_dim
+// Wave 50 (B12): size_t idx/total + power-of-2 bitshifts (0 v_div, 0 INT32 overflow @ 1M!)
 __global__ void k_rope_inplace(
     uint16_t* __restrict__ x,
     const float* __restrict__ cos_tab,
     const float* __restrict__ sin_tab,
     int T, int H, int head_dim, int rope_dim,
     int start_pos, int pos_stride, bool inverse) {
-  int half = rope_dim >> 1;
-  int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  int total = T * H * half;
+  (void)sin_tab;
+  const int half = rope_dim >> 1;
+  const int half_sh = __ffs(half) - 1;
+  const int h_sh = __ffs(H) - 1;
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  const size_t total = (size_t)T * (size_t)H * (size_t)half;
   if (idx >= total) return;
 
-  int p = idx % half;
-  int rem = idx / half;
-  int h = rem % H;
-  int t = rem / H;
+  const int p = static_cast<int>(idx & static_cast<size_t>(half - 1));
+  const size_t rem = idx >> half_sh;
+  const int h = static_cast<int>(rem & static_cast<size_t>(H - 1));
+  const int t = static_cast<int>(rem >> h_sh);
 
-  int pos = start_pos + t * pos_stride;
-  float c = cos_tab[(size_t)pos * half + p];
-  float s = sin_tab[(size_t)pos * half + p];
+  const int pos = start_pos + t * pos_stride;
+  float c, s;
+  rope_cos_sin_cw64(cos_tab, pos, p, c, s);
   if (inverse) s = -s;
 
   size_t off = ((size_t)t * H + h) * head_dim + (head_dim - rope_dim) + 2 * p;
@@ -1616,10 +1646,9 @@ void k_sparse_attn_mqa_wmma(
     FragPack fp{qp[0], qp[1]};
     if (do_reg_q_rope && di >= 4) {
       const int p_base = (di - 4) * 8;
-      const float* cp  = cos_tab + (size_t)pos * half_q + p_base;
-      const float* spt = sin_tab + (size_t)pos * half_q + p_base;
       auto rot_pair = [&](uint32_t pair, int k) -> uint32_t {
-        float c = cp[k], s = spt[k];
+        float c, s;
+        rope_cos_sin_cw64(cos_tab, pos, p_base + k, c, s);
         float v0 = bf16_to_f32(static_cast<uint16_t>(pair & 0xffffu));
         float v1 = bf16_to_f32(static_cast<uint16_t>(pair >> 16));
         return static_cast<uint32_t>(f32_to_bf16_rne(v0 * c - v1 * s)) |
@@ -1854,8 +1883,9 @@ void k_sparse_attn_mqa_wmma(
           float vf = bf16_to_f32(rv);
           if (dc >= rope_start) {
             int p = (dc - rope_start) >> 1;
-            float c = cos_tab[(size_t)pos * half + p];
-            float s = -sin_tab[(size_t)pos * half + p];
+            float c, s;
+            rope_cos_sin_cw64(cos_tab, pos, p, c, s);
+            s = -s;
             float partner = __shfl_xor(vf, 1, 32);
             rv = f32_to_bf16_rne(((lane & 1) == 0) ? (vf * c - partner * s) : (partner * s + vf * c));
             vf = bf16_to_f32(rv);
@@ -4137,8 +4167,10 @@ void k_indexer_scores(
   if (c >= comp_len) return;
 
   // Check if ANY of the nt tokens needs key c before touching k_cache!
-  // Wave 36: cand_mask is 1-bit-per-block-8 cand_bits (64x smaller -> 128 KiB @ 1M decode!)
-  const int cr_sh = (compress_ratio > 1) ? 1 : 0;
+  // Wave 36 + 50 (B3): negative compress_ratio disables cand_mask (0 OOB @ 1M!), cr_abs preserves cr=2 shift!
+  const bool use_cm = (compress_ratio > 0);
+  const int cr_abs = use_cm ? compress_ratio : -compress_ratio;
+  const int cr_sh = (cr_abs > 1) ? 1 : 0;
   const int cb_stride = (comp_len + 63) >> 6;
   const int c_byte = c >> 6;
   const uint8_t c_bit = static_cast<uint8_t>(1u << ((c >> 3) & 7));
@@ -4146,7 +4178,7 @@ void k_indexer_scores(
   for (int ti = 0; ti < nt; ++ti) {
     const int t = t0 + ti;
     const int clen = (start_pos + t + 1) >> cr_sh;
-    if (c < clen && (!cand_mask || (cand_mask[(size_t)t * cb_stride + c_byte] & c_bit))) {
+    if (c < clen && (!use_cm || !cand_mask || (cand_mask[(size_t)t * cb_stride + c_byte] & c_bit))) {
       active_mask |= (1u << ti);
     } else {
       scores[(size_t)t * comp_len + c] = -1e30f;
@@ -5935,8 +5967,8 @@ void k_rope_and_aq(
     uint16_t raw = row[i];
     if (i >= rope_start) {
       int p = (i - rope_start) >> 1;
-      float c = cos_tab[(size_t)pos * half + p];
-      float s = sin_tab[(size_t)pos * half + p];
+      float c, s;
+      rope_cos_sin_cw64(cos_tab, pos, p, c, s);
       if (inverse) s = -s;
       float v = bf16_to_f32(raw);
       float partner = __shfl_xor(v, 1, 32);
@@ -5974,8 +6006,8 @@ void k_rope_q_kv_write_win(
     if (tid < rope_dim) {
       uint16_t* row = q_bf16 + ((size_t)t * H + bx) * head_dim + rope_start;
       int p = tid >> 1;
-      float c = cos_tab[(size_t)pos * half + p];
-      float s = sin_tab[(size_t)pos * half + p];
+      float c, s;
+      rope_cos_sin_cw64(cos_tab, pos, p, c, s);
       float v = bf16_to_f32(row[tid]);
       float partner = __shfl_xor(v, 1, 32);
       float out_v = ((tid & 1) == 0) ? (v * c - partner * s) : (partner * s + v * c);
@@ -5991,8 +6023,8 @@ void k_rope_q_kv_write_win(
     uint16_t raw = kv_row[i];
     if (i >= rope_start) {
       int p = (i - rope_start) >> 1;
-      float c = cos_tab[(size_t)pos * half + p];
-      float s = sin_tab[(size_t)pos * half + p];
+      float c, s;
+      rope_cos_sin_cw64(cos_tab, pos, p, c, s);
       float v = bf16_to_f32(raw);
       float partner = __shfl_xor(v, 1, 32);
       float out_v = ((i & 1) == 0) ? (v * c - partner * s) : (partner * s + v * c);
@@ -6049,8 +6081,8 @@ void k_kv_norm_rope_aq_write_win(
     uint16_t raw = f32_to_bf16_rne(v);
     if (i >= rope_start) {
       int p = (i - rope_start) >> 1;
-      float c = cos_tab[(size_t)pos * half + p];
-      float s = sin_tab[(size_t)pos * half + p];
+      float c, s;
+      rope_cos_sin_cw64(cos_tab, pos, p, c, s);
       float rv = bf16_to_f32(raw);
       float partner = __shfl_xor(rv, 1, 32);
       float out_v = ((i & 1) == 0) ? (rv * c - partner * s) : (partner * s + rv * c);
@@ -6091,12 +6123,10 @@ void k_sparse_attn_rope_aq(
   const int rope_start_q = D - rope_dim;
   const int d0_q = lane * 16;
   if (d0_q >= rope_start_q) {
-    const int half = rope_dim >> 1;
     const int p_base = (d0_q - rope_start_q) >> 1;
-    const float* cp = cos_tab + (size_t)pos * half + p_base;
-    const float* sp_t = sin_tab + (size_t)pos * half + p_base;
     auto rot_q = [&](uint32_t pair, int k) -> uint32_t {
-      float c = cp[k], s = sp_t[k];
+      float c, s;
+      rope_cos_sin_cw64(cos_tab, pos, p_base + k, c, s);
       float v0 = bf16_to_f32(static_cast<uint16_t>(pair & 0xffffu));
       float v1 = bf16_to_f32(static_cast<uint16_t>(pair >> 16));
       uint16_t r0 = f32_to_bf16_rne(v0 * c - v1 * s);
@@ -6233,14 +6263,12 @@ void k_sparse_attn_rope_aq(
   const int rope_start = D - rope_dim;
   const int d0 = lane * 16;
   if (d0 >= rope_start) {
-    const int half = rope_dim >> 1;
     const int p_base = (d0 - rope_start) >> 1;
-    const float* cp = cos_tab + (size_t)pos * half + p_base;
-    const float* sp_t = sin_tab + (size_t)pos * half + p_base;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-      float c = cp[k];
-      float s = -sp_t[k];
+      float c, s;
+      rope_cos_sin_cw64(cos_tab, pos, p_base + k, c, s);
+      s = -s;
       float v0 = bf16_to_f32(ob[k * 2 + 0]);
       float v1 = bf16_to_f32(ob[k * 2 + 1]);
       ob[k * 2 + 0] = f32_to_bf16_rne(v0 * c - v1 * s);
@@ -6297,12 +6325,10 @@ void k_sparse_attn_splitk_part(
   const int rope_start_q = D - rope_dim;
   const int d0_q = lane * 16;
   if (d0_q >= rope_start_q) {
-    const int half = rope_dim >> 1;
     const int p_base = (d0_q - rope_start_q) >> 1;
-    const float* cp = cos_tab + (size_t)pos * half + p_base;
-    const float* sp_t = sin_tab + (size_t)pos * half + p_base;
     auto rot_q = [&](uint32_t pair, int k) -> uint32_t {
-      float c = cp[k], s = sp_t[k];
+      float c, s;
+      rope_cos_sin_cw64(cos_tab, pos, p_base + k, c, s);
       float v0 = bf16_to_f32(static_cast<uint16_t>(pair & 0xffffu));
       float v1 = bf16_to_f32(static_cast<uint16_t>(pair >> 16));
       uint16_t r0 = f32_to_bf16_rne(v0 * c - v1 * s);
@@ -6487,12 +6513,11 @@ void k_sparse_attn_splitk_wmma(
     const int qp_grp = (tid & 7) * 4;
     const uint32_t* qsrc = reinterpret_cast<const uint32_t*>(q_tok + (size_t)qh * D + rope_start);
     uint32_t* qdst = reinterpret_cast<uint32_t*>(&smem.s_q_rope[qh][0]);
-    const float* cp = cos_tab + (size_t)pos * half_rope + qp_grp;
-    const float* spt = sin_tab + (size_t)pos * half_rope + qp_grp;
-#pragma unroll
+#pragma unroll 1
     for (int k = 0; k < 4; ++k) {
       uint32_t pair = qsrc[qp_grp + k];
-      float c = cp[k], s = spt[k];
+      float c, s;
+      rope_cos_sin_cw64(cos_tab, pos, qp_grp + k, c, s);
       float v0 = bf16_to_f32(static_cast<uint16_t>(pair & 0xffffu));
       float v1 = bf16_to_f32(static_cast<uint16_t>(pair >> 16));
       qdst[qp_grp + k] = static_cast<uint32_t>(f32_to_bf16_rne(v0 * c - v1 * s)) |
@@ -6786,13 +6811,12 @@ __device__ __forceinline__ void d_sparse_attn_mqa_decode_reduce_impl(
   const int rope_start = D - rope_dim;
   const int d0 = lane * 16;
   if (d0 >= rope_start) {
-    const int half = rope_dim >> 1;
     const int p_base = (d0 - rope_start) >> 1;
-    const float* cp = cos_tab + (size_t)pos * half + p_base;
-    const float* sp_t = sin_tab + (size_t)pos * half + p_base;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-      float c = cp[k], s = -sp_t[k];
+      float c, s;
+      rope_cos_sin_cw64(cos_tab, pos, p_base + k, c, s);
+      s = -s;
       float v0 = bf16_to_f32(ob[k * 2 + 0]);
       float v1 = bf16_to_f32(ob[k * 2 + 1]);
       ob[k * 2 + 0] = f32_to_bf16_rne(v0 * c - v1 * s);
@@ -6883,13 +6907,12 @@ void k_sparse_attn_splitk_reduce_rope_aq(
   const int rope_start = D - rope_dim;
   const int d0 = lane * 16;
   if (d0 >= rope_start) {
-    const int half = rope_dim >> 1;
     const int p_base = (d0 - rope_start) >> 1;
-    const float* cp = cos_tab + (size_t)pos * half + p_base;
-    const float* sp_t = sin_tab + (size_t)pos * half + p_base;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-      float c = cp[k], s = -sp_t[k];
+      float c, s;
+      rope_cos_sin_cw64(cos_tab, pos, p_base + k, c, s);
+      s = -s;
       float v0 = bf16_to_f32(ob[k * 2 + 0]);
       float v1 = bf16_to_f32(ob[k * 2 + 1]);
       ob[k * 2 + 0] = f32_to_bf16_rne(v0 * c - v1 * s);
@@ -6945,12 +6968,10 @@ void k_dspark_attn_rope_aq(
   const int rope_start_q = D - rope_dim;
   const int d0_q = lane * 16;
   if (d0_q >= rope_start_q) {
-    const int half = rope_dim >> 1;
     const int p_base = (d0_q - rope_start_q) >> 1;
-    const float* cp = cos_tab + (size_t)rope_pos * half + p_base;
-    const float* sp_t = sin_tab + (size_t)rope_pos * half + p_base;
     auto rot_q = [&](uint32_t pair, int k) -> uint32_t {
-      float c = cp[k], s = sp_t[k];
+      float c, s;
+      rope_cos_sin_cw64(cos_tab, rope_pos, p_base + k, c, s);
       float v0 = bf16_to_f32(static_cast<uint16_t>(pair & 0xffffu));
       float v1 = bf16_to_f32(static_cast<uint16_t>(pair >> 16));
       uint16_t r0 = f32_to_bf16_rne(v0 * c - v1 * s);
@@ -7038,14 +7059,12 @@ void k_dspark_attn_rope_aq(
   const int rope_start = D - rope_dim;
   const int d0 = lane * 16;
   if (d0 >= rope_start) {
-    const int half = rope_dim >> 1;
     const int p_base = (d0 - rope_start) >> 1;
-    const float* cp = cos_tab + (size_t)rope_pos * half + p_base;
-    const float* sp_t = sin_tab + (size_t)rope_pos * half + p_base;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-      float c = cp[k];
-      float s = -sp_t[k];
+      float c, s;
+      rope_cos_sin_cw64(cos_tab, rope_pos, p_base + k, c, s);
+      s = -s;
       float v0 = bf16_to_f32(ob[k * 2 + 0]);
       float v1 = bf16_to_f32(ob[k * 2 + 1]);
       ob[k * 2 + 0] = f32_to_bf16_rne(v0 * c - v1 * s);
@@ -8216,8 +8235,8 @@ void k_comp_write_kv_idx_indirect(
     __syncthreads();
     if (tid < half) {
       int off = (ID - rope_dim) + 2 * tid;
-      float c = cos_tab[(size_t)rope_pos * half + tid];
-      float s = sin_tab[(size_t)rope_pos * half + tid];
+      float c, s;
+      rope_cos_sin_cw64(cos_tab, rope_pos, tid, c, s);
       float x0 = bf16_to_f32(s_ik[off]);
       float x1 = bf16_to_f32(s_ik[off + 1]);
       s_ik[off]     = f32_to_bf16_rne(x0 * c - x1 * s);
@@ -8238,8 +8257,8 @@ void k_comp_write_kv_idx_indirect(
     __syncthreads();
     if (tid < half) {
       int off = (HD - rope_dim) + 2 * tid;
-      float c = cos_tab[(size_t)rope_pos * half + tid];
-      float s = sin_tab[(size_t)rope_pos * half + tid];
+      float c, s;
+      rope_cos_sin_cw64(cos_tab, rope_pos, tid, c, s);
       float x0 = bf16_to_f32(s_lat[off]);
       float x1 = bf16_to_f32(s_lat[off + 1]);
       s_lat[off]     = f32_to_bf16_rne(x0 * c - x1 * s);

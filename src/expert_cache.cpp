@@ -346,6 +346,7 @@ void ExpertCache::shutdown() {
   }
   packed_fds_.clear();
   release_prefill_ring();
+  release_super_block_scratch();
   if (base_) {
 #ifndef DSV41_NO_HIP
     if (hip_registered_) {
@@ -1555,6 +1556,80 @@ uint8_t* ExpertCache::acquire_prefill_ring(size_t& out_bytes, int& out_ring_slot
   out_ring_slots = ring_borrowed_ ? static_cast<int>(borrowed_ring_sids_.size()) : kPrefillRingSlots;
   out_borrowed = ring_borrowed_;
   return ring_base_;
+}
+
+bool ExpertCache::acquire_super_block_scratch(size_t want_bytes, size_t& out_byte_off) {
+  out_byte_off = 0;
+  if (!base_ || want_bytes == 0) return false;
+  if (std::getenv("DSV41_NO_BORROW_SB") != nullptr) return false;
+  std::lock_guard<std::mutex> lk(mu_);
+  if (sb_borrowed_) return false;
+  const bool use_2bit = packed_compact_ && (num_2bit_slots_ > 0);
+  const int pool_end = use_2bit ? num_2bit_slots_ : num_slots_;
+  const size_t slot_sz = use_2bit ? Config::PACKED_SLOT_2BIT_BYTES : Config::EXPERT_SLOT_BYTES;
+  const int n_borrow = static_cast<int>((want_bytes + slot_sz - 1ULL) / slot_sz);
+  // Keep at least 256 slots in the borrowed pool for active prefill hits + ring headroom
+  if (n_borrow <= 0 || pool_end - n_borrow < 256) return false;
+  const int tail_begin = pool_end - n_borrow;
+  // Require every tail slot to be unpinned & quiescent (no in-flight SSD DMA into it)
+  for (int sid = tail_begin; sid < pool_end; ++sid) {
+    const auto& sl = slots_[sid];
+    if (sl.pin_count != 0 || (sl.state != SlotState::Free && sl.state != SlotState::Landed)) {
+      return false;
+    }
+  }
+  // Evict any resident experts in [tail_begin .. pool_end) and pin slots so alloc_slot_locked skips them
+  for (int sid = tail_begin; sid < pool_end; ++sid) {
+    auto& sl = slots_[sid];
+    if (sl.expert_id >= 0) {
+      auto eit = expert_to_slot_.find(sl.expert_id);
+      if (eit != expert_to_slot_.end() && eit->second == sid) {
+        dev_meta_clear_locked(sl.expert_id);
+        expert_to_slot_.erase(eit);
+      }
+    }
+    sl.expert_id = -1;
+    sl.state = SlotState::Free;
+    slot_ready_flags_[sid].store(0u, std::memory_order_release);
+    sl.pin_count = 1;
+    sl.use_count = 0.0f;
+    sl.hit_count = 0;
+    sl.promoted = false;
+    sl.demoted = false;
+    sl.job.reset();
+  }
+  auto& fl = use_2bit ? free_list_ : free_list_raw_;
+  fl.erase(std::remove_if(fl.begin(), fl.end(),
+                          [&](int sid) { return sid >= tail_begin && sid < pool_end; }),
+           fl.end());
+  sb_borrowed_ = true;
+  sb_borrow_is_raw_ = !use_2bit;
+  sb_borrow_begin_ = tail_begin;
+  sb_borrow_end_ = pool_end;
+  out_byte_off = slots_[tail_begin].byte_off;
+  return true;
+}
+
+void ExpertCache::release_super_block_scratch() {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (!sb_borrowed_) return;
+  auto& fl = sb_borrow_is_raw_ ? free_list_raw_ : free_list_;
+  for (int sid = sb_borrow_end_ - 1; sid >= sb_borrow_begin_; --sid) {
+    auto& sl = slots_[sid];
+    sl.expert_id = -1;
+    sl.state = SlotState::Free;
+    slot_ready_flags_[sid].store(0u, std::memory_order_release);
+    sl.pin_count = 0;
+    sl.use_count = 0.0f;
+    sl.hit_count = 0;
+    sl.promoted = false;
+    sl.demoted = false;
+    sl.job.reset();
+    fl.push_back(sid);
+  }
+  sb_borrowed_ = false;
+  sb_borrow_begin_ = 0;
+  sb_borrow_end_ = 0;
 }
 
 void ExpertCache::release_prefill_ring() {

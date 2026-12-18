@@ -154,6 +154,9 @@ class ExpertCache {
   void replay_warm_pass(const int32_t* pass_eids, const int32_t* pass_credits, int start_layer, int n_layers);
   uint8_t* acquire_prefill_ring(size_t& out_bytes, int& out_ring_slots, bool& out_borrowed);
   void release_prefill_ring();
+  // Wave 50 (W6-L6): Zero-Alloc Borrowed Super-Block Scratch (borrows contiguous tail of cache_buf_ -> 0 B extra UMA!)
+  bool acquire_super_block_scratch(size_t want_bytes, size_t& out_byte_off);
+  void release_super_block_scratch();
   int prefill_ring_slot_id(int ring_idx) const {
     if (ring_borrowed_) return borrowed_ring_sids_[ring_idx];
     return num_slots_ + (ring_idx & (kPrefillRingSlots - 1));
@@ -247,6 +250,10 @@ class ExpertCache {
   size_t ring_slot_stride_ = 0;
   bool ring_borrowed_ = false;
   std::vector<int> borrowed_ring_sids_;
+  bool sb_borrowed_ = false;
+  bool sb_borrow_is_raw_ = false;
+  int sb_borrow_begin_ = 0;
+  int sb_borrow_end_ = 0;
   int num_slots_ = 0;
   int num_2bit_slots_ = 0;
   int num_raw_slots_ = 0;
