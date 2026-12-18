@@ -73,7 +73,10 @@ struct PackedExpertRec {
 
 }  // namespace
 
-ExpertCache::ExpertCache() = default;
+ExpertCache::ExpertCache() {
+  expert_to_slot_.fill(-1);
+  for (int i = 0; i < kMaxExperts; ++i) expert_resident_[i].store(0u, std::memory_order_relaxed);
+}
 ExpertCache::~ExpertCache() { shutdown(); }
 
 void ExpertCache::init(const CheckpointIndex& ckpt, const Options& opts) {
@@ -321,6 +324,9 @@ void ExpertCache::init(const CheckpointIndex& ckpt, const Options& opts) {
   }
   slot_ready_flags_ = std::make_unique<std::atomic<uint8_t>[]>(slots_.size());
   for (size_t i = 0; i < slots_.size(); ++i) slot_ready_flags_[i].store(0u, std::memory_order_relaxed);
+  expert_to_slot_.fill(-1);
+  for (int i = 0; i < kMaxExperts; ++i) expert_resident_[i].store(0u, std::memory_order_relaxed);
+  for (auto& lp : layer_preds_) lp.clear();
 
   stop_ = false;
   io_thread_ = std::thread(&ExpertCache::io_thread_main, this);
@@ -358,10 +364,11 @@ void ExpertCache::shutdown() {
     base_ = nullptr;
   }
   slots_.clear();
-  expert_to_slot_.clear();
+  expert_to_slot_.fill(-1);
+  for (int i = 0; i < kMaxExperts; ++i) expert_resident_[i].store(0u, std::memory_order_relaxed);
   free_list_.clear();
   free_list_raw_.clear();
-  layer_preds_.clear();
+  for (auto& lp : layer_preds_) lp.clear();
   demand_q_.clear();
   pred_q_.clear();
   bg_q_.clear();
@@ -378,12 +385,8 @@ bool ExpertCache::has_expert_on_disk(int expert_id) const {
 }
 
 bool ExpertCache::is_cached_or_loading(int expert_id) const {
-  std::lock_guard<std::mutex> lk(mu_);
-  auto it = expert_to_slot_.find(expert_id);
-  if (it == expert_to_slot_.end()) return false;
-  auto st = slots_[it->second].state;
-  return st == SlotState::Landed || st == SlotState::LoadingDemand ||
-         st == SlotState::LoadingPred || st == SlotState::LoadingBg;
+  return (expert_id >= 0 && expert_id < kMaxExperts) &&
+         (expert_resident_[expert_id].load(std::memory_order_acquire) != 0u);
 }
 
 ExpertGpuPtrs ExpertCache::make_ptrs(int slot_id, int expert_id) const {
@@ -603,7 +606,7 @@ int ExpertCache::alloc_slot_locked(bool need_raw, bool is_prefill, bool allow_ev
   auto claim_victim = [&](int victim) -> int {
     if (slots_[victim].expert_id >= 0) {
       dev_meta_clear_locked(slots_[victim].expert_id);
-      expert_to_slot_.erase(slots_[victim].expert_id);
+      clear_slot_if_match_locked(slots_[victim].expert_id, victim);
     }
     slots_[victim].expert_id = -1;
     slots_[victim].state = SlotState::Free;
@@ -784,9 +787,9 @@ void ExpertCache::replay_warm_pass(const int32_t* pass_eids, const int32_t* pass
     const int32_t* eids = pass_eids + l * Config::TOP_K;
     for (int k = 0; k < Config::TOP_K; ++k) {
       const int eid = eids[k];
-      auto it = expert_to_slot_.find(eid);
-      if (it == expert_to_slot_.end()) continue;
-      auto& sl = slots_[it->second];
+      int sid = find_slot_locked(eid);
+      if (sid < 0) continue;
+      auto& sl = slots_[sid];
       if (sl.state != SlotState::Landed) continue;
       sl.lru_tick = ++lru_clock_;
       sl.hit_count++;
@@ -800,9 +803,9 @@ void ExpertCache::replay_warm_pass(const int32_t* pass_eids, const int32_t* pass
       const int32_t* creds = pass_credits + l * Config::TOP_K;
       for (int k = 0; k < Config::TOP_K; ++k) {
         const int cid = creds[k];
-        auto it = expert_to_slot_.find(cid);
-        if (it == expert_to_slot_.end()) continue;
-        auto& sl = slots_[it->second];
+        int sid = find_slot_locked(cid);
+        if (sid < 0) continue;
+        auto& sl = slots_[sid];
         if (sl.state != SlotState::Landed) continue;
         sl.lru_tick = ++lru_clock_;
         sl.use_count += 0.35f * decay_scale_;
@@ -814,10 +817,9 @@ void ExpertCache::replay_warm_pass(const int32_t* pass_eids, const int32_t* pass
 void ExpertCache::free_slot_locked(int slot_id) {
   auto& sl = slots_[slot_id];
   if (sl.expert_id >= 0) {
-    auto it = expert_to_slot_.find(sl.expert_id);
-    if (it != expert_to_slot_.end() && it->second == slot_id) {
+    if (find_slot_locked(sl.expert_id) == slot_id) {
       dev_meta_clear_locked(sl.expert_id);
-      expert_to_slot_.erase(it);
+      clear_slot_if_match_locked(sl.expert_id, slot_id);
     }
   }
   sl.expert_id = -1;
@@ -840,19 +842,46 @@ std::vector<ExpertRequestResult> ExpertCache::request_layer(
     bool is_prefill,
     const std::vector<uint8_t>* demote_new) {
   std::vector<ExpertRequestResult> out;
-  out.reserve(expert_ids.size());
+  request_layer_into(layer,
+                     expert_ids.data(), static_cast<int>(expert_ids.size()),
+                     credit_experts.data(), static_cast<int>(credit_experts.size()),
+                     is_prefill,
+                     (demote_new && demote_new->size() >= expert_ids.size()) ? demote_new->data() : nullptr,
+                     out, nullptr);
+  return out;
+}
+
+void ExpertCache::request_layer_into(
+    int layer,
+    const int* expert_ids, int n_experts,
+    const int* credit_experts, int n_credits,
+    bool is_prefill,
+    const uint8_t* demote_new,
+    std::vector<ExpertRequestResult>& out,
+    std::vector<ExpertRequestResult>* unpin_prev) {
+  out.clear();
+  if (static_cast<int>(out.capacity()) < n_experts) out.reserve(n_experts);
 
   std::unique_lock<std::mutex> lk(mu_);
 
+  // Wave 53B: Fused previous-layer unpin under the SAME mutex lock (44 -> 1 lock/layer!)
+  if (unpin_prev && !unpin_prev->empty()) {
+    for (const auto& r : *unpin_prev) {
+      if (r.slot_id >= 0 && r.slot_id < num_slots_) {
+        auto& sl = slots_[r.slot_id];
+        if (sl.pin_count > 0) sl.pin_count--;
+      }
+    }
+    unpin_prev->clear();
+  }
+
   bool queued_any = false;
   // 1. Settlement of all outstanding predictions for `layer` (STBLarge Figure 5).
-  auto pit = layer_preds_.find(layer);
-  if (pit != layer_preds_.end()) {
-    std::vector<int> preds = std::move(pit->second);
-    layer_preds_.erase(pit);
-
+  if (layer >= 0 && layer < Config::NUM_LAYERS && !layer_preds_[layer].empty()) {
+    auto& preds = layer_preds_[layer];
     auto is_selected = [&](int eid) {
-      return std::find(expert_ids.begin(), expert_ids.end(), eid) != expert_ids.end();
+      for (int i = 0; i < n_experts; ++i) if (expert_ids[i] == eid) return true;
+      return false;
     };
 
     for (int sid : preds) {
@@ -900,8 +929,7 @@ std::vector<ExpertRequestResult> ExpertCache::request_layer(
             sl.job->unsent.clear();
             stats_.pred_abandoned++;
             if (sl.expert_id >= 0) {
-              auto eit = expert_to_slot_.find(sl.expert_id);
-              if (eit != expert_to_slot_.end() && eit->second == sid) expert_to_slot_.erase(eit);
+              clear_slot_if_match_locked(sl.expert_id, sid);
               sl.expert_id = -1;
             }
             if (inf == 0) {
@@ -924,21 +952,21 @@ std::vector<ExpertRequestResult> ExpertCache::request_layer(
         }
       }
     }
+    preds.clear();
   }
 
   // 2. Request each selected expert (hits, promoted, or fresh demand misses).
-  for (size_t ei = 0; ei < expert_ids.size(); ++ei) {
+  for (int ei = 0; ei < n_experts; ++ei) {
     int eid = expert_ids[ei];
-    const bool is_draft_only = (demote_new && ei < demote_new->size() && (*demote_new)[ei] != 0);
+    const bool is_draft_only = (demote_new && demote_new[ei] != 0);
     if (!has_expert_on_disk(eid)) {
       throw std::runtime_error("ExpertCache: requested expert " + std::to_string(eid) + " not on disk");
     }
     ExpertRequestResult res;
     res.expert_id = eid;
 
-    auto it = expert_to_slot_.find(eid);
-    if (it != expert_to_slot_.end()) {
-      int sid = it->second;
+    int sid = find_slot_locked(eid);
+    if (sid >= 0) {
       auto& sl = slots_[sid];
       sl.pin_count++;
       sl.lru_tick = ++lru_clock_;
@@ -974,7 +1002,7 @@ std::vector<ExpertRequestResult> ExpertCache::request_layer(
       stats_.demand_misses++;
       const bool is_raw_exp = !disk_locs_[eid].scales_2bit;
       if (is_raw_exp) stats_.raw_misses++; else stats_.p2_misses++;
-      int sid = alloc_slot_locked(is_raw_exp, is_prefill);
+      sid = alloc_slot_locked(is_raw_exp, is_prefill);
       auto& sl = slots_[sid];
       auto job = std::make_shared<Job>();
       job->expert_id = eid;
@@ -993,7 +1021,7 @@ std::vector<ExpertRequestResult> ExpertCache::request_layer(
       sl.demoted = is_prefill;
       sl.job = job;
       sl.ptrs = make_ptrs(sid, eid);
-      expert_to_slot_[eid] = sid;
+      set_slot_locked(eid, sid);
 
       build_pieces_locked(sid, eid, layer, 0, job);
       int np = static_cast<int>(job->unsent.size());
@@ -1013,26 +1041,26 @@ std::vector<ExpertRequestResult> ExpertCache::request_layer(
 
   // 3. Give runner-up experts decayed-use credit (STBLarge Table C.10).
   float credit = 0.5f * decay_scale_;
-  for (int ceid : credit_experts) {
-    auto it = expert_to_slot_.find(ceid);
-    if (it != expert_to_slot_.end()) {
-      slots_[it->second].use_count += credit;
+  for (int ci = 0; ci < n_credits; ++ci) {
+    int sid = find_slot_locked(credit_experts[ci]);
+    if (sid >= 0) {
+      slots_[sid].use_count += credit;
     }
     credit *= 0.5f;
   }
 
   lk.unlock();
   if (queued_any) cv_io_.notify_one();
-  return out;
 }
 
 void ExpertCache::prefetch_layer(int next_layer, const std::vector<int>& expert_ids) {
+  if (next_layer < 0 || next_layer >= Config::NUM_LAYERS) return;
   std::unique_lock<std::mutex> lk(mu_);
   bool queued_any = false;
   auto& pred_list = layer_preds_[next_layer];
   for (int eid : expert_ids) {
     if (!has_expert_on_disk(eid)) continue;
-    if (expert_to_slot_.find(eid) != expert_to_slot_.end()) continue;
+    if (find_slot_locked(eid) >= 0) continue;
     int sid = -1;
     try {
       sid = alloc_slot_locked(!disk_locs_[eid].scales_2bit, false, /*allow_evict_am=*/false);
@@ -1058,7 +1086,7 @@ void ExpertCache::prefetch_layer(int next_layer, const std::vector<int>& expert_
     sl.demoted = false;
     sl.job = job;
     sl.ptrs = make_ptrs(sid, eid);
-    expert_to_slot_[eid] = sid;
+    set_slot_locked(eid, sid);
     pred_list.push_back(sid);
 
     build_pieces_locked(sid, eid, next_layer, 1, job);
@@ -1076,7 +1104,7 @@ void ExpertCache::prefetch_background(const std::vector<int>& expert_ids) {
   bool queued_any = false;
   for (int eid : expert_ids) {
     if (!has_expert_on_disk(eid)) continue;
-    if (expert_to_slot_.find(eid) != expert_to_slot_.end()) continue;
+    if (find_slot_locked(eid) >= 0) continue;
     int sid = -1;
     try {
       sid = alloc_slot_locked(!disk_locs_[eid].scales_2bit, false, /*allow_evict_am=*/false);
@@ -1102,7 +1130,7 @@ void ExpertCache::prefetch_background(const std::vector<int>& expert_ids) {
     sl.demoted = false;
     sl.job = job;
     sl.ptrs = make_ptrs(sid, eid);
-    expert_to_slot_[eid] = sid;
+    set_slot_locked(eid, sid);
 
     build_pieces_locked(sid, eid, -1, 2, job);
     for (const auto& pc : job->unsent) {
@@ -1116,9 +1144,8 @@ void ExpertCache::prefetch_background(const std::vector<int>& expert_ids) {
 
 bool ExpertCache::try_pin_cached(int expert_id, ExpertRequestResult& out) {
   std::lock_guard<std::mutex> lk(mu_);
-  auto it = expert_to_slot_.find(expert_id);
-  if (it == expert_to_slot_.end()) return false;
-  int sid = it->second;
+  int sid = find_slot_locked(expert_id);
+  if (sid < 0) return false;
   auto& sl = slots_[sid];
   if (sl.state != SlotState::Landed) return false;
   sl.pin_count++;
@@ -1400,9 +1427,8 @@ void ExpertCache::partition_prefill_layer(
     for (size_t idx = 0; idx < expert_ids.size(); ++idx) {
       int eid = expert_ids[idx];
       if (!has_expert_on_disk(eid)) continue;
-      auto it = expert_to_slot_.find(eid);
-      if (it != expert_to_slot_.end() && slots_[it->second].state == SlotState::Landed) {
-        int sid = it->second;
+      int sid = find_slot_locked(eid);
+      if (sid >= 0 && slots_[sid].state == SlotState::Landed) {
         auto& sl = slots_[sid];
         sl.pin_count++;
         sl.lru_tick = ++lru_clock_;
@@ -1509,10 +1535,9 @@ uint8_t* ExpertCache::acquire_prefill_ring(size_t& out_bytes, int& out_ring_slot
         for (int sid : picked) {
           auto& sl = slots_[sid];
           if (sl.expert_id >= 0) {
-            auto eit = expert_to_slot_.find(sl.expert_id);
-            if (eit != expert_to_slot_.end() && eit->second == sid) {
+            if (find_slot_locked(sl.expert_id) == sid) {
               dev_meta_clear_locked(sl.expert_id);
-              expert_to_slot_.erase(eit);
+              clear_slot_if_match_locked(sl.expert_id, sid);
             }
           }
           sl.expert_id = -1;
@@ -1582,10 +1607,9 @@ bool ExpertCache::acquire_super_block_scratch(size_t want_bytes, size_t& out_byt
   for (int sid = tail_begin; sid < pool_end; ++sid) {
     auto& sl = slots_[sid];
     if (sl.expert_id >= 0) {
-      auto eit = expert_to_slot_.find(sl.expert_id);
-      if (eit != expert_to_slot_.end() && eit->second == sid) {
+      if (find_slot_locked(sl.expert_id) == sid) {
         dev_meta_clear_locked(sl.expert_id);
-        expert_to_slot_.erase(eit);
+        clear_slot_if_match_locked(sl.expert_id, sid);
       }
     }
     sl.expert_id = -1;
@@ -1643,7 +1667,7 @@ void ExpertCache::release_prefill_ring() {
     for (int sid : borrowed_ring_sids_) {
       const auto& sl = slots_[sid];
       if (sl.state == SlotState::Landed && sl.expert_id >= 0 &&
-          expert_to_slot_.find(sl.expert_id) == expert_to_slot_.end()) {
+          find_slot_locked(sl.expert_id) < 0) {
         landed_cands.push_back(sid);
       }
     }
@@ -1667,7 +1691,7 @@ void ExpertCache::release_prefill_ring() {
         sl.job.reset();
         sl.ptrs = make_ptrs(sid, sl.expert_id);
         slot_ready_flags_[sid].store(3u, std::memory_order_release);
-        expert_to_slot_[sl.expert_id] = sid;
+        set_slot_locked(sl.expert_id, sid);
       } else {
         sl.expert_id = -1;
         sl.state = SlotState::Free;
@@ -1780,7 +1804,7 @@ bool ExpertCache::promote_from_prefill_ring(int cur_layer, int expert_id, int ri
   int dst_sid = -1;
   {
     std::lock_guard<std::mutex> lk(mu_);
-    if (expert_to_slot_.find(expert_id) != expert_to_slot_.end()) return false;
+    if (find_slot_locked(expert_id) >= 0) return false;
     auto& rsl = slots_[ring_sid];
     if (rsl.state != SlotState::Landed || rsl.expert_id != expert_id) return false;
     try {
@@ -1804,7 +1828,7 @@ bool ExpertCache::promote_from_prefill_ring(int cur_layer, int expert_id, int ri
       rsl.job.reset();
       rsl.ptrs = make_ptrs(ring_sid, expert_id);
       slot_ready_flags_[ring_sid].store(3u, std::memory_order_release);
-      expert_to_slot_[expert_id] = ring_sid;
+      set_slot_locked(expert_id, ring_sid);
       uint64_t g_sw = cache_write_gen_.fetch_add(1, std::memory_order_acq_rel) + 1ULL;
       dev_meta_landed_locked(ring_sid, expert_id, g_sw);
 
@@ -1849,7 +1873,7 @@ bool ExpertCache::promote_from_prefill_ring(int cur_layer, int expert_id, int ri
     dsl.promoted = true;
     dsl.demoted = false;
     dsl.ptrs = make_ptrs(dst_sid, expert_id);
-    expert_to_slot_[expert_id] = dst_sid;
+    set_slot_locked(expert_id, dst_sid);
     uint64_t g_cp = cache_write_gen_.fetch_add(1, std::memory_order_acq_rel) + 1ULL;
     dev_meta_landed_locked(dst_sid, expert_id, g_cp);
   }

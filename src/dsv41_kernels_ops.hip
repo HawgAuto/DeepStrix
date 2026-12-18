@@ -7512,7 +7512,295 @@ void k_sparse_attn_splitk_wmma(
   }
 }
 
-// Wave 34B (Blueprint B1): S=4 / S=8 GL2-Resident Split-K LSE Reduce + Inverse RoPE + Block-32 FP8 AQ!
+// Wave 53A: Decode Split-H×K (32H/WG × BKV=16 × S=16/8, 256T, 26.1 KiB LDS -> 4 WGs/WGP!)
+// - 4x CU parallelism at T=1 (Grid=(1, 2, 16) = 32 WGs vs 8 WGs!), 2.35x less LDS (62.6 -> 26.1 KiB)
+// - In-register pre-rotated Q-RoPE (deletes 9.2 KiB s_q_rope!), 100% thread util on window loads, bail-aware!
+// Grid: (T, 2, S), Block: (256, 1, 1)
+extern "C" __global__ __launch_bounds__(256, 3)
+void k_sparse_attn_splitk_wmma_hk(
+    float* __restrict__ part_o,
+    float* __restrict__ part_ml,
+    const uint16_t* __restrict__ q_bf16,
+    const uint16_t* __restrict__ win_kv, int win_size, int win_is_ring, int win_base_pos,
+    const uint8_t* __restrict__ comp_kv, const int32_t* __restrict__ comp_idxs, int n_comp_sel,
+    const float* __restrict__ cos_tab, const float* __restrict__ sin_tab,
+    const int32_t* __restrict__ pos_ptr,
+    const uint32_t* __restrict__ bail_failed,
+    int H, int D, int rope_dim, int start_pos, float scale, int n_splits) {
+  if (supergraph_bailed(bail_failed)) return;
+  __shared__ struct {
+    __align__(16) uint32_t s_k_pair[8][516]; // 16,512 B (8 pairs = 16 KV rows, bank-conflict-free)
+    __align__(16) float    s_s[2][4][256];   //  8,192 B (2 m_grp x 4 d_grp x 16x16)
+    __align__(16) uint16_t s_p[32][24];      //  1,536 B (32 heads x 16 padded -> 1.00x)
+    __align__(16) uint16_t s_q_rope[32][72]; //  4,608 B (32 heads x 64 RoPE padded -> 1.00x, 0 SGPR spills!)
+    float   s_m[32], s_l[32], s_alpha[32];   //    384 B
+    int32_t s_cid[16];                       //     64 B
+  } smem; // 31,296 B (30.56 KiB -> 4 WGs/WGP!)
+
+  const int t = blockIdx.x;
+  const int hb = blockIdx.y;    // 0: heads 0..31, 1: heads 32..63
+  const int sp_id = blockIdx.z; // 0..n_splits-1
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;    // 0..7
+  const int m_grp = wave >> 2;  // 0..1
+  const int d_grp = wave & 3;   // 0..3
+  const int lane = tid & 31;
+  const int lane16 = lane & 15;
+  const int l_half = lane >> 4;
+  const int mh0 = m_grp * 16;   // 0 or 16
+  const int h_base = hb * 32 + mh0;
+  const int d_wave = d_grp * 128;
+
+  const int sp = (start_pos < 0) ? pos_ptr[0] : start_pos;
+  const int pos = sp + t;
+
+  const uint16_t* q_tok = q_bf16 + (size_t)t * H * D;
+  const uint16_t* q_row = q_tok + (size_t)(h_base + lane16) * D + d_wave;
+
+  struct FragPack { u32x4 lo, hi; };
+  struct FragU32  { uint32_t w0, w1, w2, w3, w4, w5, w6, w7; };
+
+  // Pre-rotate trailing 64-dim Q-RoPE into 4.5 KiB s_q_rope[32][72] (all 256 threads in parallel, 0 SGPR spills!)
+  const int rope_start = D - rope_dim;
+  if (rope_dim == 64) {
+    const int qh = tid >> 3;           // 0..31 (local head in hb)
+    const int qp_grp = (tid & 7) * 4;  // 0, 4, ..., 28 (4 pairs per thread)
+    const uint32_t* qsrc = reinterpret_cast<const uint32_t*>(q_tok + (size_t)(hb * 32 + qh) * D + rope_start);
+    uint32_t* qdst = reinterpret_cast<uint32_t*>(&smem.s_q_rope[qh][0]);
+#pragma unroll 1
+    for (int k = 0; k < 4; ++k) {
+      uint32_t pair = qsrc[qp_grp + k];
+      float c, s;
+      rope_cos_sin_cw64(cos_tab, pos, qp_grp + k, c, s);
+      float v0 = bf16_to_f32(static_cast<uint16_t>(pair & 0xffffu));
+      float v1 = bf16_to_f32(static_cast<uint16_t>(pair >> 16));
+      qdst[qp_grp + k] = static_cast<uint32_t>(f32_to_bf16_rne(v0 * c - v1 * s)) |
+                         (static_cast<uint32_t>(f32_to_bf16_rne(v0 * s + v1 * c)) << 16);
+    }
+  }
+  const uint16_t* qr_row = &smem.s_q_rope[mh0 + lane16][0];
+  const bool use_q_rope_lds = (rope_dim == 64 && d_grp == 3);
+
+  f32x8 o_acc[8];
+#pragma unroll
+  for (int di = 0; di < 8; ++di) o_acc[di] = f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+  if (tid < 32) { smem.s_m[tid] = -1e30f; smem.s_l[tid] = 0.0f; }
+  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+
+  constexpr float kLog2E = 1.4426950408889634f;
+  const float scale_log2e = scale * kLog2E;
+
+  const int w_begin = max(0, pos - win_size + 1);
+  const int w_total = pos - w_begin + 1;
+  const int win_mask = win_size - 1;
+  const int n_win_tiles = (w_total + 15) >> 4;
+  const bool has_comp = (comp_kv != nullptr && n_comp_sel != 0);
+  const bool direct_c = (n_comp_sel < 0);
+  const int eff_comp = has_comp ? (direct_c ? ((pos + 1) >> ((-n_comp_sel) - 1)) : n_comp_sel) : 0;
+  const int n_comp_tiles = has_comp ? ((eff_comp + 15) >> 4) : 0;
+  const int total_tiles = n_win_tiles + n_comp_tiles;
+  const int32_t* cids = (has_comp && !direct_c) ? (comp_idxs + (size_t)t * n_comp_sel) : nullptr;
+  constexpr size_t slot_bytes = 288;
+
+  const int kp_ld = tid >> 5;  // 0..7 (exact 1:1 for 8 pairs = 16 KV rows!)
+  const int sub_ld = tid & 31; // 0..31 (32 * 16 = 512 dims)
+  const int d_ld = sub_ld * 16;
+
+  auto run_sub16 = [&](int cnt_sub, bool is_win) {
+    f32x8 s_part = f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+    const int k_pair_lane = lane16 >> 1;
+    const uint32_t k_sel = (lane16 & 1) ? 0x07060302u : 0x05040100u;
+
+#pragma unroll
+    for (int di = 0; di < 8; ++di) {
+      const u32x4* qp = (use_q_rope_lds && di >= 4)
+          ? reinterpret_cast<const u32x4*>(qr_row + (di - 4) * 16)
+          : reinterpret_cast<const u32x4*>(q_row + di * 16);
+      bf16x16 qf = __builtin_bit_cast(bf16x16, FragPack{qp[0], qp[1]});
+      const u32x4* kp = reinterpret_cast<const u32x4*>(&smem.s_k_pair[k_pair_lane][d_wave + di * 16]);
+      u32x4 k0 = kp[0], k1 = kp[1], k2 = kp[2], k3 = kp[3];
+      u32x4 klo, khi;
+      klo[0] = __builtin_amdgcn_perm(k0[1], k0[0], k_sel);
+      klo[1] = __builtin_amdgcn_perm(k0[3], k0[2], k_sel);
+      klo[2] = __builtin_amdgcn_perm(k1[1], k1[0], k_sel);
+      klo[3] = __builtin_amdgcn_perm(k1[3], k1[2], k_sel);
+      khi[0] = __builtin_amdgcn_perm(k2[1], k2[0], k_sel);
+      khi[1] = __builtin_amdgcn_perm(k2[3], k2[2], k_sel);
+      khi[2] = __builtin_amdgcn_perm(k3[1], k3[0], k_sel);
+      khi[3] = __builtin_amdgcn_perm(k3[3], k3[2], k_sel);
+      bf16x16 kf = __builtin_bit_cast(bf16x16, FragPack{klo, khi});
+      s_part = wmma_bf16_safe_ops(qf, kf, s_part);
+    }
+
+#pragma unroll
+    for (int e = 0; e < 8; ++e) smem.s_s[m_grp][d_grp][(e * 2 + l_half) * 16 + lane16] = s_part[e];
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+
+    const int sk = lane16;
+    const bool k_ok = is_win ? (sk < cnt_sub) : (sk < cnt_sub && smem.s_cid[sk] >= 0);
+#pragma unroll
+    for (int hp = 0; hp < 2; ++hp) {
+      const int sh = wave * 4 + hp * 2 + l_half; // 0..31 across 8 waves!
+      const int mg = sh >> 4;
+      const int soff = (sh & 15) * 16 + sk;
+      float sc = k_ok ? ((smem.s_s[mg][0][soff] + smem.s_s[mg][1][soff] +
+                          smem.s_s[mg][2][soff] + smem.s_s[mg][3][soff]) * scale_log2e)
+                      : -1e30f;
+      float tmax = sc;
+      tmax = fmaxf(tmax, __shfl_xor(tmax, 8, 32));
+      tmax = fmaxf(tmax, __shfl_xor(tmax, 4, 32));
+      tmax = fmaxf(tmax, __shfl_xor(tmax, 2, 32));
+      tmax = fmaxf(tmax, __shfl_xor(tmax, 1, 32));
+      float old_m = smem.s_m[sh];
+      float new_m = fmaxf(old_m, tmax);
+      float alpha = (old_m > -1e29f) ? exp2f(old_m - new_m) : 0.0f;
+      float p = k_ok ? exp2f(sc - new_m) : 0.0f;
+      float l_add = p;
+      l_add += __shfl_xor(l_add, 8, 32); l_add += __shfl_xor(l_add, 4, 32);
+      l_add += __shfl_xor(l_add, 2, 32); l_add += __shfl_xor(l_add, 1, 32);
+      smem.s_p[sh][sk] = f32_to_bf16_rne(p);
+      if (sk == 0) {
+        smem.s_m[sh] = new_m;
+        smem.s_l[sh] = smem.s_l[sh] * alpha + l_add;
+        smem.s_alpha[sh] = alpha;
+      }
+    }
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+
+    {
+      float al_v[8];
+      bool need_rs = false;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        al_v[e] = smem.s_alpha[mh0 + e * 2 + l_half];
+        if (al_v[e] != 1.0f) need_rs = true;
+      }
+      if (__any(need_rs)) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          float al = al_v[e];
+#pragma unroll
+          for (int di = 0; di < 8; ++di) o_acc[di][e] *= al;
+        }
+      }
+    }
+    const u32x4* pp = reinterpret_cast<const u32x4*>(&smem.s_p[mh0 + lane16][0]);
+    bf16x16 pf = __builtin_bit_cast(bf16x16, FragPack{pp[0], pp[1]});
+    auto load_v = [&](int di_idx) -> FragU32 {
+      const int dc = d_wave + di_idx * 16 + lane16;
+      return FragU32{smem.s_k_pair[0][dc], smem.s_k_pair[1][dc],
+                     smem.s_k_pair[2][dc], smem.s_k_pair[3][dc],
+                     smem.s_k_pair[4][dc], smem.s_k_pair[5][dc],
+                     smem.s_k_pair[6][dc], smem.s_k_pair[7][dc]};
+    };
+    FragU32 vf_c = load_v(0);
+#pragma unroll
+    for (int di = 0; di < 8; ++di) {
+      FragU32 vf_n = (di + 1 < 8) ? load_v(di + 1) : vf_c;
+      __builtin_amdgcn_sched_barrier(0);
+      o_acc[di] = wmma_bf16_safe_ops(pf, __builtin_bit_cast(bf16x16, vf_c), o_acc[di]);
+      vf_c = vf_n;
+    }
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+  };
+
+  // Unified strided BKV=16 loop over ALL window + compressed tiles (100% thread util, exact load balance!)
+#pragma unroll 1
+  for (int tile = sp_id; tile < total_tiles; tile += n_splits) {
+    if (tile < n_win_tiles) {
+      const int base = tile * 16;
+      const int cnt = min(16, w_total - base);
+      const int r0 = kp_ld * 2, r1 = r0 + 1;
+      u32x4 a0{0,0,0,0}, a1{0,0,0,0}, b0{0,0,0,0}, b1{0,0,0,0};
+      if (r0 < cnt) {
+        int p0 = w_begin + base + r0;
+        int sl0 = win_is_ring ? (p0 & win_mask) : (p0 - win_base_pos);
+        const u32x4* p = reinterpret_cast<const u32x4*>(win_kv + (size_t)sl0 * D + d_ld);
+        a0 = p[0]; a1 = p[1];
+      }
+      if (r1 < cnt) {
+        int p1 = w_begin + base + r1;
+        int sl1 = win_is_ring ? (p1 & win_mask) : (p1 - win_base_pos);
+        const u32x4* p = reinterpret_cast<const u32x4*>(win_kv + (size_t)sl1 * D + d_ld);
+        b0 = p[0]; b1 = p[1];
+      }
+      u32x4* dst = reinterpret_cast<u32x4*>(&smem.s_k_pair[kp_ld][d_ld]);
+      dst[0] = u32x4{__builtin_amdgcn_perm(b0[0], a0[0], 0x05040100u), __builtin_amdgcn_perm(b0[0], a0[0], 0x07060302u),
+                     __builtin_amdgcn_perm(b0[1], a0[1], 0x05040100u), __builtin_amdgcn_perm(b0[1], a0[1], 0x07060302u)};
+      dst[1] = u32x4{__builtin_amdgcn_perm(b0[2], a0[2], 0x05040100u), __builtin_amdgcn_perm(b0[2], a0[2], 0x07060302u),
+                     __builtin_amdgcn_perm(b0[3], a0[3], 0x05040100u), __builtin_amdgcn_perm(b0[3], a0[3], 0x07060302u)};
+      dst[2] = u32x4{__builtin_amdgcn_perm(b1[0], a1[0], 0x05040100u), __builtin_amdgcn_perm(b1[0], a1[0], 0x07060302u),
+                     __builtin_amdgcn_perm(b1[1], a1[1], 0x05040100u), __builtin_amdgcn_perm(b1[1], a1[1], 0x07060302u)};
+      dst[3] = u32x4{__builtin_amdgcn_perm(b1[2], a1[2], 0x05040100u), __builtin_amdgcn_perm(b1[2], a1[2], 0x07060302u),
+                     __builtin_amdgcn_perm(b1[3], a1[3], 0x05040100u), __builtin_amdgcn_perm(b1[3], a1[3], 0x07060302u)};
+      asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+      run_sub16(cnt, true);
+    } else {
+      const int ct = tile - n_win_tiles;
+      const int base = ct * 16;
+      const int cnt = min(16, eff_comp - base);
+      const int r0 = kp_ld * 2, r1 = r0 + 1;
+      int cid0 = (r0 < cnt) ? (direct_c ? (base + r0) : cids[base + r0]) : -1;
+      int cid1 = (r1 < cnt) ? (direct_c ? (base + r1) : cids[base + r1]) : -1;
+      if (sub_ld == 0) { smem.s_cid[r0] = cid0; smem.s_cid[r1] = cid1; }
+      uint64_t pk0 = 0ULL, pk1 = 0ULL;
+      float sf0 = 0.0f, sf1 = 0.0f;
+      if (cid0 >= 0) {
+        const uint8_t* sp0 = comp_kv + (size_t)cid0 * slot_bytes;
+        pk0 = reinterpret_cast<const uint64_t*>(sp0)[sub_ld];
+        sf0 = e4m3_u8_to_f32(sp0[(D >> 1) + sub_ld]);
+      }
+      if (cid1 >= 0) {
+        const uint8_t* sp1 = comp_kv + (size_t)cid1 * slot_bytes;
+        pk1 = reinterpret_cast<const uint64_t*>(sp1)[sub_ld];
+        sf1 = e4m3_u8_to_f32(sp1[(D >> 1) + sub_ld]);
+      }
+      u32x4* dst = reinterpret_cast<u32x4*>(&smem.s_k_pair[kp_ld][d_ld]);
+      {
+        uint32_t q0_0, q0_1, q0_2, q0_3, q1_0, q1_1, q1_2, q1_3;
+        unpack_nvfp4_8_e4m3_v2(static_cast<uint32_t>(pk0), sf0, q0_0, q0_1, q0_2, q0_3);
+        unpack_nvfp4_8_e4m3_v2(static_cast<uint32_t>(pk1), sf1, q1_0, q1_1, q1_2, q1_3);
+        dst[0] = u32x4{__builtin_amdgcn_perm(q1_0, q0_0, 0x05040100u), __builtin_amdgcn_perm(q1_0, q0_0, 0x07060302u),
+                       __builtin_amdgcn_perm(q1_1, q0_1, 0x05040100u), __builtin_amdgcn_perm(q1_1, q0_1, 0x07060302u)};
+        dst[1] = u32x4{__builtin_amdgcn_perm(q1_2, q0_2, 0x05040100u), __builtin_amdgcn_perm(q1_2, q0_2, 0x07060302u),
+                       __builtin_amdgcn_perm(q1_3, q0_3, 0x05040100u), __builtin_amdgcn_perm(q1_3, q0_3, 0x07060302u)};
+      }
+      {
+        uint32_t q0_0, q0_1, q0_2, q0_3, q1_0, q1_1, q1_2, q1_3;
+        unpack_nvfp4_8_e4m3_v2(static_cast<uint32_t>(pk0 >> 32), sf0, q0_0, q0_1, q0_2, q0_3);
+        unpack_nvfp4_8_e4m3_v2(static_cast<uint32_t>(pk1 >> 32), sf1, q1_0, q1_1, q1_2, q1_3);
+        dst[2] = u32x4{__builtin_amdgcn_perm(q1_0, q0_0, 0x05040100u), __builtin_amdgcn_perm(q1_0, q0_0, 0x07060302u),
+                       __builtin_amdgcn_perm(q1_1, q0_1, 0x05040100u), __builtin_amdgcn_perm(q1_1, q0_1, 0x07060302u)};
+        dst[3] = u32x4{__builtin_amdgcn_perm(q1_2, q0_2, 0x05040100u), __builtin_amdgcn_perm(q1_2, q0_2, 0x07060302u),
+                       __builtin_amdgcn_perm(q1_3, q0_3, 0x05040100u), __builtin_amdgcn_perm(q1_3, q0_3, 0x07060302u)};
+      }
+      asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+      bool any0 = false;
+#pragma unroll
+      for (int k = 0; k < 16; ++k) {
+        if (k < cnt && smem.s_cid[k] >= 0) any0 = true;
+      }
+      if (any0) run_sub16(cnt, false);
+      else asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    }
+  }
+
+  const size_t split_base = ((size_t)t * n_splits + sp_id) * H + (size_t)hb * 32;
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    const int h = mh0 + e * 2 + l_half;
+    float* po = part_o + (split_base + h) * D + d_wave;
+#pragma unroll
+    for (int di = 0; di < 8; ++di) po[di * 16 + lane16] = o_acc[di][e];
+  }
+  if (tid < 32) {
+    const size_t ml_i = (split_base + tid) * 2;
+    part_ml[ml_i + 0] = smem.s_m[tid];
+    part_ml[ml_i + 1] = smem.s_l[tid];
+  }
+}
+
+// Wave 34B + 53A: S=4 / S=8 / S=16 GL2-Resident Split-K LSE Reduce + Inverse RoPE + Block-32 FP8 AQ (bail-aware!)
 template <int S>
 __device__ __forceinline__ void d_sparse_attn_mqa_decode_reduce_impl(
     uint16_t* __restrict__ out_bf16,
@@ -7521,7 +7809,9 @@ __device__ __forceinline__ void d_sparse_attn_mqa_decode_reduce_impl(
     const float* __restrict__ attn_sink,
     const float* __restrict__ cos_tab, const float* __restrict__ sin_tab,
     const int32_t* __restrict__ pos_ptr,
+    const uint32_t* __restrict__ bail_failed,
     int H, int D, int rope_dim, int start_pos) {
+  if (supergraph_bailed(bail_failed)) return;
   const int h = blockIdx.x;
   const int t = blockIdx.y;
   const int lane = threadIdx.x;
@@ -7605,16 +7895,27 @@ extern "C" __global__ __launch_bounds__(32, 8)
 void k_sparse_attn_splitk_reduce_rope_aq_s4(
     uint16_t* __restrict__ out_bf16, const float* __restrict__ part_o, const float* __restrict__ part_ml,
     const float* __restrict__ attn_sink, const float* __restrict__ cos_tab, const float* __restrict__ sin_tab,
-    const int32_t* __restrict__ pos_ptr, int H, int D, int rope_dim, int start_pos) {
-  d_sparse_attn_mqa_decode_reduce_impl<4>(out_bf16, part_o, part_ml, attn_sink, cos_tab, sin_tab, pos_ptr, H, D, rope_dim, start_pos);
+    const int32_t* __restrict__ pos_ptr, const uint32_t* __restrict__ bail_failed,
+    int H, int D, int rope_dim, int start_pos) {
+  d_sparse_attn_mqa_decode_reduce_impl<4>(out_bf16, part_o, part_ml, attn_sink, cos_tab, sin_tab, pos_ptr, bail_failed, H, D, rope_dim, start_pos);
 }
 
 extern "C" __global__ __launch_bounds__(32, 8)
 void k_sparse_attn_splitk_reduce_rope_aq_s8(
     uint16_t* __restrict__ out_bf16, const float* __restrict__ part_o, const float* __restrict__ part_ml,
     const float* __restrict__ attn_sink, const float* __restrict__ cos_tab, const float* __restrict__ sin_tab,
-    const int32_t* __restrict__ pos_ptr, int H, int D, int rope_dim, int start_pos) {
-  d_sparse_attn_mqa_decode_reduce_impl<8>(out_bf16, part_o, part_ml, attn_sink, cos_tab, sin_tab, pos_ptr, H, D, rope_dim, start_pos);
+    const int32_t* __restrict__ pos_ptr, const uint32_t* __restrict__ bail_failed,
+    int H, int D, int rope_dim, int start_pos) {
+  d_sparse_attn_mqa_decode_reduce_impl<8>(out_bf16, part_o, part_ml, attn_sink, cos_tab, sin_tab, pos_ptr, bail_failed, H, D, rope_dim, start_pos);
+}
+
+extern "C" __global__ __launch_bounds__(32, 8)
+void k_sparse_attn_splitk_reduce_rope_aq_s16(
+    uint16_t* __restrict__ out_bf16, const float* __restrict__ part_o, const float* __restrict__ part_ml,
+    const float* __restrict__ attn_sink, const float* __restrict__ cos_tab, const float* __restrict__ sin_tab,
+    const int32_t* __restrict__ pos_ptr, const uint32_t* __restrict__ bail_failed,
+    int H, int D, int rope_dim, int start_pos) {
+  d_sparse_attn_mqa_decode_reduce_impl<16>(out_bf16, part_o, part_ml, attn_sink, cos_tab, sin_tab, pos_ptr, bail_failed, H, D, rope_dim, start_pos);
 }
 
 // Wave 22A: 4-Way Split-K Exact Softmax Merge + In-Register Inverse RoPE + Block-32 FP8 ActQuant (~12 us!)

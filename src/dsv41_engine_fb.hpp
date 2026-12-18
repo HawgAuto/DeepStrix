@@ -318,10 +318,12 @@ class Dsv41EngineFB {
   void run_layer_front(int l, int T, int start_pos);
   void run_layer_ffn_decode(int l, int& T, int start_pos, bool allow_shed = false,
                             int* spec_misses = nullptr, bool from_supergraph_bail = false);
-  // Wave 46A: Adaptive WarmSuperGraph40L (1 submit/pass) + 5x8L Super-Chunks!
-  void emit_super_layer_t1(int l);
-  iree_hal_command_buffer_t* build_super_chunk_t1(int l0, int l1, bool with_head, bool acquire_host);
+  // Wave 46A + 53C: Adaptive WarmSuperGraph40L (<=512) + 5x8L + Long-Ctx WarmSuperGraph (1K..1M)!
+  void emit_super_layer_t1(int l, bool long_ctx = false);
+  iree_hal_command_buffer_t* build_super_chunk_t1(int l0, int l1, bool with_head, bool acquire_host,
+                                                  bool long_ctx = false);
   bool run_supergraph_t1(int start_pos, std::vector<int32_t>& out_next_tokens, bool with_head);
+  bool run_supergraph_long_t1(int start_pos, std::vector<int32_t>& out_next_tokens, bool with_head);
   int32_t prefill_layerwise(const std::vector<int32_t>& prompt_tokens, int init_pos = 0,
                             int snap_pos = 0, const std::vector<int32_t>* full_prompt_for_snap = nullptr,
                             const std::vector<ImageSpanFB>* images = nullptr);
@@ -345,7 +347,7 @@ class Dsv41EngineFB {
   void launch_npu_router5(int start_l, int T);
   void launch_npu_next_pass_lookahead(int32_t next_tok);
   void drain_npu_router5(int T);
-  void update_affinity(int layer, const std::vector<int>& cur_local_eids);
+  void update_affinity(int layer, const int* cur_local_eids, int n_eids);
 
   Options opts_{};
   IreeFullBox fb_;
@@ -382,9 +384,10 @@ class Dsv41EngineFB {
   iree_hal_command_buffer_t* cmd_dspark_pre_[Config::NUM_DRAFT_LAYERS] = {};
   iree_hal_command_buffer_t* cmd_dspark_post_[Config::NUM_DRAFT_LAYERS] = {};
   iree_hal_command_buffer_t* cmd_dspark_all_[Config::DSPARK_BLOCK_SIZE][2] = {}; // [take-1][v_short]
-  // Wave 46A: WarmSuperGraph40L [with_head] + 5x8L Super-Chunks [chunk][with_head][need_acq]
+  // Wave 46A + 53C: WarmSuperGraph40L [with_head] + 5x8L [chunk][wh][acq] + 9 Long-Ctx Super-Chunks [range][wh][acq]
   iree_hal_command_buffer_t* cmd_super_40L_[2] = {};
   iree_hal_command_buffer_t* cmd_super_8L_[5][2][2] = {};
+  iree_hal_command_buffer_t* cmd_super_long_[9][2][2] = {};
   uint64_t last_rtr_sig_ = 0;
   uint8_t recent_miss_ring_[16] = {};
   int recent_miss_pos_ = 0;
@@ -434,6 +437,7 @@ class Dsv41EngineFB {
                                     const Fp8LinearFB& l1, const Fp8LinearFB& l3,
                                     int M, int N, int K, float limit);
   std::vector<ExpertRequestResult> prev_layer_reqs_;
+  std::vector<ExpertRequestResult> cur_layer_reqs_;
 
   // Indirect GPU-side decode position slots: [0]=decode start_pos, [1]=seed_dspark pos, [2]=draft_dspark main_pos
   FbBuf b_cur_pos_;

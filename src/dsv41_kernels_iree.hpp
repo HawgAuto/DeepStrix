@@ -527,9 +527,11 @@ class FullBoxKernels {
   FbKernel k_sparse_attn_rope_aq_;
   FbKernel k_sparse_attn_splitk_part_;
   FbKernel k_sparse_attn_splitk_wmma_;
+  FbKernel k_sparse_attn_splitk_wmma_hk_;
   FbKernel k_sparse_attn_splitk_red_;
   FbKernel k_sparse_attn_splitk_red_s4_;
   FbKernel k_sparse_attn_splitk_red_s8_;
+  FbKernel k_sparse_attn_splitk_red_s16_;
   FbKernel k_sparse_attn_wmma_;
   FbKernel k_copy_win_hist_;
   FbKernel k_write_win_kv_;

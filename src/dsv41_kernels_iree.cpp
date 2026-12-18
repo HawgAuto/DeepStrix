@@ -218,9 +218,11 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
   k_sparse_attn_rope_aq_ = fb.get_kernel(ex_ops, "k_sparse_attn_rope_aq");
   k_sparse_attn_splitk_part_   = fb.get_kernel(ex_ops, "k_sparse_attn_splitk_part");
   k_sparse_attn_splitk_wmma_   = fb.get_kernel(ex_ops, "k_sparse_attn_splitk_wmma");
+  k_sparse_attn_splitk_wmma_hk_= fb.get_kernel(ex_ops, "k_sparse_attn_splitk_wmma_hk");
   k_sparse_attn_splitk_red_    = fb.get_kernel(ex_ops, "k_sparse_attn_splitk_reduce_rope_aq");
   k_sparse_attn_splitk_red_s4_ = fb.get_kernel(ex_ops, "k_sparse_attn_splitk_reduce_rope_aq_s4");
   k_sparse_attn_splitk_red_s8_ = fb.get_kernel(ex_ops, "k_sparse_attn_splitk_reduce_rope_aq_s8");
+  k_sparse_attn_splitk_red_s16_= fb.get_kernel(ex_ops, "k_sparse_attn_splitk_reduce_rope_aq_s16");
   k_sparse_attn_wmma_  = fb.get_kernel(ex_ops, "k_sparse_attn_mqa_wmma");
   k_copy_win_hist_     = fb.get_kernel(ex_ops, "k_copy_window_hist");
   k_write_win_kv_      = fb.get_kernel(ex_ops, "_ZN5dsv4112_GLOBAL__N_117k_write_window_kvEPtPKtiiii");
@@ -1148,9 +1150,14 @@ void FullBoxKernels::sparse_attn_rope_aq(const FbBuf& out, const FbBuf& q, const
                                          const FbBuf* pos_buf, size_t pos_off) {
   static const bool no_splitk = (std::getenv("DSV41_NO_SPLITK_ATTN") != nullptr);
   static const bool no_splitk_wmma = (std::getenv("DSV41_NO_SPLITK_WMMA") != nullptr);
-  // Wave 41 (Report #4 §0.1): Raise Split-K WMMA cap T<=6 -> T<=8 + unified S=8 across all T=1..8!
-  // Kills +15.63 ms/pass scalar fallback cliff at T=7..8 AND guarantees 0-ULP attention parity across T=1..8!
-  const bool use_splitk_cond = (n_comp_sel >= 128) || (n_comp_sel < 0 && start_pos >= 128);
+  static const bool no_splitk_hk   = (std::getenv("DSV41_NO_SPLITK_HK") != nullptr);
+  static const int splitk_s_env    = []() {
+    const char* e = std::getenv("DSV41_SPLITK_S");
+    return e ? std::atoi(e) : 0;
+  }();
+  // Wave 41 + 53A + Brief #7 §0.3: Decode Split-H×K (32H/WG × BKV=16 × S=16/8, 30.6 KiB LDS, bail-aware!)
+  // Also fixes start_pos==-1 (indirect WarmSuperGraph40L & cmd_front_fused_) silently demoting pos=128..511 to scalar!
+  const bool use_splitk_cond = (n_comp_sel >= 128) || (n_comp_sel < 0 && (start_pos >= 128 || start_pos < 0));
   if (!no_splitk && use_splitk_cond && T >= 1 && T <= 8 && H == 64 && D == 512 && splitk_buf_.valid()) {
     const size_t part_o_bytes = 8ULL * 64 * 8 * 512 * sizeof(float);
     const size_t part_ml_bytes = 8ULL * 64 * 8 * 2 * sizeof(float);
@@ -1162,18 +1169,32 @@ void FullBoxKernels::sparse_attn_rope_aq(const FbBuf& out, const FbBuf& q, const
         (comp_idxs && comp_idxs->valid()) ? comp_idxs->ref() : dummy_buf_.ref(0, 4096),
         cos_tab.ref(), sin_tab.ref(),
         (pos_buf && pos_buf->valid()) ? pos_buf->ref(pos_off, 4) : dummy_buf_.ref(0, 4096),
-        dummy_buf_.ref(0, 4096),
+        bail_ref(),
     };
-    iree_hal_buffer_ref_t rrefs[7] = {
+    iree_hal_buffer_ref_t rrefs[8] = {
         out.ref(),
         splitk_buf_.ref(0, part_o_bytes),
         splitk_buf_.ref(part_o_bytes, part_ml_bytes),
         attn_sink.ref(), cos_tab.ref(), sin_tab.ref(),
         (pos_buf && pos_buf->valid()) ? pos_buf->ref(pos_off, 4) : dummy_buf_.ref(0, 4096),
+        bail_ref(),
     };
     #pragma pack(push, 1)
     struct { int32_t H, D, rd, sp; } rc{H, D, rope_dim, start_pos};
     #pragma pack(pop)
+    if (!no_splitk_wmma && !no_splitk_hk && T == 1) {
+      int n_splits = (n_comp_sel >= 256 || (n_comp_sel < 0 && start_pos >= 512)) ? 16 : 8;
+      if (splitk_s_env == 8) n_splits = 8;
+      else if (splitk_s_env == 16) n_splits = 16;
+      #pragma pack(push, 1)
+      struct { int32_t ws, ring, wbp, ncs, H, D, rd, sp; float sc; int32_t ns; }
+          pc{win_size, win_is_ring ? 1 : 0, win_base_pos, n_comp_sel, H, D, rope_dim, start_pos, scale, n_splits};
+      #pragma pack(pop)
+      fb_->dispatch_gpu(k_sparse_attn_splitk_wmma_hk_, T, 2, n_splits, 256, 1, 1, prefs, 10, &pc, sizeof(pc));
+      fb_->dispatch_gpu((n_splits == 16) ? k_sparse_attn_splitk_red_s16_ : k_sparse_attn_splitk_red_s8_,
+                        H, T, 1, 32, 1, 1, rrefs, 8, &rc, sizeof(rc));
+      return;
+    }
     if (!no_splitk_wmma) {
       const int n_splits = 8;
       #pragma pack(push, 1)
@@ -1182,7 +1203,7 @@ void FullBoxKernels::sparse_attn_rope_aq(const FbBuf& out, const FbBuf& q, const
       #pragma pack(pop)
       fb_->dispatch_gpu(k_sparse_attn_splitk_wmma_, T, n_splits, 1, 512, 1, 1, prefs, 9, &pc, sizeof(pc));
       fb_->dispatch_gpu(k_sparse_attn_splitk_red_s8_,
-                        H, T, 1, 32, 1, 1, rrefs, 7, &rc, sizeof(rc));
+                        H, T, 1, 32, 1, 1, rrefs, 8, &rc, sizeof(rc));
       return;
     }
     #pragma pack(push, 1)

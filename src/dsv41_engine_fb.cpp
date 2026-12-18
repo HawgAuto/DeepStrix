@@ -663,6 +663,11 @@ void Dsv41EngineFB::free_runtime_buffers() {
         if (cmd_super_8L_[ch][wh][acq]) { fb_.release_cmd(cmd_super_8L_[ch][wh][acq]); cmd_super_8L_[ch][wh][acq] = nullptr; }
       }
     }
+    for (int rg = 0; rg < 9; ++rg) {
+      for (int acq = 0; acq < 2; ++acq) {
+        if (cmd_super_long_[rg][wh][acq]) { fb_.release_cmd(cmd_super_long_[rg][wh][acq]); cmd_super_long_[rg][wh][acq] = nullptr; }
+      }
+    }
   }
   for (auto& b : rt_bufs_) fb_.free_buf(b);
   rt_bufs_.clear();
@@ -1091,12 +1096,13 @@ void Dsv41EngineFB::launch_npu_next_pass_lookahead(int32_t next_tok) {
   launch_npu_router5(0, 1);
 }
 
-void Dsv41EngineFB::update_affinity(int layer, const std::vector<int>& cur_local_eids) {
+void Dsv41EngineFB::update_affinity(int layer, const int* cur_local_eids, int n_eids) {
   if (aff_table_.empty() || layer <= 0 || prev_layer_id_ != layer - 1) return;
   const int pl = layer - 1;
   for (int pe : prev_layer_local_eids_[0]) {
     AffSlot* row = aff_table_.data() + ((size_t)pl * Config::N_ROUTED_EXPERTS + pe) * 8;
-    for (int ce : cur_local_eids) {
+    for (int ei = 0; ei < n_eids; ++ei) {
+      const int ce = cur_local_eids[ei];
       int hit = -1, min_i = 0;
       uint16_t min_c = 0xffffu;
       for (int s = 0; s < 8; ++s) {
@@ -1604,10 +1610,6 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
   }
   const auto tr_w1 = trace_t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   if (trace_t) tr_wait_rtr_ms_ += std::chrono::duration<double, std::milli>(tr_w1 - tr_w0).count();
-  if (!prev_layer_reqs_.empty()) {
-    cache_.unpin_slots(prev_layer_reqs_);
-    prev_layer_reqs_.clear();
-  }
 
   const int32_t* h_topk = static_cast<const int32_t*>(b_topk_idx_.host_ptr);
   const float*   h_topw = static_cast<const float*>(b_topk_w_.host_ptr);
@@ -1647,7 +1649,7 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
     }
   }
 
-  // Zero-Heap Stack Routing Table (max 6 tokens * 6 experts = 36 unique experts — ZERO malloc/hash!)
+  // Wave 53B: 100% Zero-Heap Stack Routing Table (max 8 tokens * 6 experts = 48 unique experts — ZERO malloc/hash!)
   struct StackExpTok {
     int gid;
     int cnt;
@@ -1655,11 +1657,10 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
     float w[8];
   };
   StackExpTok exp_list[48];
+  int unique_eids[48];
+  int cur_tok0[Config::TOP_K] = {};
   int n_unique = 0;
-  std::vector<int> unique_eids;
-  unique_eids.reserve(36);
-  std::vector<int> cur_tok0_local;
-  cur_tok0_local.reserve(Config::TOP_K);
+  int n_tok0 = 0;
   auto find_exp = [&](int gid) -> int {
     for (int i = 0; i < n_unique; ++i) if (exp_list[i].gid == gid) return i;
     return -1;
@@ -1669,13 +1670,13 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
       int le = h_topk[t * Config::TOP_K + k];
       int gid = l * Config::N_ROUTED_EXPERTS + le;
       float w = h_topw[t * Config::TOP_K + k];
-      if (t == 0) cur_tok0_local.push_back(le);
+      if (t == 0 && n_tok0 < Config::TOP_K) cur_tok0[n_tok0++] = le;
       int idx = find_exp(gid);
       if (idx < 0) {
         idx = n_unique++;
         exp_list[idx].gid = gid;
         exp_list[idx].cnt = 0;
-        unique_eids.push_back(gid);
+        unique_eids[idx] = gid;
       }
       if (exp_list[idx].cnt < 8) {
         int c = exp_list[idx].cnt++;
@@ -1684,7 +1685,7 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
       }
     }
   }
-  update_affinity(l, cur_tok0_local);
+  update_affinity(l, cur_tok0, n_tok0);
   for (int t = 0; t < T && t < kMaxDecT; ++t) {
     prev_layer_local_eids_[t].resize(Config::TOP_K);
     for (int k = 0; k < Config::TOP_K; ++k) {
@@ -1697,7 +1698,8 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
   for (int li = 0; li < 5; ++li) {
     auto& rec = recorded_preds_[l][li];
     if (!rec.empty()) {
-      for (int gid : unique_eids) {
+      for (int ui = 0; ui < n_unique; ++ui) {
+        int gid = unique_eids[ui];
         lead_stats_.total[li]++;
         if (std::find(rec.begin(), rec.end(), gid) != rec.end()) lead_stats_.hits[li]++;
       }
@@ -1705,27 +1707,32 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
     }
   }
 
-  std::vector<int> credits;
-  credits.reserve(36);
-  for (int r = Config::TOP_K; r < 12; ++r) {
-    for (int t = 0; t < T; ++t) {
+  int credits[48];
+  int n_credits = 0;
+  for (int r = Config::TOP_K; r < 12 && n_credits < 48; ++r) {
+    for (int t = 0; t < T && n_credits < 48; ++t) {
       int gid = l * Config::N_ROUTED_EXPERTS + h_rank[t * 12 + r];
-      if (find_exp(gid) < 0) credits.push_back(gid);
+      if (find_exp(gid) < 0) credits[n_credits++] = gid;
     }
   }
 
-  // 1. Settle predictions & queue demand reads (100% overlapped behind cmd_shared_!)
+  // 1. Settle predictions & queue demand reads + fused prev-layer unpin (1 mutex lock/layer, 0 mallocs!)
   // Wave 18D: Tag speculative-only experts (t>=1 only when allow_shed) for 0.35x LFU weighting (kills K=2 stale thrash!)
-  std::vector<uint8_t> is_draft_only;
+  uint8_t is_draft_only[48];
+  const uint8_t* demote_ptr = nullptr;
   if (allow_shed && T > 1) {
-    is_draft_only.resize(unique_eids.size(), 1);
     for (int i = 0; i < n_unique; ++i) {
+      uint8_t d = 1;
       for (int c = 0; c < exp_list[i].cnt; ++c) {
-        if (exp_list[i].tok[c] == 0) { is_draft_only[i] = 0; break; }
+        if (exp_list[i].tok[c] == 0) { d = 0; break; }
       }
+      is_draft_only[i] = d;
     }
+    demote_ptr = is_draft_only;
   }
-  auto reqs = cache_.request_layer(l, unique_eids, credits, false, is_draft_only.empty() ? nullptr : &is_draft_only);
+  cache_.request_layer_into(l, unique_eids, n_unique, credits, n_credits,
+                            false, demote_ptr, cur_layer_reqs_, &prev_layer_reqs_);
+  auto& reqs = cur_layer_reqs_;
 
   // 2. Fallback GPU 1-layer prefetch if NPU router is disabled
   if (opts_.enable_prefetch && (!opts_.enable_npu_router || !fb_.has_npu()) && l + 1 < Config::NUM_LAYERS) {
@@ -1930,7 +1937,7 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
     }
     if (fused_tail_done) {
       if (npu_router_sig_ != 0) drain_npu_router5(T);
-      prev_layer_reqs_ = std::move(reqs);
+      std::swap(prev_layer_reqs_, cur_layer_reqs_);
       return;
     }
   }
@@ -2195,13 +2202,13 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
     fb_.sync_gpu();
     prof_ffn_tail_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp_ft0).count();
   }
-  prev_layer_reqs_ = std::move(reqs);
+  std::swap(prev_layer_reqs_, cur_layer_reqs_);
 }
 
 // ---------------------------------------------------------------------------
-// Wave 46A (Brief #6 §2): Adaptive WarmSuperGraph40L (1 submit/pass!) + 5x8L Super-Chunks
+// Wave 46A + 53C: Adaptive WarmSuperGraph40L (<=512) + 5x8L + Long-Ctx WarmSuperGraph (1K..1M)
 // ---------------------------------------------------------------------------
-void Dsv41EngineFB::emit_super_layer_t1(int l) {
+void Dsv41EngineFB::emit_super_layer_t1(int l, bool long_ctx) {
   const auto& lw = weights_.layer(l);
   constexpr int D = Config::HIDDEN_SIZE;
   constexpr int H = Config::NUM_HEADS;
@@ -2274,11 +2281,12 @@ void Dsv41EngineFB::emit_super_layer_t1(int l) {
     }
   }
 
-  // 5. Sparse Attention (short-ctx indirect causal compressed loop via n_comp_sel = -cr!)
+  // 5. Sparse Attention (short-ctx indirect causal -cr OR long-ctx b_comp_idxs_ INDEX_TOPK=512!)
   const FbBuf* ckv = (cr > 0) ? &b_comp_kv_[Config::kv_source_idx(l)] : nullptr;
-  const int ncs = (cr == 0) ? 0 : -cr;
+  const FbBuf* cidx = (long_ctx && cr > 0) ? &b_comp_idxs_ : nullptr;
+  const int ncs = (cr == 0) ? 0 : (long_ctx ? Config::INDEX_TOPK : -cr);
   kern_.sparse_attn_rope_aq(b_attn_o_, b_q_, b_win_kv_[l], Config::SLIDING_WINDOW, true,
-                            ckv, nullptr, ncs, lw.attn_sink,
+                            ckv, cidx, ncs, lw.attn_sink,
                             b_cos_[rope_idx], b_sin_[rope_idx],
                             1, H, HD, Config::ROPE_DIM, -1, attn_scale, 0, &b_cur_pos_, 0);
 
@@ -2324,14 +2332,15 @@ void Dsv41EngineFB::emit_super_layer_t1(int l) {
   }
 }
 
-iree_hal_command_buffer_t* Dsv41EngineFB::build_super_chunk_t1(int l0, int l1, bool with_head, bool acquire_host) {
+iree_hal_command_buffer_t* Dsv41EngineFB::build_super_chunk_t1(int l0, int l1, bool with_head, bool acquire_host,
+                                                               bool long_ctx) {
   constexpr int D = Config::HIDDEN_SIZE;
   kern_.set_supergraph_bail(&b_bail_gpu_);
   iree_hal_command_buffer_t* cmd = fb_.begin_record(acquire_host);
   // Zero GL2-cached b_bail_gpu_ in 1 us inside the command buffer (100% on-die GL2 hit for all 1.5M waves!)
   fb_.fill_gpu_u32(b_bail_gpu_, 0, 16, 0u);
   for (int l = l0; l < l1; ++l) {
-    emit_super_layer_t1(l);
+    emit_super_layer_t1(l, long_ctx);
   }
   if (with_head && l1 == Config::NUM_LAYERS) {
     kern_.mhc_pre_rmsnorm(b_x_, b_h_, 0, b_pre_, 0, weights_.final_norm(), 1, D, Config::RMS_EPS);
@@ -2414,6 +2423,7 @@ bool Dsv41EngineFB::run_supergraph_t1(int start_pos, std::vector<int32_t>& out_n
       if (with_head) {
         out_next_tokens.resize(1);
         std::memcpy(out_next_tokens.data(), b_argmax_.host_ptr, 4);
+        last_tgt_margin_ = reinterpret_cast<const float*>(static_cast<const int32_t*>(b_argmax_.host_ptr) + 16)[0];
         return true; // ALL 40 layers + LM head DONE in 1 single submission!
       }
       return false; // 40 layers done, caller only runs head (handled via return value check below!)
@@ -2489,6 +2499,110 @@ bool Dsv41EngineFB::run_supergraph_t1(int start_pos, std::vector<int32_t>& out_n
   return false; // Layers 0..39 complete; caller runs LM head!
 }
 
+// Wave 53C: Long-Context WarmSuperGraph (1K .. 1M tokens, T=1)!
+// Runs all 32 non-indexer layers + LM Head in 9 zero-CPU Super-Chunks (using Split-H×K S=16!),
+// interleaved with the 8 Exact-BMW-CSA2 indexer layers (L2, L8, L14, L20, L24, L28, L32, L36).
+bool Dsv41EngineFB::run_supergraph_long_t1(int start_pos, std::vector<int32_t>& out_next_tokens, bool with_head) {
+  static constexpr int kLongRanges[9][2] = {
+      { 0,  2}, { 3,  8}, { 9, 14}, {15, 20},
+      {21, 24}, {25, 28}, {29, 32}, {33, 36}, {37, 40},
+  };
+  static constexpr int kIdxLayers[8] = {2, 8, 14, 20, 24, 28, 32, 36};
+
+  if (!prev_layer_reqs_.empty()) {
+    cache_.unpin_slots(prev_layer_reqs_);
+    prev_layer_reqs_.clear();
+  }
+  if (npu_router_sig_ != 0) drain_npu_router5(npu_router_T_);
+
+  // Pre-stage ONLY Engram 0 (L1) before Range 0; Engram 1 (L14) runs inside run_layer_front(14)!
+  if (engram_.ready()) {
+    const auto& r0 = engram_.wait_and_get(0);
+    b_eng_in_.write(r0.data(), r0.size() * 2);
+  }
+
+  auto* bail = static_cast<SuperGraphBailState*>(b_bail_state_.host_ptr);
+  const int32_t* pass_eids = static_cast<const int32_t*>(b_pass_eids_.host_ptr);
+  const int32_t* pass_cred = static_cast<const int32_t*>(b_pass_credits_.host_ptr);
+
+  auto sync_range = [&](int l0, int n_done) {
+    if (n_done <= 0) return;
+    cache_.replay_warm_pass(pass_eids, pass_cred, l0, n_done);
+    for (int i = 0; i < n_done; ++i) {
+      ewma_miss_rate_ *= 0.85f;
+      recent_miss_sum_ -= static_cast<int>(recent_miss_ring_[recent_miss_pos_]);
+      recent_miss_ring_[recent_miss_pos_] = 0;
+      recent_miss_pos_ = (recent_miss_pos_ + 1) & 15;
+      if (npu_layers_seen_ < 1000000) npu_layers_seen_++;
+    }
+  };
+
+  static const int sg_mode_env = []() {
+    const char* e = std::getenv("DSV41_SUPERGRAPH_MODE");
+    return (e && (std::string(e) == "40" || std::string(e) == "8")) ? 1 : 0;
+  }();
+
+  for (int rg = 0; rg < 9; ++rg) {
+    const int l0 = kLongRanges[rg][0];
+    const int l1 = kLongRanges[rg][1];
+    const bool rg_head = (with_head && rg == 8);
+    const int rg_wh = rg_head ? 1 : 0;
+
+    if (cache_.is_quiescent() && (sg_mode_env != 0 || ewma_miss_rate_ < 0.12f)) {
+      if (!prev_layer_reqs_.empty()) {
+        cache_.unpin_slots(prev_layer_reqs_);
+        prev_layer_reqs_.clear();
+      }
+      const uint64_t cg = cache_.write_gen();
+      const int need_acq = (rg == 0 || cg != gpu_acquired_gen_) ? 1 : 0;
+      auto*& cmd = cmd_super_long_[rg][rg_wh][need_acq];
+      if (!cmd) cmd = build_super_chunk_t1(l0, l1, rg_head, /*acquire_host=*/(need_acq != 0), /*long_ctx=*/true);
+
+      *bail = SuperGraphBailState{};
+      std::atomic_thread_fence(std::memory_order_release);
+      uint64_t sig = fb_.replay_cmd_signal(cmd);
+      fb_.wait_gpu(sig);
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (need_acq) gpu_acquired_gen_ = cg;
+
+      if (bail->failed == 0u) {
+        tr_sg8_ok_++;
+        sync_range(l0, l1 - l0);
+        if (rg_head) {
+          out_next_tokens.resize(1);
+          std::memcpy(out_next_tokens.data(), b_argmax_.host_ptr, 4);
+          last_tgt_margin_ = reinterpret_cast<const float*>(static_cast<const int32_t*>(b_argmax_.host_ptr) + 16)[0];
+          return true;
+        }
+      } else {
+        tr_sg8_bail_++;
+        const int fl = static_cast<int>(bail->fail_layer);
+        sync_range(l0, std::max(0, fl - l0));
+        int active_T = 1;
+        run_layer_ffn_decode(fl, active_T, start_pos, false, nullptr, /*from_supergraph_bail=*/true);
+        for (int l = fl + 1; l < l1; ++l) {
+          run_layer_front(l, active_T, start_pos);
+          run_layer_ffn_decode(l, active_T, start_pos, false, nullptr, false);
+        }
+      }
+    } else {
+      int active_T = 1;
+      for (int l = l0; l < l1; ++l) {
+        run_layer_front(l, active_T, start_pos);
+        run_layer_ffn_decode(l, active_T, start_pos, false, nullptr, false);
+      }
+    }
+
+    if (rg < 8) {
+      int active_T = 1;
+      const int il = kIdxLayers[rg];
+      run_layer_front(il, active_T, start_pos);
+      run_layer_ffn_decode(il, active_T, start_pos, false, nullptr, false);
+    }
+  }
+  return false;
+}
+
 void Dsv41EngineFB::forward_decode(const int32_t* tokens, int T, int start_pos,
                                    std::vector<int32_t>& out_next_tokens,
                                    bool allow_spec_shed) {
@@ -2531,16 +2645,21 @@ void Dsv41EngineFB::forward_decode(const int32_t* tokens, int T, int start_pos,
   bool supergraph_ran = false;
   bool supergraph_head_done = false;
   if (!no_supergraph && T == 1 && !opts_.enable_profile && opts_.enable_cmd_graphs &&
-      (start_pos + 1) <= Config::INDEX_TOPK && !weights_.layer(0).wo_b.is_compressed() &&
-      cache_.is_quiescent()) {
+      !weights_.layer(0).wo_b.is_compressed() && cache_.is_quiescent()) {
     const bool sg_with_head = (!use_stochastic && head_screen_ready_);
     const int sg_mode_env = []() {
       const char* e = std::getenv("DSV41_SUPERGRAPH_MODE");
       return (e && (std::string(e) == "40" || std::string(e) == "8")) ? 1 : 0;
     }();
     if (sg_mode_env != 0 || ewma_miss_rate_ < 0.12f) {
-      supergraph_head_done = run_supergraph_t1(start_pos, out_next_tokens, sg_with_head);
-      supergraph_ran = true;
+      if ((start_pos + 1) <= Config::INDEX_TOPK) {
+        supergraph_head_done = run_supergraph_t1(start_pos, out_next_tokens, sg_with_head);
+        supergraph_ran = true;
+      } else if ((start_pos + 1) > 2 * Config::INDEX_TOPK &&
+                 (sg_mode_env != 0 || (npu_layers_seen_ >= 40 && ewma_miss_rate_ < 0.01f))) {
+        supergraph_head_done = run_supergraph_long_t1(start_pos, out_next_tokens, sg_with_head);
+        supergraph_ran = true;
+      }
     }
   }
   if (!supergraph_ran) {

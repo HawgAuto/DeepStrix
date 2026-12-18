@@ -2,6 +2,7 @@
 #include "dsv41_config.hpp"
 #include "safetensors.hpp"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -120,6 +121,16 @@ class ExpertCache {
       bool is_prefill = false,
       const std::vector<uint8_t>* demote_new = nullptr);
 
+  // Wave 53B: Zero-alloc O(1) hot-path request with fused prev-layer unpin (1 mutex lock/layer, 0 mallocs!)
+  void request_layer_into(
+      int layer,
+      const int* expert_ids, int n_experts,
+      const int* credit_experts, int n_credits,
+      bool is_prefill,
+      const uint8_t* demote_new,
+      std::vector<ExpertRequestResult>& out,
+      std::vector<ExpertRequestResult>* unpin_prev = nullptr);
+
   void prefetch_layer(int next_layer, const std::vector<int>& expert_ids);
   void prefetch_background(const std::vector<int>& expert_ids);
 
@@ -231,6 +242,23 @@ class ExpertCache {
   };
 
   static constexpr size_t kMaxPiece = 2ULL << 20; // 2 MiB
+  static constexpr int kMaxExperts = Config::TOTAL_ROUTED_EXPERTS + Config::TOTAL_DRAFT_EXPERTS;
+
+  inline int find_slot_locked(int eid) const {
+    return (eid >= 0 && eid < kMaxExperts) ? expert_to_slot_[eid] : -1;
+  }
+  inline void set_slot_locked(int eid, int sid) {
+    if (eid >= 0 && eid < kMaxExperts) {
+      expert_to_slot_[eid] = sid;
+      expert_resident_[eid].store(sid >= 0 ? 1u : 0u, std::memory_order_release);
+    }
+  }
+  inline void clear_slot_if_match_locked(int eid, int sid) {
+    if (eid >= 0 && eid < kMaxExperts && expert_to_slot_[eid] == sid) {
+      expert_to_slot_[eid] = -1;
+      expert_resident_[eid].store(0u, std::memory_order_release);
+    }
+  }
 
   void build_pieces_locked(int slot_id, int expert_id, int layer, uint8_t prio,
                            const std::shared_ptr<Job>& job);
@@ -264,10 +292,11 @@ class ExpertCache {
   std::vector<int> packed_fds_;
   std::vector<Slot> slots_;
   std::unique_ptr<std::atomic<uint8_t>[]> slot_ready_flags_; // Wave 43B: lock-free bit0=gu_ready, bit1=all_ready!
-  std::unordered_map<int, int> expert_to_slot_;
+  std::array<int32_t, kMaxExperts> expert_to_slot_{};        // Wave 53B: 61 KiB L2-resident O(1) slot table!
+  std::array<std::atomic<uint8_t>, kMaxExperts> expert_resident_{}; // Wave 53B: 15 KiB lock-free L1 residency map!
   std::vector<int> free_list_;
   std::vector<int> free_list_raw_;
-  std::unordered_map<int, std::vector<int>> layer_preds_;
+  std::array<std::vector<int>, Config::NUM_LAYERS> layer_preds_;
 
   mutable std::mutex mu_;
   std::condition_variable cv_io_;
