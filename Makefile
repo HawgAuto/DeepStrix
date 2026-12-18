@@ -34,11 +34,7 @@ FULLBOX_SRCS := \
 
 HSACOS := $(BUILD)/fp8.hsaco $(BUILD)/ops.hsaco $(BUILD)/mxfp4.hsaco
 XDNA_ROUTER := $(BUILD)/xdna/i8_dec8_2048x5120.xdna
-XDNA_PREFILL := \
-	$(BUILD)/xdna/i8_pf512_128_5120x8192.xdna \
-	$(BUILD)/xdna/i8_pf512_128_32768x1280.xdna \
-	$(BUILD)/xdna/i8_pf512_128_5120x5120.xdna \
-	$(BUILD)/xdna/i8_pf512_128_5120x2304.xdna
+XDNA_PREFILL_BFP16 := $(BUILD)/xdna/deepstrix_prefill_8col.xdna
 
 .PHONY: all hsaco xdna xdna-all xdna-optional audit check-ldd clean
 
@@ -51,15 +47,15 @@ $(BUILD)/xdna:
 	mkdir -p $(BUILD)/xdna
 
 $(BUILD)/fp8.hsaco: src/dsv41_kernels_fp8.hip | $(BUILD)
-	TMPDIR=/tmp $(HIPCC) $(GENCO_FLAGS) $< -o $(BUILD)/fp8.co
+	$(HIPCC) $(GENCO_FLAGS) $< -o $(BUILD)/fp8.co
 	$(BUNDLER) -type=o -targets=hipv4-amdgcn-amd-amdhsa--$(GPU_ARCH) -input=$(BUILD)/fp8.co -output=$@ -unbundle
 
 $(BUILD)/ops.hsaco: src/dsv41_kernels_ops.hip | $(BUILD)
-	TMPDIR=/tmp $(HIPCC) $(GENCO_FLAGS) $< -o $(BUILD)/ops.co
+	$(HIPCC) $(GENCO_FLAGS) $< -o $(BUILD)/ops.co
 	$(BUNDLER) -type=o -targets=hipv4-amdgcn-amd-amdhsa--$(GPU_ARCH) -input=$(BUILD)/ops.co -output=$@ -unbundle
 
 $(BUILD)/mxfp4.hsaco: src/dsv41_kernels_mxfp4.hip | $(BUILD)
-	TMPDIR=/tmp $(HIPCC) $(GENCO_FLAGS) $< -o $(BUILD)/mxfp4.co
+	$(HIPCC) $(GENCO_FLAGS) $< -o $(BUILD)/mxfp4.co
 	$(BUNDLER) -type=o -targets=hipv4-amdgcn-amd-amdhsa--$(GPU_ARCH) -input=$(BUILD)/mxfp4.co -output=$@ -unbundle
 
 $(BUILD)/xdna/%.xdna: kernels/xdna/%.loom | $(BUILD)/xdna
@@ -67,15 +63,18 @@ $(BUILD)/xdna/%.xdna: kernels/xdna/%.loom | $(BUILD)/xdna
 
 hsaco: $(HSACOS)
 
-xdna: $(XDNA_ROUTER)
+$(BUILD)/xdna/deepstrix_prefill_8col.xdna: tools/gen_bfp16_prefill_32t.py | $(BUILD)/xdna
+	LOOM_COMPILE=$(LOOM_COMPILE) $(PYTHON) $< --bench all --out $(BUILD)/xdna/deepstrix_prefill_8col
 
-xdna-all: $(XDNA_ROUTER) $(XDNA_PREFILL)
+xdna: $(XDNA_ROUTER) $(XDNA_PREFILL_BFP16)
+
+xdna-all: $(XDNA_ROUTER) $(XDNA_PREFILL_BFP16)
 
 xdna-optional:
 	@if [ -x "$(LOOM_COMPILE)" ]; then \
-		$(MAKE) --no-print-directory $(XDNA_ROUTER); \
+		$(MAKE) --no-print-directory $(XDNA_ROUTER) $(XDNA_PREFILL_BFP16); \
 	else \
-		echo "WARNING: loom-compile not found ($(LOOM_COMPILE)); skipping $(XDNA_ROUTER) (XDNA 2 NPU router lookahead will be inactive until 'make xdna' is run)."; \
+		echo "WARNING: loom-compile not found ($(LOOM_COMPILE)); skipping XDNA 2 .xdna targets (run 'make xdna' once loom-compile is installed)."; \
 	fi
 
 $(BUILD)/dsv41-fullbox: $(FULLBOX_SRCS) | $(BUILD)
@@ -88,8 +87,8 @@ audit: $(HSACOS)
 	@for f in $(HSACOS); do \
 		echo "=== ISA Audit: $$f ==="; \
 		OUT=$$($(PYTHON) audit_isa.py $$f); \
-		echo "$$OUT" | grep -E "AUDIT_SUMMARY|FAIL" || true; \
-		echo "$$OUT" | grep -q "w64=0 spills=0 scratch_ops=0 v_div_ops=0" || { echo "ISA AUDIT FAILED on $$f"; exit 1; }; \
+		echo "$$OUT" | grep -E "AUDIT_SUMMARY|BAD_|FAIL" || true; \
+		echo "$$OUT" | grep -q "w64=0 spills=0 priv=0 scratch_ops=0 v_div_ops=0" || { echo "ISA AUDIT FAILED on $$f"; exit 1; }; \
 	done
 
 check-ldd: $(BUILD)/dsv41-fullbox

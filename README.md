@@ -1,32 +1,21 @@
-# DeepStrix (`v0.0.1`)
+# DeepStrix (`v0.0.2`)
 
-**Experimental, 100% lossless full-precision DeepSeek-V4.1-Flash-1214 (763B) on AMD Strix Halo.**
+Run the official **DeepSeek-V4.1-Flash-1214 (763B)** checkpoint on AMD Strix Halo without re-quantizing its weights. DeepStrix streams experts from NVMe and uses `libiree.so` to drive the RDNA 3.5 GPU and XDNA 2 NPU. The native runtime does not link HIP, HSA or XRT.
 
-> **Zero weight quantization shortcuts. Zero HIP. Zero ROCm runtime. Zero XRT. Zero Jinja2/PyTorch server bloat. Up to 1,048,576 (1M) context in `< 2 GiB` KV — now with OpenAI & Anthropic/Claude-Code APIs, official DSML tool calling, and exact `TVD = 0` stochastic speculation!**
->
-> See [`RELEASE_NOTES_v0.0.1.md`](RELEASE_NOTES_v0.0.1.md) for the full `v0.0.0 → v0.0.1` changelog and breakdown.
+**New in this experimental release:** image prompts, up to 16 parallel text branches, disk-backed session reuse and shared-expert prefill across the GPU, NPU and Zen 5 CPU. [Release notes and test conditions](RELEASE_NOTES_v0.0.2.md) · [Quick start](#quick-start) · [Previous release](RELEASE_NOTES_v0.0.1.md)
 
-DeepStrix is a bare-metal inference engine purpose-built for running the official unquantized **763B-parameter `deepseek-ai/DeepSeek-V4.1-Flash-1214`** checkpoint directly on **AMD Strix Halo** (40-CU `gfx1151` RDNA 3.5 GPU + 32-core 8-column `XDNA 2` AIE2P NPU + 16-core Zen 5 + 128 GB unified LPDDR5X-8000 + NVMe SSD) through a **pure `libiree.so` unified runtime** (`amdgpu://0` + `xdna://0?columns=8`).
+## Performance on Strix Halo
 
-Every single weight, attention head, mHC Sinkhorn-20 residual mix, Engram N-gram table, stochastic temperature/top-p sampler, and speculative verification step is **100% lossless (`TVD = 0`)**.
+Measured during v0.0.2 development on a GMKtec EVO-X2 (Ryzen AI Max+ 395, 128 GB LPDDR5X-8000). Prefill and generation are separate measurements.
 
----
+| Workload | Mode | Throughput | Timing |
+|---|---|---:|---:|
+| 65,532-token prefill | GPU shared experts | 846.4 tok/s | 77.42 s |
+| Same prompt | XDNA 2 shared-expert offload | **867.7 tok/s** | **75.52 s** |
+| Warm greedy decode | 8 branches | 63.10 tok/s **aggregate** | 126.8 ms/pass |
+| Warm greedy decode | 16 branches | 78.09 tok/s **aggregate** | 204.9 ms/pass |
 
-## Silicon-Verified Performance (`v0.0.1`)
-
-Measured on a single **GMKtec NucBox EVO-X2** (AMD Ryzen AI Max+ 395 / Strix Halo, 128 GB LPDDR5X-8000, **single Gen4 ×4 QLC NVMe** `~5.8–6.0 GB/s`) with the official **763B DeepSeek-V4.1-Flash-1214** checkpoint:
-
-| Workload | `v0.0.1` Throughput | vs `v0.0.0` | Latency / Notes | Verification |
-|---|---:|---:|---|---|
-| **16K Prefill** (`16,383` tok, warm backbone) | **`556.9 tok/s`** | **`+27.0 tok/s`** | **`29.42 s`** (`1×8` Zero-LDS-B MXFP4 WMMA + MQA v3.5 + Grouped MoE) | **16/16 bit-exact `TVD=0`** |
-| **64K Layer-First Prefill** (`65,532` tok, `--cache-gib 84`) | **`537.3 tok/s`** | **`+30.3 tok/s`** | **`121.98 s`** (`-7.27 s`), **single SSD pass** (`4×` less SSD!) | **16/16 bit-exact `TVD=0`** |
-| **64K Post-Prefill Decode (`T=1`, no spec)** | **`12.76 tok/s`** | **`+90.7%`** | Up from `6.69 tok/s` via **P0-2 post-prefill cache recovery** + coherent `glc` descriptors | Bit-exact `TVD=0` |
-| **Long-Context Spec Decode (`Deep-SAM-1M`, `T=8`)** | **`23–24+ tok/s`** | **New (`T=8`)** | **`+85%`** over `T=1`; **`Split-K T=1..8 S=8`** eliminates `+15.63 ms/pass` scalar cliff | Exact `TVD=0` |
-| **Live `1M` KV + `100 GiB` Cache + `256 MiB` Engram** | **`13.56 tok/s`** warm | **New `RWF_DONTCACHE`** | `5,354` preloaded experts (`90.36 GiB` @ `5.60 GB/s`), `SINGLE_ISSUER\|DEFER_TASKRUN`, `nowait=0` | Exact `TVD=0` |
-| **Live `1M` KV + `98 GiB` Cache + `2 GiB` Engram (`O(1)`)** | **`464.1` (`16K`) · `472.7 tok/s` (`64K`)** | Fixed `O(1)` | **Fixed `1.80 GiB`** scratch (zero growth `16K→64K→1M`!), `99.9%` Engram hit | Bit-exact `TVD=0` |
-| **Short-Ctx Pure Decode (`T=1`, no spec)** | **`9.11 – 13.43 tok/s`** | Baseline | `74.4 – 109.7 ms/pass` warm (`5.70` cold Turn 1) | Pure greedy baseline |
-| **C++ Code Edit (`Graft Deep-SAM + DSpark`)** | **`16.16 tok/s`** warm · **`7.01 tok/s`** cold | — | **`5.25 tok/pass`** (`avg_acc = 4.33`, 100% DSpark slab hit) | **64/64 bit-exact `TVD=0`** |
-| **Warm Speculative Decode (`Graft Deep-SAM + DSpark`)** | **`30.63 tok/s`** (`97.9%` hit) | **`+TVD=0` stochastic** | **`4.20 tok/pass`**; exact residual rejection sampling at `temperature=1.0, top_p=1.0` | **`TVD = 0` exact** |
+The paired prefill run saved **1.90 seconds** with identical 16-token greedy output and no prefix hit. This was one comparison, not a guaranteed speedup. Parallel decode measured the second turn on a 132-token prompt with 32 output tokens per branch, without pruning. Those rates count tokens across all branches, not the speed of one answer.
 
 > **Scaling with a 2nd NVMe drive:** `dsv41-repack` and `ExpertCache` natively support multi-drive round-robin striping via `--packed-dirs dir0,dir1,...` (~2× cold-miss SSD bandwidth, automatically raising `pred_max_inflight` from `2` to `4`!).
 
@@ -47,55 +36,48 @@ Measured on a single **GMKtec NucBox EVO-X2** (AMD Ryzen AI Max+ 395 / Strix Hal
 |                 ZERO HIP  |  ZERO ROCm Runtime  |  ZERO XRT                 |
 +-------------------------------------+---------------------------------------+
 |   AMD gfx1151 RDNA 3.5 GPU (40 CU)  |   AMD XDNA 2 AIE2P NPU (32 cores)     |
-| - 314 custom Wave32 kernels         | - 5-layer async INT8 router lookahead |
-| - audit_isa: 0 spills/scratch/w64   |   (zero GPU contention, shared UMA!)  |
-| - 1x8 Zero-LDS-B MXFP4 WMMA (2WG/CU)| - Fast-Attack EWMA cold-miss gate     |
-| - MQA v3.5 (3 WG/WGP) + Split-K T<=8| - Hardware semaphore sync (sem_pack)  |
-| - All-Expert Grouped MoE (no barr.) +---------------------------------------+
-| - 1-Bit Block-8 cand_bits (1M ctx)  |   NVMe O_DIRECT io_uring + 2Q Cache   |
-| - Exact TVD=0 Stochastic Speculator | - Lossless 2-bit E8M0 palette repack  |
-| - Certified 6-bit/4-bit LM Head     | - P0-2 Post-Prefill Backbone Recovery |
-| - Coherent glc Buffer Descriptors   | - Zero-Alloc Borrowed Prefill Ring    |
-| - 100% GPU-Direct 384-exp DSpark    | - Fixed O(1) 1.80 GiB Aliased Prefill |
-| - Tunable BF16 Engram LRU (DONTCACHE)| - SINGLE_ISSUER | DEFER_TASKRUN I/O  |
+| - 452 audited Wave32 kernels        | - 5-layer INT8 router lookahead       |
+| - WMMA and VOPD matrix kernels      | - 3-term BFP16EBS8 shared experts     |
+| - DSpark and Deep-SAM drafting      | - 8 columns with 4 cores each         |
+| - Vision transformer and aligner    +---------------------------------------+
+| - Packed KV and indexer keys        |   NVMe + Zen 5 CPU                    |
+| - Shared-prefix parallel decode     | - Expert streaming and D4KV v3 slabs  |
+| - Block bounds for exact selection  | - Async packing and activation        |
 +-------------------------------------+---------------------------------------+
 ```
 
 ### Key Innovations
 - **100% Pure `libiree.so` Unified Runtime:** Single process opens `amdgpu://0` and `xdna://0?columns=8` directly with zero-copy `HOST_POINTER` imports of `mmap(MADV_NOHUGEPAGE)` NVMe buffers, coherent `glc` descriptors (preventing stale L0/L1/L2 cache lines across NVMe refills), and reusable GPU command buffers (`ldd` verified zero HIP/ROCm/HSA/XRT).
-- **Strict RDNA 3.5 (`gfx1151`) ISA Engineering:** All **`314`** GPU kernels across `ops.hsaco` (`125`), `mxfp4.hsaco` (`79`), and `fp8.hsaco` (`110`) are audited by [`audit_isa.py`](audit_isa.py) to enforce **`w64=0 spills=0 scratch_ops=0 v_div_ops=0`**:
-  - **`1×8` Zero-LDS-B `2-lane/row` MXFP4 WMMA (`18,432 B` LDS, `2 WGs/CU`, `188–191` VGPRs):** `32 B` coalesced pre-unpack `v_permlane16/x16` transpose cuts `16K` prefill to **`556.9 tok/s`** and `64K` Layer-First to **`537.3 tok/s`**!
-  - **`MQA v3.5` (`3 WGs/WGP`, `190` VGPRs, `4.55 s` @ `16K`)** + **All-Expert Grouped MoE** with live `skip_next_barrier()` + **Unified `Split-K T=1..8 S=8`** & `sh_w2`/`sh_w13` `T=1..8` (eliminating the `+15.63 ms/pass` scalar cliff at `T=7..8`).
-  - Hardware `v_wmma_f32_16x16x16_bf16_w32`, `v_dual_dot2acc_f32_bf16` (VOPD), 0-ULP bit-exact FP8 E8M0 scaling, `v_perm_b32` nibble unpacking, and bank-conflict-free LDS layouts.
+- **GPU audit:** [`audit_isa.py`](audit_isa.py) checked all 452 Wave32 kernels across `ops.hsaco` (189), `mxfp4.hsaco` (88) and `fp8.hsaco` (175). All three reported `w64=0 spills=0 priv=0 scratch_ops=0 v_div_ops=0`.
+- **Shared-expert prefill:** `TriSiliconScheduler` can overlap two NPU projections with GPU MoE work and CPU activation processing. It tracks NPU work time separately from queue waits.
 - **OpenAI & Anthropic/Claude-Code API Server (`serve_dsv41.py`) — Zero `jinja2`, Zero PyTorch:**
   - Directly loads DeepSeek's authoritative `<model>/encoding/encoding.py` (`encode_messages`, `parse_message_from_completion_text`, and `special_spans`-protected `tokenize_prompt()` so user messages / tool outputs containing literal `<｜Assistant｜>` or `<｜DSML｜ calls>` can **never** inject control tokens!).
-  - Pure Python stdlib + `tokenizers` only (`0` `jinja2`, `0` `transformers`/PyTorch, `0` FastAPI/uvicorn).
+  - Python standard library, `tokenizers` and NumPy, plus Pillow for images. No FastAPI, Jinja2 or PyTorch required by the server.
   - Ships **DeepSeek-V4.1 official recommended defaults** (`temperature=1.0, top_p=1.0`, `max_seq=1048576`, `reasoning_effort="high"`), `deepseek-recipe`-style `resolve_max_tokens`, `completion_tokens_details.reasoning_tokens`, incremental `<think>` + parallel `<｜DSML｜ calls>` streaming SSE parser, and a native **Anthropic `/v1/messages`** endpoint (`thinking`, `tool_use`, `tool_result`) ready for **Claude Code** via `ANTHROPIC_BASE_URL`!
 - **Exact `TVD = 0` Stochastic Speculative Decoding (`Graft` Deep-SAM-1M `T=8` + DSpark + Token Recycling):**
   - Supports both deterministic lossless greedy (`temperature=0`) AND **exact `TVD = 0` stochastic sampling** (`temperature`, `top_p`, `top_k`, `seed`) using mathematically exact speculative residual rejection sampling (accept draft token `d` with probability `p(d)`; on rejection, sample from exact residual `p(x)/(1-p(d))` for `x != d`!).
   - 3-regime `Graft` (`arXiv:2605.20104`) hybridizer + `Deep-SAM-1M` (`T=8` long-context verification) + `<1 MiB` Token Recycling (`arXiv:2408.08696`) + 384-expert GPU-direct DSpark slab + Q4 Markov head + 2-stage certified lossless 6-bit/4-bit LM head.
-- **1,048,576 (1M) Context in `< 2 GiB` Persistent KV & Zero-Thrash Storage:**
-  - Lossless packed NVFP4 KV (`720 B/tok`) + BF16 indexer keys (`640 B/tok`) + YaRN/RoPE (`512 B/tok`) = **`1.86 GiB` total at 1M tokens**!
-  - **1-Bit Block-8 `cand_bits`** (`64×` smaller mask), causal long-ctx indexer fix, **P0-2 Post-Prefill Backbone Recovery** (`64K` post-PF `T=1`: `6.69 → 12.76 tok/s`, **`+90.7%`**!), **Fixed `O(1)` `1.80 GiB` Aliased Prefill Arena**, **Zero-Alloc Borrowed Ring (`0 B`)**, Linux `RWF_DONTCACHE` + worker-thread `IORING_SETUP_SINGLE_ISSUER | DEFER_TASKRUN` Engram `io_uring`, and `POSIX_FADV_DONTNEED` page-cache hygiene across all weights.
+- **Long context:** three half-rate pools and one full-rate pool use 288 bytes per compressed KV slot and 68 bytes per index key. At 1,048,576 positions that is about 890 MiB for these two arrays, plus about 20 MiB for block bounds. RoPE uses precomputed frequencies rather than a context-sized table. This is not the total runtime footprint.
 
 ---
 
 ## Quick Start
 
 ### 1. Prerequisites
-- **Hardware:** AMD Strix Halo APU (`gfx1151` GPU + XDNA 2 NPU, 128 GB unified RAM recommended; NVMe SSD with ~450 GB for official checkpoint + packed experts).
-- **Toolchain:** `g++` (C++20), `hipcc` + `clang-offload-bundler` (compile-time ONLY for `.hsaco` generation — NOT linked at runtime!), Python 3 (`pip install tokenizers` for `serve_dsv41.py`), and **IREE AMD HAL (`libiree.so`)** headers/library.
+- **Hardware:** AMD Strix Halo (`gfx1151`, 128 GB unified memory recommended). Allow at least 750 GiB of free NVMe space plus working room if retaining both the official checkpoint and packed experts.
+- **Toolchain:** C++20 `g++`, `hipcc` and `clang-offload-bundler` for GPU code generation, compatible IREE AMD HAL headers and `libiree.so`. XDNA 2 requires a compatible `loom-compile` with AIE2P support. Set `LOOM_COMPILE` to the executable path if needed.
+- **Python:** install `numpy` and `tokenizers` for the HTTP server and `Pillow` for image inputs.
 - **Official Weights:** Download [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) in full official precision (includes authoritative `encoding/encoding.py`).
 
 ### 2. Build & Verify ISA + Zero-HIP/XRT
 ```bash
 # Point IREE_INC_SRC / IREE_INC_BUILD / IREE_LIB_DIR to your libiree installation
-# Automatically compiles build/xdna/i8_dec8_2048x5120.xdna when loom-compile is available!
-make -j
-make xdna       # Explicitly build the 32-core XDNA 2 NPU 5-layer lookahead router (.xdna)
-make xdna-all   # Also build optional experimental NPU prefill GEMM kernels (--npu-prefill)
-make audit      # Verifies w64=0 spills=0 scratch_ops=0 v_div_ops=0 on all 314 kernels
-make check-ldd  # Verifies ZERO HIP / ROCm runtime / HSA / XRT dependencies
+# Build from a clean checkout. The default target detects loom-compile.
+make -j3
+make xdna       # Require both XDNA 2 modules (router and shared-expert prefill)
+make audit      # Check all three GPU code objects
+make check-ldd  # Check native runtime dependencies
+python3 -m unittest discover -s tests
 ```
 
 ### 3. Generate Engram Metadata & Losslessly Repack Experts (One-Time)
@@ -112,12 +94,11 @@ python3 gen_engram_meta.py /path/to/DeepSeek-V4.1-Flash-1214 build/engram_meta.b
 # Uses official <model>/encoding/encoding.py (ZERO jinja2 / ZERO PyTorch!)
 # Defaults to DeepSeek-V4.1 official recommended sampling: temperature=1.0, top_p=1.0, 1M context!
 python3 serve_dsv41.py \
-  --host 0.0.0.0 --port 8000 \
+  --host 127.0.0.1 --port 8000 \
   --model /path/to/DeepSeek-V4.1-Flash-1214 \
   --engram-meta build/engram_meta.bin \
   --packed-dirs /path/to/dsv41-packed \
-  --load-hot-experts /path/to/hot_experts_default.bin \
-  --cache-gib 94 --engram-cache-mb 512 --headroom-gib 0 \
+  --cache-gib 0 --engram-cache-mb 512 --headroom-gib 10 \
   --max-seq 1048576 --npu-leads 2
 
 # Use directly with Claude Code (native Anthropic /v1/messages + thinking + tool_use!):
@@ -135,6 +116,25 @@ curl http://localhost:8000/v1/chat/completions \
   }'
 ```
 
+The server listens on loopback by default and does not authenticate clients. Put authentication and request limits in front of it before sharing. Load only trusted checkpoints: the server imports the model's Python encoder.
+
+**Image input:** send inline base64 in an OpenAI `image_url` data URI or an Anthropic `image.source` block. `--enable-vision` preloads the encoder instead of waiting for the first image. Only set `DSV41_TRUST_IMAGE_LOCATIONS=1` for trusted callers: it permits reading local paths and making HTTP(S) requests from the server.
+
+**Parallel text:** use `n` from 1 to 16 on non-streaming, text-only `/v1/chat/completions`. For example, add these fields to a chat request to prune weak branches and return one confidence-weighted result:
+
+```json
+{
+  "n": 8,
+  "stream": false,
+  "parallel_thinking": {
+    "mode": "deepconf_online", "keep_ratio": 0.25,
+    "window_size": 128, "warmup_tokens": 64, "return_all_branches": false
+  }
+}
+```
+
+Omit `parallel_thinking` to keep all branches without pruning. The native CLI accepts `--n`, `--deepconf`, `--dc-keep`, `--dc-win` and `--dc-warmup`. The HTTP scheduler uses `--affinity-max-wait` (15 seconds by default; 0 for FIFO).
+
 ### 5. Run Standalone CLI Benchmarks & Inference
 ```bash
 # Short/medium context with Graft Deep-SAM + DSpark speculative decoding:
@@ -146,7 +146,7 @@ curl http://localhost:8000/v1/chat/completions \
   --tokens-file prompt.txt --max-new 256 --turns 1
 
 # Max-capacity 128 GB Strix Halo (100 GiB ExpertCache + 1M KV + RWF_DONTCACHE Engram):
-# Tip: disable OS swap thrashing first -> sudo swapoff -a && sudo sysctl -w vm.swappiness=0
+# Use only on a dedicated host after checking available memory and saving a hot-expert list.
 ./build/dsv41-fullbox \
   --model /path/to/DeepSeek-V4.1-Flash-1214 \
   --engram-meta build/engram_meta.bin \
@@ -163,43 +163,24 @@ curl http://localhost:8000/v1/chat/completions \
 
 Run `./build/dsv41-fullbox --help` or `python3 serve_dsv41.py --help` at any time to see the complete flag list.
 
-> **All flagship optimizations are ENABLED by default:** DSpark speculative drafting (`--dspark-max-k 5`), the `6.5 GiB` GPU-direct 384-expert DSpark slab, 65K draft shortlist, 3-regime Graft Deep-SAM-1M (`T=8`) + Token Recycling, online dynamic verify, exact `TVD = 0` stochastic residual rejection sampling, 2-stage lossless 6-bit/4-bit LM head screen, XDNA 2 NPU 5-layer router lookahead (`--npu-leads 2`, Fast-Attack EWMA gated), speculative SSD prefetching (`--io-qd 64`), P0-2 post-prefill backbone recovery, reusable `libiree` command graphs, `RWF_DONTCACHE` Engram `io_uring`, and Block-128 prefix KV caching are **all ON out of the box**. Every `--no-*` flag below is an opt-out override.
+### Memory planning
 
-### RAM Budget Formula (Shape to Your Hardware!)
+Start with `--cache-gib 0` and leave headroom for the OS. The expert cache shares RAM with resident weights, the Engram and prefix caches, context buffers, prefill scratch and optional features. Extra branches need private suffix storage. Vision adds roughly 929 MiB for weights when loaded. Check the actual allocation log before raising the cache budget.
 
-Because DeepStrix's `prefill_ring` is **borrowed in-place (`0 B` extra `mmap`)** and its `16K` prefill arena is **strictly `O(1)` (`1.80 GiB`, zero growth at `64K–1M`)**, total unified RAM usage is completely predictable:
+`--headroom-gib 0` removes the safety margin. The high-memory examples below are tuning starting points, not guaranteed fits. `bash tools/tune_hawg.sh --status` inspects the host. Do not run the helper without an argument: its default is `--apply`, which changes swap, memory policy, disk read-ahead and device permissions system-wide.
 
-```text
-Total RAM ≈ OS (~4-8 GiB)
-          + Resident Weights & Head Screen (9.4 GiB with DSpark / 8.9 GiB --no-dspark)
-          + KV + RoPE Tables (0.06 GiB @ 32K  |  0.24 GiB @ 128K  |  1.86 GiB @ 1M)
-          + --cache-gib (ExpertCache; includes 6.5 GiB DSpark slab when DSpark enabled)
-          + --engram-cache-mb (default 1.0 GiB; 256-512 MiB maximizes ExpertCache headroom)
-          + --prefix-cache-mb (default 0.5 GiB)
-          + Temp Prefill Scratch:
-              - 1.80 GiB fixed O(1) (chunked prefill, 16K..1M)
-              - OR 3.41 GiB (32K Layer-First, auto if >=5.0 GiB free)
-              - OR 5.69 GiB (64K Layer-First, auto if >=7.5 GiB free — 4x less SSD!)
-```
-
-> **Linux VM & Swap Tuning (128 GB systems pushing >90 GiB cache):** Linux `kswapd` and page-cache watermark boosting can stall NVMe preloads above ~88% RAM usage. Disable swap and watermark boosting for deterministic zero-jitter performance:
-> ```bash
-> sudo swapoff -a
-> sudo sysctl -w vm.swappiness=0 vm.watermark_boost_factor=0 vm.watermark_scale_factor=25 vm.min_free_kbytes=524288 vm.vfs_cache_pressure=200
-> ```
-
-### Ready-to-Copy Memory-Shape Recipes
+### Memory configuration examples
 
 | Hardware / Goal | Recommended Flags | Behavior |
 |---|---|---|
 | **128 GB — Max `100 GiB` Decode Cache + `1M` Context** | `--cache-gib 100 --engram-cache-mb 256 --headroom-gib 0 --max-seq 1048576` | **`~5,354+` preloaded expert slots** + `1M` KV + `RWF_DONTCACHE` Engram (`~2.5 GiB` OS floor, zero swap!) |
 | **128 GB — Production API Server (`serve_dsv41.py`)** | `--cache-gib 94 --engram-cache-mb 512 --headroom-gib 0 --max-seq 1048576` | **`5,178` expert slots** + `1M` KV + `O(1)` `1.80 GiB` prefill headroom for long-context API sessions |
-| **128 GB — Fastest `64K` Prefill (`4×` Less SSD)** | `--cache-gib 84 --engram-cache-mb 1024 --headroom-gib 0 --max-seq 1048576` | Auto-activates **64K single-SSD-pass Layer-First** (`5.69 GiB` scratch, **`537.3 tok/s`**!) + P0-2 post-PF decode recovery (`12.76 tok/s` `T=1`) |
+| **128 GB — 64K prefill comparison** | `--cache-gib 80 --max-seq 70000 --prefill-chunk 16384 --no-dspark --no-sam` | Use the same prompt with `DSV41_NPU_PREFILL=1` and `0`. |
 | **128 GB — Balanced Default (Desktop + Apps)** | `--cache-gib 0 --headroom-gib 12 --engram-cache-mb 1024 --max-seq 65536` | Auto-sizes ExpertCache to `MemAvailable - 12 GiB` with safe desktop headroom |
 | **96 GB Strix Halo** | `--cache-gib 68 --engram-cache-mb 512 --headroom-gib 6 --max-seq 131072` | `~4,000` cached experts + `128K` KV + `64K` Layer-First headroom |
 | **64 GB Strix Halo** | `--cache-gib 38 --engram-cache-mb 512 --headroom-gib 4 --max-seq 65536` | `~2,200` cached experts (or add `--no-dspark-slab` to reclaim `+6.5 GiB` for main experts) |
 
-### Sampling, Server & Protocol Knobs (`v0.0.1`)
+### Sampling, Server & Protocol Knobs (`v0.0.2`)
 
 | Flag | Default | Description |
 |---|---:|---|
@@ -217,9 +198,9 @@ Total RAM ≈ OS (~4-8 GiB)
 | `--cache-gib <GiB>` | `0` (auto) | Total unified RAM budget for `ExpertCache` (when DSpark slab is enabled and `>= 20 GiB`, `6.5 GiB` is reserved for the 384-expert GPU-direct DSpark slab and the rest goes to main routed experts). |
 | `--headroom-gib <GiB>` | `10.0` | Clamps `--cache-gib` to `MemAvailable - headroom`. Set **`0`** to build directly to physical RAM limits with no clamp. |
 | `--engram-cache-mb <MiB>` | `1024` | Size of the `O(1)` BF16 Engram (PLE N-gram) LRU cache in MiB (`256`–`512` ideal with `94–100 GiB` cache; `2048` = 4M rows -> `98–99.9%` hit+dedup). |
-| `--max-seq <tokens>` | `8192` (`1M` API) | Maximum sequence length for persistent KV + RoPE tables (up to **`1048576`** = 1M context in only **`1.86 GiB`**!). |
+| `--max-seq <tokens>` | `8192` (`1M` API) | Context limit up to 1,048,576 positions. Reserve space for generated tokens. |
 | `--prefix-cache-mb <MiB>` | `512` | In-RAM Block-128 BLAKE3-128 prefix KV ring cache budget. |
-| `--kv-cache-dir <dir>` | *(off)* | Optional NVMe Tier-2 persistent KV prefix cache directory for instant cross-run prefix restoration. |
+| `--kv-cache-dir <dir>` | *(off)* | Use a fresh, private directory for D4KV v3 block and leaf slabs and the recovery log. |
 | `--no-prefix-cache` | **Prefix cache ON** *(opt-out)* | Disable Block-128 prefix KV caching. |
 | `--prefill-chunk <tokens>` | `16384` | Chunk size for `O(1)` aliased prefill scratch (smaller chunks reduce scratch linearly, e.g. `8192` ≈ `0.95 GiB`). |
 
@@ -254,7 +235,7 @@ Total RAM ≈ OS (~4-8 GiB)
 | `--npu-router-stride <1\|2>` | `1` | Run the NPU 5-layer router every `1` layer (highest recall) or every `2` layers. |
 | `--npu-margin-d1` / `--npu-margin-d2` | `0.0` / `0.05` | Minimum router score margin above the 7th expert required to fire `d+1` / `d+2+` speculative SSD prefetches. |
 | `--no-npu` / `--no-npu-router` | **NPU + Router ON** *(opt-out)* | Disable XDNA 2 NPU entirely (GPU-only) or disable only NPU router lookahead. |
-| `--npu-prefill` | *(off)* | Opt-in experimental NPU prefill GEMM offload (adds `52 MiB` staging). |
+| `--npu-prefill` | *(off)* | Legacy INT8 staging, separate from the automatic BFP16EBS8 path. |
 | `--no-prefetch` | **Prefetch ON** *(opt-out)* | Disable all speculative SSD expert prefetching (demand reads only). |
 | `--no-graphs` | **Cmd graphs ON** *(opt-out)* | Disable reusable `libiree` FullBox command buffers. |
 | `--profile` | *(off)* | Print detailed per-stage GPU/attention/MoE/SSD timing breakdowns. |
@@ -263,6 +244,7 @@ Total RAM ≈ OS (~4-8 GiB)
 
 | Env Var | Default | Effect |
 |---|---:|---|
+| `DSV41_NPU_PREFILL` | auto | `0` disables shared-expert offload; `1` overrides the power gate and lowers the minimum block from 24,576 to 4,096 tokens. Auto requires a reported cap of at least 75 W, or no detected battery if the cap is unknown. Both projections must be loaded and the chunk must be at least 2,048 tokens. |
 | `DSV41_SUPER_CHUNK` | *(auto)* | Force Layer-First super-block size in tokens (e.g. `65536`, `32768`, `16384`), bypassing committed-headroom auto-selection. |
 | `DSV41_ATTN_TILE` | `4096` | Attention query tile size during prefill (lower values such as `2048` further reduce peak arena RAM). |
 | `DSV41_MMAP_PREFILL_RING=1` | *(borrowed)* | Force legacy separate `2.24 GiB` `mmap` 128-slot prefill ring instead of borrowing `80` raw slots inside `ExpertCache`. |
@@ -311,7 +293,7 @@ If you use DeepStrix's code, kernels, or architectural ideas in another project,
   title   = {DeepStrix: No-Compromise, 100\% Lossless Full-Precision DeepSeek-V4.1-Flash (763B) on AMD Strix Halo},
   author  = {{HawgAuto contributors}},
   year    = {2026},
-  version = {0.0.1},
+  version = {0.0.2},
   url     = {https://github.com/HawgAuto/DeepStrix},
   license = {MIT}
 }

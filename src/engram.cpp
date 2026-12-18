@@ -337,14 +337,27 @@ void EngramReader::shutdown() {
   ready_ = false;
 }
 
+int64_t EngramReader::compress_token(int32_t tid) const {
+  if (tid == Config::IMAGE_TOKEN_ID) return -1;
+  return (tid >= 0 && tid < static_cast<int32_t>(token_map_.size()))
+             ? static_cast<int64_t>(token_map_[tid])
+             : static_cast<int64_t>(pad_id_);
+}
+
+std::array<int64_t, 4> EngramReader::current_tail4() const {
+  std::array<int64_t, 4> out{-1, -1, -1, -1};
+  const int sz = static_cast<int>(history_.size());
+  for (int s = 0; s < 4; ++s) {
+    int idx = sz - 1 - s;
+    out[s] = (idx >= 0) ? history_[static_cast<size_t>(idx)] : -1;
+  }
+  return out;
+}
+
 void EngramReader::push_tokens(const int32_t* tokens, int n) {
   if (!ready_) return;
   for (int i = 0; i < n; ++i) {
-    int32_t tid = tokens[i];
-    int32_t cid = (tid >= 0 && tid < static_cast<int32_t>(token_map_.size()))
-                      ? token_map_[tid]
-                      : pad_id_;
-    history_.push_back(cid);
+    history_.push_back(compress_token(tokens[i]));
   }
 }
 
@@ -357,12 +370,21 @@ void EngramReader::read_layer_rows(int li, int n, int hist_len) {
   row_ids_buf_.resize(total);
   const auto& tb = tables_[li];
 
-  // 1. Compute all row indices
+  // 1. Compute all row indices (lookback stops at start-of-seq OR any DEAD = -1 image token!)
   for (int j = 0; j < n; ++j) {
     int p = hist_len - n + j;
     uint64_t rolling = 0;
+    bool blocked = false;
     for (int shift = 0; shift < Config::ENGRAM_MAX_NGRAM; ++shift) {
-      int64_t tok = (p >= shift) ? snap_hist_[p - shift] : pad_id_;
+      int64_t raw = -1;
+      if (req_batch_mode_) {
+        raw = snap_batch_tails_[static_cast<size_t>(j)][static_cast<size_t>(shift)];
+        if (raw == -1) blocked = true;
+      } else {
+        raw = (p >= shift) ? snap_hist_[p - shift] : -1;
+        if (p < shift || raw == -1) blocked = true;
+      }
+      int64_t tok = blocked ? pad_id_ : raw;
       uint64_t prod = static_cast<uint64_t>(tok) * mult_[li][shift];
       rolling = (shift == 0) ? prod : (rolling ^ prod);
       if (shift == 0) continue;
@@ -589,6 +611,27 @@ void EngramReader::start_read_span_async(int end_hist_len, int n, int only_li) {
     req_n_ = n;
     req_hist_len_ = std::min(end_hist_len, static_cast<int>(snap_hist_.size()));
     req_only_li_ = only_li;
+    req_batch_mode_ = false;
+    req_gen_++;
+  }
+  cv_req_.notify_one();
+}
+
+void EngramReader::start_read_batch_tails_async(const std::array<int64_t, 4>* tails, int B) {
+  if (!ready_ || B <= 0) return;
+  {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_done_.wait(lk, [&]() { return done_gen_[1] == req_gen_; });
+    if (!worker_err_.empty()) {
+      std::string err = worker_err_;
+      worker_err_.clear();
+      throw std::runtime_error(err);
+    }
+    snap_batch_tails_.assign(tails, tails + B);
+    req_n_ = B;
+    req_hist_len_ = B;
+    req_only_li_ = -1;
+    req_batch_mode_ = true;
     req_gen_++;
   }
   cv_req_.notify_one();

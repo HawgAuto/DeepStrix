@@ -74,6 +74,23 @@ struct Config {
   static constexpr int DSPARK_N_EXPERTS = 128;
   static constexpr int DSPARK_TOP_K = 3;
 
+  // Wave 47: Native Lossless DeepSeek-V4.1 Vision Tower (deepseek_v41_vision + 3x3 aligner)
+  static constexpr int IMAGE_TOKEN_ID = 129264;
+  static constexpr int VISION_NUM_LAYERS = 32;
+  static constexpr int VISION_HIDDEN_SIZE = 1024;
+  static constexpr int VISION_NUM_HEADS = 16;
+  static constexpr int VISION_HEAD_DIM = VISION_HIDDEN_SIZE / VISION_NUM_HEADS; // 64
+  static constexpr int VISION_INTER_SIZE = 2816;
+  static constexpr int VISION_PATCH_SIZE = 14;
+  static constexpr int VISION_PATCH_DIM = 3 * VISION_PATCH_SIZE * VISION_PATCH_SIZE; // 588
+  static constexpr int VISION_PATCH_DIM_PAD = 640; // multiple of 64 for 128x128x64 BF16 WMMA!
+  static constexpr float VISION_ROPE_THETA = 10000.0f;
+  static constexpr float VISION_RMS_EPS = 1e-6f;
+  static constexpr int VISION_DOWNSAMPLE_RATIO = 3;
+  static constexpr int VISION_ALIGN_IN_DIM = VISION_HIDDEN_SIZE * VISION_DOWNSAMPLE_RATIO * VISION_DOWNSAMPLE_RATIO; // 9216
+  static constexpr int VISION_MAX_IMAGE_TOKENS = 1024;
+  static constexpr int VISION_MIN_PIXELS = 295936;
+
   static constexpr int TOTAL_ROUTED_EXPERTS = NUM_LAYERS * N_ROUTED_EXPERTS; // 15360
   static constexpr int TOTAL_DRAFT_EXPERTS = NUM_DRAFT_LAYERS * DSPARK_N_EXPERTS; // 384
 
@@ -114,6 +131,8 @@ struct Config {
 
   // Bit-exact NVFP4 packed global compressed KV slot: 256 B (512 x E2M1) + 32 B (32 x E4M3) = 288 B (3.56x smaller!)
   static constexpr size_t COMP_KV_SLOT_BYTES = (HEAD_DIM / 2) + (HEAD_DIM / 16); // 288 B
+  // Wave 51 (W6-L6): Bit-exact 68 B packed FP4 E2M1+E8M0 indexer K slot: 64 B (128 x E2M1) + 4 B (4 x E8M0) = 68 B (3.76x smaller, -470 MiB @ 1M!)
+  static constexpr size_t IDX_K_SLOT_BYTES = (INDEX_HEAD_DIM / 2) + (INDEX_HEAD_DIM / 32); // 68 B
 
   static constexpr int compress_ratio(int layer) {
     if (layer < 2 || layer >= 40) return 0;
@@ -138,6 +157,31 @@ struct Config {
     if (layer == 14) return 1;
     return -1;
   }
+
+  // Wave 59 (Brief #8 §2 / W8-L3): Best-of-N & Continuous Batching limits
+  static constexpr int MAX_BATCH_SEQS = 16;
+  static constexpr int MAX_BATCH_TOKS = 32;
 };
+
+// Wave 59A (Brief #8 §2 / Guardrail #W8L3-1): 64 B per-token metadata for compaction-invariant
+// per-branch DICE Philox-Gumbel sampling, ragged positions, & DeepConf confidence extraction!
+struct alignas(64) BatchTokMeta {
+  int32_t  seq_id = 0;       // Active sequence/branch slot in [0..MAX_BATCH_SEQS-1]
+  int32_t  pos = 0;          // Exact logical token position in sequence
+  int32_t  prefix_len = 0;   // Shared Hydragen prefix length P (multiple of 128, 0 if unsplit)
+  int32_t  comp_len_cr2 = 0; // Valid compressed KV slots for L2/L8/L14 (= pos >> 1)
+  int32_t  comp_len_cr1 = 0; // Valid uncompressed KV slots for L20    (= pos)
+  uint32_t branch_id = 0;    // Immutable branch/request stream ID (invariant under DeepConf compaction!)
+  uint32_t seed_lo = 0;      // Per-branch Philox key low 32b
+  uint32_t seed_hi = 0;      // Per-branch Philox key high 32b
+  float    inv_temp = 0.0f;  // 1.0f / temperature (0.0f => greedy argmax)
+  float    top_p = 1.0f;     // Nucleus threshold (1.0f => disabled)
+  int32_t  top_k = 0;        // Top-K threshold (0 => disabled)
+  uint32_t flags = 0;        // bit0=emit_deepconf_top20, bit1=is_draft_tok, bit2=cr2_emit_even_pair
+  int32_t  engram_slot = 0;  // Row offset in batch Engram staging buffer [0..T-1]
+  int32_t  dspark_step = 0;  // Draft step [0..4] if batched DSpark, else 0
+  uint32_t reserved[2] = {0u, 0u};
+};
+static_assert(sizeof(BatchTokMeta) == 64, "BatchTokMeta must be exact 64 B cacheline!");
 
 }  // namespace dsv41
