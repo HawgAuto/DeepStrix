@@ -46,7 +46,7 @@ static std::vector<int32_t> parse_ids_file(const std::string& path) {
 
 static void print_usage(const char* prog) {
   std::fprintf(stderr,
-      "DeepStrix (v0.0.0) — 100%% Lossless Full-Precision DeepSeek-V4.1-Flash-1214 (763B) on AMD Strix Halo\n"
+      "DeepStrix (v0.0.1) — 100%% Lossless Full-Precision DeepSeek-V4.1-Flash-1214 (763B) on AMD Strix Halo\n"
       "Pure libiree.so (ZERO HIP, ZERO ROCm runtime, ZERO XRT)\n\n"
       "Usage: %s [options]\n\n"
       "Model & Input:\n"
@@ -57,7 +57,12 @@ static void print_usage(const char* prog) {
       "  --tokens <id0,id1,...>    Comma-separated prompt token IDs\n"
       "  --tokens-file <file>      Whitespace/comma-separated prompt token ID file\n"
       "  --max-new <N>             Max new tokens to generate per turn (default: 64)\n"
-      "  --turns <N>               Number of consecutive turns to run (default: 1)\n\n"
+      "  --turns <N>               Number of consecutive turns to run (default: 1)\n"
+      "  --temperature <float>     Sampling temperature; 0=exact greedy, 1.0=DeepSeek default (default: 0.0)\n"
+      "  --top-p <float>           Nucleus sampling top_p (DeepSeek default: 1.0)\n"
+      "  --top-k <N>               Top-k sampling; 0=disabled (default: 0)\n"
+      "  --seed <uint64>           RNG seed for stochastic sampling; 0=random (default: 0)\n"
+      "  --worker                  Run persistent stdin/stdout IPC worker loop (for serve_dsv41.py API)\n\n"
       "Memory, Cache & Context Sizing:\n"
       "  --cache-gib <GiB>         Total ExpertCache (+6.5 GiB DSpark slab) RAM budget; 0=auto (default: 0)\n"
       "  --headroom-gib <GiB>      Safety RAM clamp headroom; set 0 to disable clamping (default: 10.0)\n"
@@ -108,6 +113,8 @@ int main(int argc, char** argv) {
   std::string tokens_file;
   int max_new = 64;
   int turns = 1;
+  bool worker_mode = false;
+  Dsv41EngineFB::SamplingParams sampling{};
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -128,6 +135,11 @@ int main(int argc, char** argv) {
     else if (a == "--tokens-file" && i + 1 < argc) tokens_file = argv[++i];
     else if (a == "--max-new" && i + 1 < argc) max_new = std::stoi(argv[++i]);
     else if (a == "--turns" && i + 1 < argc) turns = std::stoi(argv[++i]);
+    else if (a == "--temperature" && i + 1 < argc) sampling.temperature = std::stof(argv[++i]);
+    else if (a == "--top-p" && i + 1 < argc) sampling.top_p = std::stof(argv[++i]);
+    else if (a == "--top-k" && i + 1 < argc) sampling.top_k = std::stoi(argv[++i]);
+    else if (a == "--seed" && i + 1 < argc) sampling.seed = std::stoull(argv[++i]);
+    else if (a == "--worker") worker_mode = true;
     else if (a == "--prefill-chunk" && i + 1 < argc) opts.prefill_chunk_size = std::stoi(argv[++i]);
     else if (a == "--npu-leads" && i + 1 < argc) opts.npu_look_leads = std::stoi(argv[++i]);
     else if (a == "--npu-router-stride" && i + 1 < argc) opts.npu_router_stride = std::stoi(argv[++i]);
@@ -161,6 +173,59 @@ int main(int argc, char** argv) {
   Dsv41EngineFB engine;
   engine.init(opts);
 
+  if (worker_mode) {
+    // Persistent line-oriented IPC worker for serve_dsv41.py (keeps ExpertCache, DSpark slab, Engram & PrefixKV hot!)
+    // Protocol:
+    //   stdout -> READY
+    //   stdin  <- REQ <max_new> <eos_id> <temp> <top_p> <top_k> <seed> <id0,id1,...>
+    //   stdout -> TOK <id>   (streamed immediately per token)
+    //   stdout -> DONE <prompt_tok> <prefix_hit> <gen_tok> <prefill_s> <decode_s> <avg_tok_per_pass>
+    //   stdin  <- QUIT
+    std::printf("READY\n");
+    std::fflush(stdout);
+    std::string line;
+    while (std::getline(std::cin, line)) {
+      if (line.empty()) continue;
+      if (line == "QUIT") break;
+      if (line.rfind("REQ ", 0) != 0) {
+        std::printf("ERR unknown_command\n");
+        std::fflush(stdout);
+        continue;
+      }
+      try {
+        std::istringstream iss(line.substr(4));
+        int req_max_new = 256;
+        int32_t req_eos = Config::EOS_TOKEN_ID;
+        Dsv41EngineFB::SamplingParams sp{};
+        std::string ids_csv;
+        iss >> req_max_new >> req_eos >> sp.temperature >> sp.top_p >> sp.top_k >> sp.seed;
+        std::getline(iss, ids_csv);
+        auto req_ids = parse_ids(ids_csv);
+        if (req_ids.empty()) {
+          std::printf("ERR empty_prompt\n");
+          std::fflush(stdout);
+          continue;
+        }
+        auto st = engine.generate(req_ids, req_max_new, req_eos, [&](int32_t tok) {
+          std::printf("TOK %d\n", tok);
+          std::fflush(stdout);
+        }, sp);
+        std::printf("DONE %d %d %d %.6f %.6f %.4f\n",
+                    st.prompt_tokens, st.prefix_hit_tokens, st.generated_tokens,
+                    st.prefill_s, st.decode_s, st.avg_tokens_per_pass);
+        std::fflush(stdout);
+      } catch (const std::exception& ex) {
+        std::printf("ERR %s\n", ex.what());
+        std::fflush(stdout);
+      }
+    }
+    if (!opts.save_hot_experts.empty()) {
+      engine.save_hot_experts(opts.save_hot_experts);
+    }
+    engine.shutdown();
+    return 0;
+  }
+
   auto prompt_ids = tokens_file.empty() ? parse_ids(token_csv) : parse_ids_file(tokens_file);
   for (int turn = 1; turn <= turns; ++turn) {
     std::fprintf(stderr, "[main_fb] Turn %d/%d: prompt (%zu tokens), max_new=%d...\n",
@@ -171,7 +236,7 @@ int main(int argc, char** argv) {
         std::printf("%d ", tok);
         std::fflush(stdout);
       }
-    });
+    }, sampling);
     if (print_toks) std::printf("\n");
 
     double gen_tps = (st.decode_s > 0.0) ? ((st.generated_tokens - 1) / st.decode_s) : 0.0;

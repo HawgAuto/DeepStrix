@@ -192,11 +192,10 @@ FbBuf ModelWeightsFB::alloc_and_load(const CheckpointIndex& ckpt, const std::str
   owned_bufs_.push_back(b);
   resident_bytes_ += tl->byte_size;
   ckpt.read_tensor(*tl, b.host_ptr, tl->byte_size);
-  if (tl->byte_size >= (8ULL << 20)) {
-    ::posix_fadvise(ckpt.shard(tl->shard_idx).fd_buffered,
-                    static_cast<off_t>(tl->abs_offset),
-                    static_cast<off_t>(tl->byte_size), POSIX_FADV_DONTNEED);
-  }
+  // Wave 41 (Report #4 §0.2): Drop page cache for ALL tensors (not just >= 8 MiB!) to prevent UMA reclaim cliffs!
+  ::posix_fadvise(ckpt.shard(tl->shard_idx).fd_buffered,
+                  static_cast<off_t>(tl->abs_offset),
+                  static_cast<off_t>(tl->byte_size), POSIX_FADV_DONTNEED);
   return b;
 }
 
@@ -206,11 +205,9 @@ FbBuf ModelWeightsFB::alloc_and_load_f32_as_bf16(const CheckpointIndex& ckpt, co
   const size_t n = tl->byte_size / sizeof(float);
   std::vector<uint32_t> tmp(n);
   ckpt.read_tensor(*tl, tmp.data(), tl->byte_size);
-  if (tl->byte_size >= (8ULL << 20)) {
-    ::posix_fadvise(ckpt.shard(tl->shard_idx).fd_buffered,
-                    static_cast<off_t>(tl->abs_offset),
-                    static_cast<off_t>(tl->byte_size), POSIX_FADV_DONTNEED);
-  }
+  ::posix_fadvise(ckpt.shard(tl->shard_idx).fd_buffered,
+                  static_cast<off_t>(tl->abs_offset),
+                  static_cast<off_t>(tl->byte_size), POSIX_FADV_DONTNEED);
   FbBuf b = fb_->alloc_gpu_host(n * sizeof(uint16_t));
   owned_bufs_.push_back(b);
   resident_bytes_ += n * sizeof(uint16_t);
@@ -421,6 +418,7 @@ void ModelWeightsFB::read_embed_rows(const int32_t* tokens, int n, uint16_t* dst
       if (r <= 0) throw std::runtime_error("read_embed_rows pread failed");
       done += static_cast<size_t>(r);
     }
+    ::posix_fadvise(embed_fd_, static_cast<off_t>(off), static_cast<off_t>(kRowBytes), POSIX_FADV_DONTNEED);
   }
 }
 

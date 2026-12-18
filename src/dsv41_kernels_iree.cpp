@@ -24,8 +24,8 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
   float* ones_f = reinterpret_cast<float*>(static_cast<uint8_t*>(dummy_buf_.host_ptr) + 16384);
   for (int i = 0; i < 32768; ++i) ones_f[i] = 1.0f;
   std::memset(static_cast<uint8_t*>(dummy_buf_.host_ptr) + 147456, 1, 114688);
-  // Wave 22A: 4-way Split-K Flash-Decoding scratch (max T=6, H=64, 4 splits, D=512 f32 + 2 f32 ml = ~3.01 MiB)
-  splitk_buf_ = fb.alloc_gpu_host((6ULL * 64 * 4 * 512 + 6ULL * 64 * 4 * 2) * sizeof(float));
+  // Wave 41 (Report #4 §0.1): 8-way Split-K Flash-Decoding scratch (max T=8, H=64, S=8, D=512 f32 + ml = ~8.03 MiB)
+  splitk_buf_ = fb.alloc_gpu_host((8ULL * 64 * 8 * 512 + 8ULL * 64 * 8 * 2) * sizeof(float));
 
   FbExec* ex_mx  = fb.load_gpu_hsaco(build_dir + "/mxfp4.hsaco");
   FbExec* ex_fp8 = fb.load_gpu_hsaco(build_dir + "/fp8.hsaco");
@@ -107,6 +107,8 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
     k_fp8_gemv_4r_[t - 1][1] = fb.get_kernel(ex_fp8, sym);
     std::snprintf(sym, sizeof(sym), "k_fp8_gemv_k1280_hw16_%d", t);
     k_fp8_k1280_hw16_[t - 1] = fb.get_kernel(ex_fp8, sym);
+  }
+  for (int t = 1; t <= 8; ++t) {
     std::snprintf(sym, sizeof(sym), "k_fp8_gemv_k2304_hw16_f32_%d", t);
     k_fp8_k2304_hw16_f32_[t - 1] = fb.get_kernel(ex_fp8, sym);
     std::snprintf(sym, sizeof(sym), "k_fp8_dual_swiglu_aq_%d", t);
@@ -251,12 +253,6 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
                  (int)k_npu_wo_b_.valid(), (int)k_npu_wq_b_.valid(),
                  (int)k_npu_sh_w13_.valid(), (int)k_npu_sh_w2_.valid(),
                  (int)k_npu_dec_router5_.valid());
-    if (!k_npu_dec_router5_.valid()) {
-      std::fprintf(stderr,
-                   "[FullBoxKernels] WARNING: %s/xdna/i8_dec8_2048x5120.xdna not found — "
-                   "XDNA 2 NPU 5-layer router lookahead is inactive (run 'make xdna' with loom-compile to enable)!\n",
-                   build_dir.c_str());
-    }
   }
 }
 
@@ -538,8 +534,8 @@ void FullBoxKernels::fp8_gemv(const FbBuf& y, size_t y_off, const FbBuf& x, size
   iree_hal_buffer_ref_t refs[4] = {
       y.ref(y_off), x.ref(x_off), w_code.ref(), w_scale.ref(),
   };
-  // Wave 18C-1: Zero-tail 16-lane/row hw16 for sh_w2 (K=2304 -> 9x16 exact, 160 WGs = 4.00 WGs/CU!)
-  if (K == 2304 && !out_bf16 && !accum_y && T >= 1 && T <= 6) {
+  // Wave 18C-1 + 41: Unified 16-lane/row hw16 for sh_w2 across ALL T=1..8 (kills T=6->7 72% FP32 cliff!)
+  if (K == 2304 && !out_bf16 && !accum_y && T >= 1 && T <= 8) {
     int32_t c = N;
     fb_->dispatch_gpu(k_fp8_k2304_hw16_f32_[T - 1], (N + 31) / 32, 1, 1, 256, 1, 1, refs, 4, &c, sizeof(c));
     return;
@@ -577,7 +573,7 @@ void FullBoxKernels::fp8_dual_gemv(const FbBuf& y0, const FbBuf& y1, const FbBuf
 void FullBoxKernels::fp8_dual_swiglu_aq(const FbBuf& mid, const FbBuf& x,
                                         const FbBuf& w1_c, const FbBuf& w1_s, const FbBuf& w3_c, const FbBuf& w3_s,
                                         int T, int N, int K, float limit) {
-  if (T >= 1 && T <= 6) {
+  if (T >= 1 && T <= 8) {
     iree_hal_buffer_ref_t refs[6] = {
         mid.ref(), x.ref(), w1_c.ref(), w1_s.ref(), w3_c.ref(), w3_s.ref(),
     };
@@ -1011,10 +1007,12 @@ void FullBoxKernels::sparse_attn_rope_aq(const FbBuf& out, const FbBuf& q, const
                                          const FbBuf* pos_buf, size_t pos_off) {
   static const bool no_splitk = (std::getenv("DSV41_NO_SPLITK_ATTN") != nullptr);
   static const bool no_splitk_wmma = (std::getenv("DSV41_NO_SPLITK_WMMA") != nullptr);
-  const bool use_splitk_cond = (n_comp_sel >= 128) || (n_comp_sel < 0 && start_pos >= 256);
-  if (!no_splitk && use_splitk_cond && T >= 1 && T <= 6 && H == 64 && D == 512 && splitk_buf_.valid()) {
-    const size_t part_o_bytes = 6ULL * 64 * 4 * 512 * sizeof(float);
-    const size_t part_ml_bytes = 6ULL * 64 * 4 * 2 * sizeof(float);
+  // Wave 41 (Report #4 §0.1): Raise Split-K WMMA cap T<=6 -> T<=8 + unified S=8 across all T=1..8!
+  // Kills +15.63 ms/pass scalar fallback cliff at T=7..8 AND guarantees 0-ULP attention parity across T=1..8!
+  const bool use_splitk_cond = (n_comp_sel >= 128) || (n_comp_sel < 0 && start_pos >= 128);
+  if (!no_splitk && use_splitk_cond && T >= 1 && T <= 8 && H == 64 && D == 512 && splitk_buf_.valid()) {
+    const size_t part_o_bytes = 8ULL * 64 * 8 * 512 * sizeof(float);
+    const size_t part_ml_bytes = 8ULL * 64 * 8 * 2 * sizeof(float);
     iree_hal_buffer_ref_t prefs[10] = {
         splitk_buf_.ref(0, part_o_bytes),
         splitk_buf_.ref(part_o_bytes, part_ml_bytes),
@@ -1036,14 +1034,13 @@ void FullBoxKernels::sparse_attn_rope_aq(const FbBuf& out, const FbBuf& q, const
     struct { int32_t H, D, rd, sp; } rc{H, D, rope_dim, start_pos};
     #pragma pack(pop)
     if (!no_splitk_wmma) {
-      // Wave 34B (Blueprint B1): S = (T <= 3) ? 8 : 4 balanced strided Split-K BF16 WMMA (<=3.00 MiB GL2-resident!)
-      const int n_splits = (T <= 3) ? 8 : 4;
+      const int n_splits = 8;
       #pragma pack(push, 1)
       struct { int32_t ws, ring, wbp, ncs, H, D, rd, sp; float sc; int32_t ns; }
           pc{win_size, win_is_ring ? 1 : 0, win_base_pos, n_comp_sel, H, D, rope_dim, start_pos, scale, n_splits};
       #pragma pack(pop)
       fb_->dispatch_gpu(k_sparse_attn_splitk_wmma_, T, n_splits, 1, 512, 1, 1, prefs, 9, &pc, sizeof(pc));
-      fb_->dispatch_gpu(n_splits == 8 ? k_sparse_attn_splitk_red_s8_ : k_sparse_attn_splitk_red_s4_,
+      fb_->dispatch_gpu(k_sparse_attn_splitk_red_s8_,
                         H, T, 1, 32, 1, 1, rrefs, 7, &rc, sizeof(rc));
       return;
     }

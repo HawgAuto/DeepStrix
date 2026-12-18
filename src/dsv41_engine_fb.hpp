@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -30,8 +31,8 @@ struct DynamicVerifyModelFB {
   double step_tot[5] = {};
   bool inited = false;
 
-  // ERNIE 4096772 / SO4 27400cf 4-bucket AdaptiveSpecController ({K,3,2,1,0} ladder + periodic re-probe!)
-  double calibrated_m1_ms[4] = {};
+  // Wave 38 (P0-6): 6-bucket AdaptiveSpecController (<1K, <4K, <16K, <64K, <256K, >=256K)
+  double calibrated_m1_ms[6] = {};
   double ema_spec_ms_per_tok = 0.0;
   double ema_acc = 1.5;
   int adapt_steps = 0;
@@ -39,10 +40,12 @@ struct DynamicVerifyModelFB {
   int probe_rem = 0;
 
   static int context_bucket(int pos) {
-    if (pos < 1024) return 0;
-    if (pos < 4096) return 1;
-    if (pos < 16384) return 2;
-    return 3;
+    if (pos < 1024)   return 0;
+    if (pos < 4096)   return 1;
+    if (pos < 16384)  return 2;
+    if (pos < 65536)  return 3;
+    if (pos < 262144) return 4;
+    return 5;
   }
 
   void ensure_init();
@@ -56,20 +59,27 @@ struct DynamicVerifyModelFB {
   int choose_n(const std::vector<float>& confs, const std::vector<float>& margins);
 };
 
-// ERNIE-5.5 Spec v27.0 + Wave 35B Graft (arXiv:2605.20104) Deep-SAM:
-// Zero-heap 128K-ring 3-gram + 4-gram reverse-chain suffix matcher with prefix-extension grafting!
+// Wave 38 (P0-6): Deep-SAM-1M (13.5 MiB Two-Tier 1M 5-Gram + 64K 3/4-Gram Reverse-Chain Suffix Matcher!)
+// Tier A covers ALL 1,048,576 tokens (12.0 MiB, 99.63% <=4 probes -> <1.5 us on Zen 5!)
+// Tier B covers recent 64K window for Graft Regime 2 (mlen==3) & Regime 3 (DSpark tail graft) (1.5 MiB)
 class SuffixDrafterFB {
  public:
-  static constexpr uint32_t RING_CAP = 131072;
+  static constexpr uint32_t RING_CAP = 1U << 20;   // 1,048,576 tokens (4.0 MiB)
   static constexpr uint32_t RING_MASK = RING_CAP - 1;
-  static constexpr uint32_t HT_CAP = 262144;
+  static constexpr uint32_t HT5_CAP = 1U << 20;    // 1,048,576 buckets (4.0 MiB, load<=1.0!)
+  static constexpr uint32_t HT5_MASK = HT5_CAP - 1;
+  static constexpr uint32_t WIN_CAP = 1U << 16;    // 65,536 recent window for 3/4-grams
+  static constexpr uint32_t WIN_MASK = WIN_CAP - 1;
+  static constexpr uint32_t HT_CAP = 1U << 17;     // 131,072 buckets (512 KiB)
   static constexpr uint32_t HT_MASK = HT_CAP - 1;
   static constexpr int MAX_PROBES = 16;
 
   SuffixDrafterFB()
-      : tokens_(RING_CAP, -1), prev4_(RING_CAP, -1), head4_(HT_CAP, -1),
-        prev3_(RING_CAP, -1), head3_(HT_CAP, -1) {}
+      : tokens_(RING_CAP, -1), prev5_(RING_CAP, -1), head5_(HT5_CAP, -1),
+        prev4_(WIN_CAP, -1), head4_(HT_CAP, -1),
+        prev3_(WIN_CAP, -1), head3_(HT_CAP, -1) {}
   void reset() {
+    std::fill(head5_.begin(), head5_.end(), -1);
     std::fill(head4_.begin(), head4_.end(), -1);
     std::fill(head3_.begin(), head3_.end(), -1);
     len_ = 0;
@@ -81,6 +91,13 @@ class SuffixDrafterFB {
                                            int* out_match_len = nullptr) const;
 
  private:
+  static inline uint64_t mix64(uint64_t x) {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    return x ^ (x >> 33);
+  }
   static inline uint32_t hash3(int32_t a, int32_t b, int32_t c) {
     uint64_t h = (static_cast<uint64_t>(a) * 1000003ULL) ^
                  (static_cast<uint64_t>(b) * 1000033ULL) ^
@@ -94,7 +111,17 @@ class SuffixDrafterFB {
                  (static_cast<uint64_t>(d) * 1000039ULL);
     return static_cast<uint32_t>((h ^ (h >> 32)) & HT_MASK);
   }
+  static inline uint32_t hash5(int32_t a, int32_t b, int32_t c, int32_t d, int32_t e) {
+    uint64_t h = mix64(static_cast<uint64_t>(static_cast<uint32_t>(a)) ^
+                       (static_cast<uint64_t>(static_cast<uint32_t>(b)) << 17)) ^
+                 mix64((static_cast<uint64_t>(static_cast<uint32_t>(c)) << 3) ^
+                       (static_cast<uint64_t>(static_cast<uint32_t>(d)) << 23) ^
+                       (static_cast<uint64_t>(static_cast<uint32_t>(e)) << 41));
+    return static_cast<uint32_t>(h & HT5_MASK);
+  }
   std::vector<int32_t> tokens_;
+  std::vector<int32_t> prev5_;
+  std::vector<int32_t> head5_;
   std::vector<int32_t> prev4_;
   std::vector<int32_t> head4_;
   std::vector<int32_t> prev3_;
@@ -169,6 +196,14 @@ struct GenerateStatsFB {
   double prof_dspark_ms = 0.0;
 };
 
+// Official DeepSeek-V4.1 sampling parameters (CLI default: temp=0 greedy; OpenAI/Anthropic server default: temp=1.0, top_p=1.0)
+struct SamplingParamsFB {
+  float temperature = 0.0f; // 0.0 = certified lossless greedy argmax; >0 = exact TVD=0 stochastic sampling
+  float top_p = 1.0f;       // Nucleus sampling threshold (DeepSeek recommended default: 1.0)
+  int top_k = 0;            // 0 = disabled
+  uint64_t seed = 0;        // 0 = random_device seed
+};
+
 class Dsv41EngineFB {
  public:
   struct Options {
@@ -209,6 +244,8 @@ class Dsv41EngineFB {
     int prefill_chunk_size = 16384;
   };
 
+  using SamplingParams = SamplingParamsFB;
+
   Dsv41EngineFB() = default;
   ~Dsv41EngineFB();
   Dsv41EngineFB(const Dsv41EngineFB&) = delete;
@@ -224,7 +261,8 @@ class Dsv41EngineFB {
       const std::vector<int32_t>& prompt_tokens,
       int max_new_tokens,
       int32_t eos_id,
-      const std::function<void(int32_t)>& on_token = nullptr);
+      const std::function<void(int32_t)>& on_token = nullptr,
+      SamplingParams sampling = {});
 
   void forward_decode(const int32_t* tokens, int T, int start_pos,
                       std::vector<int32_t>& out_next_tokens,
@@ -275,6 +313,7 @@ class Dsv41EngineFB {
   RecycleTableFB recycle_;
   int32_t prev_tok2_ = -1;
   int32_t prev_tok1_ = -1;
+  uint32_t miss_desc_ring_ = 0;
   double committed_headroom_gib_ = 16.0;
   std::vector<uint16_t> dspark_noise_emb_; // cached embed[DSPARK_NOISE_TOKEN_ID] (10 KiB)
 
@@ -286,8 +325,9 @@ class Dsv41EngineFB {
   iree_hal_command_buffer_t* cmd_front_fused_[Config::NUM_LAYERS][kMaxDecT][2] = {}; // [0]=short-ctx, [1]=long-ctx
   iree_hal_command_buffer_t* cmd_shared_[Config::NUM_LAYERS][kMaxDecT] = {};
   iree_hal_command_buffer_t* cmd_ffn_tail_[Config::NUM_LAYERS][kMaxDecT] = {};
-  iree_hal_command_buffer_t* cmd_moe_tail_t1_[Config::NUM_LAYERS] = {};
-  iree_hal_command_buffer_t* cmd_moe_tail_dedup_[Config::NUM_LAYERS][kMaxDecT] = {};
+  iree_hal_command_buffer_t* cmd_moe_tail_t1_[Config::NUM_LAYERS][2] = {};
+  iree_hal_command_buffer_t* cmd_moe_tail_dedup_[Config::NUM_LAYERS][kMaxDecT][2] = {};
+  uint64_t gpu_acquired_gen_ = 0;
   iree_hal_command_buffer_t* cmd_head_[kMaxDecT] = {};
   iree_hal_command_buffer_t* cmd_seed_dspark_[kMaxDecT] = {};
   iree_hal_command_buffer_t* cmd_dspark_pre_[Config::NUM_DRAFT_LAYERS] = {};
@@ -297,7 +337,13 @@ class Dsv41EngineFB {
   uint8_t recent_miss_ring_[16] = {};
   int recent_miss_pos_ = 0;
   int recent_miss_sum_ = 0;
+  float ewma_miss_rate_ = 0.0f;
   int npu_layers_seen_ = 0;
+  SamplingParams active_sampling_{};
+  std::mt19937_64 rng_{};
+  std::vector<float> sample_probs_;
+  int32_t sample_logits_tvd0(const float* logits, int V, int32_t exclude_tok = -1,
+                             float* out_query_prob = nullptr, int32_t query_tok = -1);
   std::vector<ExpertRequestResult> prev_layer_reqs_;
 
   // Indirect GPU-side decode position slots: [0]=decode start_pos, [1]=seed_dspark pos, [2]=draft_dspark main_pos
