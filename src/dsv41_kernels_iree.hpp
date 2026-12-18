@@ -126,6 +126,32 @@ class FullBoxKernels {
                      const FbBuf& w_code, const FbBuf& w_scale,
                      int M, int N, int K, bool out_bf16, bool accum_y,
                      int x_stride = 0, int y_stride = 0);
+  // Wave 46B-2: 100% Bit-Exact Lossless Huff-8b u16-Ballot FP8 Decode GEMV + Scratch Decompressor!
+  void fp8_huff8_gemv(const FbBuf& y, size_t y_off, const FbBuf& x, size_t x_off,
+                      const FbBuf& sm4, const FbBuf& stream, const FbBuf& toff, const FbBuf& lut,
+                      const FbBuf& w_scale, int T, int N, int K,
+                      int lanes_per_row, int rows_per_tile, int phase_mode, bool out_bf16);
+  void fp8_huff8_k2304_prolaq_t1(const FbBuf& y, const FbBuf& x,
+                                 const FbBuf& sm4, const FbBuf& stream, const FbBuf& toff, const FbBuf& lut,
+                                 const FbBuf& w_scale, int N, int rows_per_tile);
+  void fp8_huff8_grouped_wo_a_aq(const FbBuf& y, const FbBuf& o,
+                                 const FbBuf& sm4, const FbBuf& stream, const FbBuf& toff, const FbBuf& lut,
+                                 const FbBuf& w_scale, int T, int groups, int out_per_group, int in_per_group);
+  void fp8_huff8_dual_asym_gemv(const FbBuf& y0, const FbBuf& y1, const FbBuf& x,
+                                const FbBuf& sm4_0, const FbBuf& str_0, const FbBuf& toff_0, const FbBuf& lut_0, const FbBuf& sc_0,
+                                const FbBuf& sm4_1, const FbBuf& str_1, const FbBuf& toff_1, const FbBuf& lut_1, const FbBuf& sc_1,
+                                int T, int N0, int N1, int K);
+  void fp8_huff8_dual_swiglu_noaq_t1(const FbBuf& mid, const FbBuf& x,
+                                     const FbBuf& sm4_1, const FbBuf& str_1, const FbBuf& toff_1, const FbBuf& lut_1, const FbBuf& sc_1,
+                                     const FbBuf& sm4_3, const FbBuf& str_3, const FbBuf& toff_3, const FbBuf& lut_3, const FbBuf& sc_3,
+                                     int N, int K, float limit);
+  void fp8_huff8_dual_swiglu_aq(const FbBuf& mid, const FbBuf& x,
+                                const FbBuf& sm4_1, const FbBuf& str_1, const FbBuf& toff_1, const FbBuf& lut_1, const FbBuf& sc_1,
+                                const FbBuf& sm4_3, const FbBuf& str_3, const FbBuf& toff_3, const FbBuf& lut_3, const FbBuf& sc_3,
+                                int T, int N, int K, float limit);
+  void decompress_fp8_huff8_u16b(const FbBuf& out_raw, size_t out_off,
+                                 const FbBuf& sm4, const FbBuf& stream, const FbBuf& toff, const FbBuf& lut,
+                                 int N, int K, int lanes_per_row, int rows_per_tile, int phase_mode);
   void fp8_wmma_w1w3_swiglu_aq(const FbBuf& mid, const FbBuf& x,
                                const FbBuf& w1_c, const FbBuf& w1_s,
                                const FbBuf& w3_c, const FbBuf& w3_s,
@@ -397,6 +423,14 @@ class FullBoxKernels {
   FbKernel k_fp8_wmma_w1w3_swi_aq_;
   FbKernel k_fp8_wmma_w1w3_swi_aq_128_;
   FbKernel k_act_q_fp8_;
+  FbKernel k_fp8_h8_32l_[8][2];     // [T-1][out_bf16]
+  FbKernel k_fp8_h8_hw16_[8][2];    // [T-1][out_bf16]
+  FbKernel k_fp8_h8_k2304_prolaq_;
+  FbKernel k_fp8_h8_woa_aq_[8];
+  FbKernel k_fp8_h8_dual_asym_[8];
+  FbKernel k_fp8_h8_swi_noaq_1_;
+  FbKernel k_fp8_h8_swi_aq_[8];
+  FbKernel k_fp8_h8_decomp_;
 
   // Core ops kernels
   FbKernel k_bf16_lin_[2];

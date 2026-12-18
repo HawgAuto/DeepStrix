@@ -363,6 +363,28 @@ class Dsv41EngineFB {
   void head_gumbel_auto(int T, float inv_T, uint32_t pass_id);
   void head_eval_subset_auto(int T, int max_n, int cand_stride);
   void head_full_linear_auto(const FbBuf& y, size_t y_off, const FbBuf& x, size_t x_off, int T, int N);
+  // Wave 46B-2: Auto-dispatch raw FP8 or 100% lossless Huff-8b u16-Ballot FP8!
+  const FbBuf& fp8_get_raw_w(const Fp8LinearFB& lin, size_t scratch_off = 0);
+  void fp8_gemv_auto(const FbBuf& y, size_t y_off, const FbBuf& x, size_t x_off,
+                     const Fp8LinearFB& lin, int T, int N, int K, bool out_bf16, bool accum_y);
+  void fp8_dual_asym_auto(const FbBuf& y0, const FbBuf& y1, const FbBuf& x,
+                          const Fp8LinearFB& l0, const Fp8LinearFB& l1, int T, int N0, int N1, int K);
+  void fp8_grouped_wo_a_aq_auto(const FbBuf& y, const FbBuf& o, const Fp8LinearFB& lin,
+                                int T, int groups, int out_per_group, int in_per_group);
+  void fp8_dual_swiglu_noaq_t1_auto(const FbBuf& mid, const FbBuf& x,
+                                    const Fp8LinearFB& l1, const Fp8LinearFB& l3, int N, int K, float limit);
+  void fp8_dual_swiglu_aq_auto(const FbBuf& mid, const FbBuf& x,
+                               const Fp8LinearFB& l1, const Fp8LinearFB& l3, int T, int N, int K, float limit);
+  void fp8_k2304_prolaq_t1_auto(const FbBuf& y, const FbBuf& x, const Fp8LinearFB& lin, int N);
+  void fp8_wmma_auto(const FbBuf& y, size_t y_off, const FbBuf& x, size_t x_off,
+                     const Fp8LinearFB& lin, int M, int N, int K, bool out_bf16, bool accum_y,
+                     int x_stride = 0, int y_stride = 0);
+  void fp8_grouped_wo_a_wmma_auto(const FbBuf& y, const FbBuf& o, const Fp8LinearFB& lin,
+                                  int T, int groups, int out_per_group, int in_per_group,
+                                  int x_stride = 0, int y_stride = 0, size_t y_off = 0);
+  void fp8_wmma_w1w3_swiglu_aq_auto(const FbBuf& mid, const FbBuf& x,
+                                    const Fp8LinearFB& l1, const Fp8LinearFB& l3,
+                                    int M, int N, int K, float limit);
   std::vector<ExpertRequestResult> prev_layer_reqs_;
 
   // Indirect GPU-side decode position slots: [0]=decode start_pos, [1]=seed_dspark pos, [2]=draft_dspark main_pos
@@ -392,6 +414,9 @@ class Dsv41EngineFB {
   FbBuf b_head_lo4_, b_head_hi2_, b_head_sc_, b_head_err_;
   FbBuf b_head_bounds_, b_head_cands_, b_head_cnt_;
   FbBuf b_zf12_scratch_; // 5 MiB reusable prefill decompress scratch for gate_w / comp_wkv / comp_wgate!
+  FbBuf b_fp8_scratch_;  // 42 MiB reusable prefill decompress scratch for Huff-8b FP8 WMMA!
+  FbBuf b_fp8_scratch_hi_; // Non-owning view into b_fp8_scratch_ + 16 MiB for dual sh_w1 + sh_w3!
+  const void* last_fp8_decomp_buf_ = nullptr;
   bool head_screen_ready_ = false;
 
   // DSpark buffers + Q4 Markov head (7x less DRAM traffic -> 42 us/step!) + Zero-Sync 384-expert Slab!

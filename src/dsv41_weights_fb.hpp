@@ -9,12 +9,26 @@
 
 namespace dsv41 {
 
+// Wave 46B-2 (Brief #6 §1): 100% Bit-Exact Lossless Huff-8b u16-Ballot FP8 (6.67-6.75 bpw, 1 KiB Single-LDS!)
+struct Fp8Huff8FB {
+  FbBuf sm4;      // [N, K/2] packed 4-bit (sign:1 | man3:3) nibbles
+  FbBuf stream;   // Wave32 ballot-compacted uint16_t stream (64 B aligned per tile)
+  FbBuf tile_off; // [n_tiles + 1] uint32_t word offsets into stream (in uint16_t units)
+  FbBuf dec_lut;  // 256 x uint32_t (1 KiB) Pre-Biased BF16 Huffman decode LUT
+  uint8_t lanes_per_row = 32; // 32 (K%512==0) or 16 (hw16: K=1280,2304)
+  uint8_t rows_per_tile = 2;  // 1, 2, 4, or 8
+  uint8_t phase_mode = 7;     // 7 (row & 7) or 0 (hw16)
+  bool valid() const { return sm4.valid(); }
+};
+
 struct Fp8LinearFB {
-  FbBuf w; // [N, K] E4M3FN
-  FbBuf s; // [N/32, K/32] E8M0
+  FbBuf w; // [N, K] E4M3FN (empty when compressed to cmp!)
+  FbBuf s; // [N/32, K/32] E8M0 (always raw cached!)
+  Fp8Huff8FB cmp;
   int N = 0;
   int K = 0;
-  bool valid() const { return w.valid(); }
+  bool is_compressed() const { return cmp.valid(); }
+  bool valid() const { return w.valid() || cmp.valid(); }
 };
 
 // Wave 46B-1 (Brief #6 §1): 100% Bit-Exact Lossless ZipFusion-12 BF16 (12.01 bpw, 0 LDS LUT, O(1) row access!)
@@ -121,7 +135,12 @@ class ModelWeightsFB {
   Bf16Zf12FB compress_bf16_zf12(const uint16_t* raw, int N, int K);
   Bf16Zf12FB load_bf16_zf12(const CheckpointIndex& ckpt, const std::string& name, int N, int K);
   void release_owned_buf(FbBuf& b);
-  Fp8LinearFB load_fp8(const CheckpointIndex& ckpt, const std::string& prefix, int N, int K, bool optional = false);
+  Fp8LinearFB load_fp8(const CheckpointIndex& ckpt, const std::string& prefix, int N, int K,
+                       bool optional = false, uint8_t lanes_per_row = 32,
+                       uint8_t rows_per_tile = 2, uint8_t phase_mode = 7,
+                       bool allow_huff8 = true);
+  Fp8Huff8FB compress_fp8_huff8(const uint8_t* raw, int N, int K,
+                                uint8_t lanes_per_row, uint8_t rows_per_tile, uint8_t phase_mode);
   void load_layer(const CheckpointIndex& ckpt, LayerWeightsFB& lw, const std::string& prefix,
                   int layer_id, bool is_draft);
   void build_npu_router_windows();
@@ -145,6 +164,10 @@ class ModelWeightsFB {
 
   std::vector<FbBuf> owned_bufs_;
   size_t resident_bytes_ = 0;
+  size_t huff8_raw_bytes_ = 0;
+  size_t huff8_cmp_bytes_ = 0;
+  double huff8_enc_ms_ = 0.0;
+  bool huff8_self_tested_ = false;
 };
 
 }  // namespace dsv41

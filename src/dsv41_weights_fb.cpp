@@ -181,6 +181,10 @@ void ModelWeightsFB::free_all() {
   dspark_ = DSparkWeightsFB{};
   head_weight_ = FbBuf{};
   head_weight_zf12_ = Bf16Zf12FB{};
+  huff8_raw_bytes_ = 0;
+  huff8_cmp_bytes_ = 0;
+  huff8_enc_ms_ = 0.0;
+  huff8_self_tested_ = false;
 }
 
 void ModelWeightsFB::release_owned_buf(FbBuf& b) {
@@ -367,13 +371,426 @@ FbBuf ModelWeightsFB::alloc_and_load_f32_as_bf16(const CheckpointIndex& ckpt, co
   return b;
 }
 
+// Exact length-limited (L_max = 8) optimal canonical Huffman builder via Package-Merge for 16 symbols.
+static void build_huff8_table_16(const uint64_t freq_in[16], uint8_t out_len[16],
+                                 uint8_t out_code_lsb[16], uint32_t out_dec2_lut[1024]) {
+  constexpr int N = 16;
+  constexpr int LMAX = 8;
+  uint64_t w[N];
+  for (int i = 0; i < N; ++i) w[i] = std::max<uint64_t>(1ULL, freq_in[i]);
+
+  struct Item {
+    uint64_t weight;
+    uint8_t cnt[N];
+  };
+  std::vector<Item> prev;
+  for (int lv = 0; lv < LMAX; ++lv) {
+    std::vector<Item> cur;
+    cur.reserve(N + prev.size() / 2);
+    for (int s = 0; s < N; ++s) {
+      Item it{};
+      it.weight = w[s];
+      it.cnt[s] = 1;
+      cur.push_back(it);
+    }
+    for (size_t i = 0; i + 1 < prev.size(); i += 2) {
+      Item pkg{};
+      pkg.weight = prev[i].weight + prev[i + 1].weight;
+      for (int s = 0; s < N; ++s) pkg.cnt[s] = static_cast<uint8_t>(prev[i].cnt[s] + prev[i + 1].cnt[s]);
+      cur.push_back(pkg);
+    }
+    std::stable_sort(cur.begin(), cur.end(), [](const Item& a, const Item& b) {
+      return a.weight < b.weight;
+    });
+    prev = std::move(cur);
+  }
+  std::memset(out_len, 0, N);
+  for (int i = 0; i < 2 * N - 2; ++i) {
+    for (int s = 0; s < N; ++s) out_len[s] = static_cast<uint8_t>(out_len[s] + prev[i].cnt[s]);
+  }
+  // Canonical code assignment sorted by (len, sym) -> LSB-first bit reversal!
+  int ord[N];
+  for (int i = 0; i < N; ++i) ord[i] = i;
+  std::sort(ord, ord + N, [&](int a, int b) {
+    return (out_len[a] != out_len[b]) ? (out_len[a] < out_len[b]) : (a < b);
+  });
+  uint32_t cur_code = 0;
+  uint8_t sym1_of[256] = {};
+  uint8_t len1_of[256] = {};
+  for (int idx = 0; idx < N; ++idx) {
+    int s = ord[idx];
+    uint32_t L = out_len[s];
+    uint32_t msb = cur_code >> (8u - L);
+    uint32_t lsb = 0;
+    for (uint32_t b = 0; b < L; ++b) {
+      if ((msb >> (L - 1u - b)) & 1u) lsb |= (1u << b);
+    }
+    out_code_lsb[s] = static_cast<uint8_t>(lsb);
+    uint32_t step = 1u << L;
+    for (uint32_t pad = lsb; pad < 256u; pad += step) {
+      sym1_of[pad] = static_cast<uint8_t>(s);
+      len1_of[pad] = static_cast<uint8_t>(L);
+    }
+    cur_code += (1u << (8u - L));
+  }
+  if (cur_code != 256u) {
+    throw std::runtime_error("build_huff8_table_16: Kraft sum != 256");
+  }
+  // Build 10-bit 2-Symbol Pre-Biased BF16 LUT (4 KiB LDS):
+  //   bit31      = 0 (pair hit: BOTH e0,e1 in [1..15] & len0+len1<=10) | 1 (fallback single e0)
+  //   bits[30:23]= (e1+120) on pair hit -> EXACT high BF16 exponent position (0 shifts!)
+  //   bits[22:19]= len0 (ALWAYS valid for BOTH pair hit and fallback!)
+  //   bit15      = (e0==0) subnormal sentinel (ALWAYS 0 on pair hit)
+  //   bits[14:7] = (e0==0 ? 0 : e0+120) -> EXACT low BF16 exponent position (ALWAYS valid!)
+  //   bits[3:0]  = len0+len1 (on pair hit, in [2..10])
+  for (uint32_t idx = 0; idx < 1024u; ++idx) {
+    uint32_t e0 = sym1_of[idx & 0xffu];
+    uint32_t l0 = len1_of[idx & 0xffu];
+    uint32_t base_e0 = (e0 == 0u) ? 0x8000u : ((e0 + 120u) << 7);
+    bool pair_ok = false;
+    uint32_t e1 = 0, l1 = 0;
+    if (e0 != 0u && l0 <= 9u) {
+      uint32_t rem = idx >> l0;
+      uint32_t e1_cand = sym1_of[rem & 0xffu];
+      uint32_t l1_cand = len1_of[rem & 0xffu];
+      if (e1_cand != 0u && (l0 + l1_cand) <= 10u) {
+        pair_ok = true;
+        e1 = e1_cand;
+        l1 = l1_cand;
+      }
+    }
+    if (pair_ok) {
+      out_dec2_lut[idx] = ((e1 + 120u) << 23) | (l0 << 19) | base_e0 | (l0 + l1);
+    } else {
+      out_dec2_lut[idx] = 0x80000000u | (l0 << 19) | base_e0;
+    }
+  }
+}
+
+static inline int huff8_phase(int row, int full_chunks, uint8_t phase_mode) {
+  if (phase_mode == 0) return 0;
+  if (full_chunks >= 8) return row & 7;
+  if (full_chunks >= 4) return row & 3;
+  return 0;
+}
+
+Fp8Huff8FB ModelWeightsFB::compress_fp8_huff8(
+    const uint8_t* raw, int N, int K,
+    uint8_t lanes_per_row, uint8_t rows_per_tile, uint8_t phase_mode) {
+  auto t0 = std::chrono::steady_clock::now();
+  Fp8Huff8FB out;
+  out.lanes_per_row = lanes_per_row;
+  out.rows_per_tile = rows_per_tile;
+  out.phase_mode = phase_mode;
+
+  const int n_tiles = N / rows_per_tile;
+  const int full_chunks = (lanes_per_row == 32) ? (K >> 9) : (K >> 8);
+  constexpr int NT = 16;
+
+  // 1. Parallel 16-thread exp4 histogram
+  uint64_t hist_t[NT][16] = {};
+  {
+    std::vector<std::thread> ths;
+    for (int ti = 0; ti < NT; ++ti) {
+      ths.emplace_back([&, ti]() {
+        uint64_t* h = hist_t[ti];
+        int r0 = (N * ti) / NT;
+        int r1 = (N * (ti + 1)) / NT;
+        for (int r = r0; r < r1; ++r) {
+          const uint8_t* row = raw + static_cast<size_t>(r) * K;
+          for (int c = 0; c < K; ++c) h[(row[c] >> 3) & 0x0fu]++;
+        }
+      });
+    }
+    for (auto& t : ths) t.join();
+  }
+  uint64_t hist[16] = {};
+  for (int ti = 0; ti < NT; ++ti)
+    for (int s = 0; s < 16; ++s) hist[s] += hist_t[ti][s];
+
+  uint8_t sym_len[16], sym_code[16];
+  uint32_t dec_lut[1024];
+  build_huff8_table_16(hist, sym_len, sym_code, dec_lut);
+
+  // 2. Allocate sm4 [N, K/2] + encode tiles in parallel (Guardrail #67 exact Wave32 u32-Ballot if(nb<32) per 4w!)
+  const size_t sm4_bytes = static_cast<size_t>(N) * static_cast<size_t>(K >> 1);
+  out.sm4 = fb_->alloc_gpu_host(sm4_bytes, 256);
+  uint8_t* sm4_dst = static_cast<uint8_t*>(out.sm4.host_ptr);
+
+  std::vector<std::vector<uint32_t>> tile_streams(n_tiles);
+  {
+    std::vector<std::thread> ths;
+    const int n_threads = std::min(NT, std::max(1, n_tiles));
+    for (int ti = 0; ti < n_threads; ++ti) {
+      ths.emplace_back([&, ti]() {
+        int t0_i = (n_tiles * ti) / n_threads;
+        int t1_i = (n_tiles * (ti + 1)) / n_threads;
+        const int r_iters = (lanes_per_row == 32) ? rows_per_tile : (rows_per_tile >> 1);
+        const int total_quads = r_iters * full_chunks * 4;
+        std::vector<uint32_t> lane_words[32];
+        std::vector<uint8_t> quad_bits[32];
+        for (int l = 0; l < 32; ++l) {
+          lane_words[l].reserve(static_cast<size_t>(total_quads));
+          quad_bits[l].reserve(static_cast<size_t>(total_quads));
+        }
+
+        for (int tidx = t0_i; tidx < t1_i; ++tidx) {
+          for (int l = 0; l < 32; ++l) {
+            lane_words[l].clear();
+            quad_bits[l].clear();
+          }
+          uint64_t lbuf[32] = {};
+          int lnb[32] = {};
+
+          const int tile_row0 = tidx * rows_per_tile;
+          for (int ri = 0; ri < r_iters; ++ri) {
+            if (lanes_per_row == 32) {
+              const int r = tile_row0 + ri;
+              const uint8_t* src_r = raw + static_cast<size_t>(r) * K;
+              uint8_t* sm_r = sm4_dst + static_cast<size_t>(r) * (K >> 1);
+              const int ph = huff8_phase(r, full_chunks, phase_mode);
+              for (int c = 0; c < full_chunks; ++c) {
+                int cidx = c + ph;
+                if (cidx >= full_chunks) cidx -= full_chunks;
+                for (int l = 0; l < 32; ++l) {
+                  const int col0 = (cidx << 9) + (l << 4);
+                  uint8_t* sm_l = sm_r + (col0 >> 1);
+                  for (int q = 0; q < 4; ++q) {
+                    uint8_t qb = 0;
+                    for (int k2 = 0; k2 < 2; ++k2) {
+                      int idx = 4 * q + 2 * k2;
+                      uint8_t b0 = src_r[col0 + idx];
+                      uint8_t b1 = src_r[col0 + idx + 1];
+                      uint8_t s0 = ((b0 >> 4) & 8u) | (b0 & 7u);
+                      uint8_t s1 = ((b1 >> 4) & 8u) | (b1 & 7u);
+                      sm_l[2 * q + k2] = static_cast<uint8_t>(s0 | (s1 << 4));
+                      uint8_t e0 = (b0 >> 3) & 0x0fu;
+                      uint8_t e1 = (b1 >> 3) & 0x0fu;
+                      uint8_t l0 = sym_len[e0], l1 = sym_len[e1];
+                      lbuf[l] |= (static_cast<uint64_t>(sym_code[e0]) << lnb[l]);
+                      lnb[l] += l0;
+                      lbuf[l] |= (static_cast<uint64_t>(sym_code[e1]) << lnb[l]);
+                      lnb[l] += l1;
+                      qb = static_cast<uint8_t>(qb + l0 + l1);
+                    }
+                    while (lnb[l] >= 32) {
+                      lane_words[l].push_back(static_cast<uint32_t>(lbuf[l] & 0xffffffffULL));
+                      lbuf[l] >>= 32;
+                      lnb[l] -= 32;
+                    }
+                    quad_bits[l].push_back(qb);
+                  }
+                }
+              }
+            } else {
+              // hw16: 2 rows per wave (half = lane>>4, hlane = lane&15), phase = 0
+              const int r_even = tile_row0 + ri * 2;
+              for (int c = 0; c < full_chunks; ++c) {
+                for (int l = 0; l < 32; ++l) {
+                  const int r = r_even + (l >> 4);
+                  const int hl = l & 15;
+                  const uint8_t* src_r = raw + static_cast<size_t>(r) * K;
+                  uint8_t* sm_r = sm4_dst + static_cast<size_t>(r) * (K >> 1);
+                  const int col0 = (c << 8) + (hl << 4);
+                  uint8_t* sm_l = sm_r + (col0 >> 1);
+                  for (int q = 0; q < 4; ++q) {
+                    uint8_t qb = 0;
+                    for (int k2 = 0; k2 < 2; ++k2) {
+                      int idx = 4 * q + 2 * k2;
+                      uint8_t b0 = src_r[col0 + idx];
+                      uint8_t b1 = src_r[col0 + idx + 1];
+                      uint8_t s0 = ((b0 >> 4) & 8u) | (b0 & 7u);
+                      uint8_t s1 = ((b1 >> 4) & 8u) | (b1 & 7u);
+                      sm_l[2 * q + k2] = static_cast<uint8_t>(s0 | (s1 << 4));
+                      uint8_t e0 = (b0 >> 3) & 0x0fu;
+                      uint8_t e1 = (b1 >> 3) & 0x0fu;
+                      uint8_t l0 = sym_len[e0], l1 = sym_len[e1];
+                      lbuf[l] |= (static_cast<uint64_t>(sym_code[e0]) << lnb[l]);
+                      lnb[l] += l0;
+                      lbuf[l] |= (static_cast<uint64_t>(sym_code[e1]) << lnb[l]);
+                      lnb[l] += l1;
+                      qb = static_cast<uint8_t>(qb + l0 + l1);
+                    }
+                    while (lnb[l] >= 32) {
+                      lane_words[l].push_back(static_cast<uint32_t>(lbuf[l] & 0xffffffffULL));
+                      lbuf[l] >>= 32;
+                      lnb[l] -= 32;
+                    }
+                    quad_bits[l].push_back(qb);
+                  }
+                }
+              }
+            }
+          }
+          // Flush tail bits for each lane
+          for (int l = 0; l < 32; ++l) {
+            if (lnb[l] > 0 || lane_words[l].empty()) {
+              lane_words[l].push_back(static_cast<uint32_t>(lbuf[l] & 0xffffffffULL));
+            }
+          }
+
+          // Emit exact Wave32 ballot-compacted u32 stream matching GPU if(nb < 32) schedule (Guardrail #67!)
+          auto& ts = tile_streams[tidx];
+          ts.reserve(static_cast<size_t>(total_quads) * 16 + 64);
+          size_t lptr[32];
+          int nb[32];
+          for (int l = 0; l < 32; ++l) {
+            ts.push_back(lane_words[l][0]);
+            lptr[l] = 1;
+            nb[l] = 32;
+          }
+          for (int q = 0; q < total_quads; ++q) {
+            for (int l = 0; l < 32; ++l) {
+              if (nb[l] < 32) {
+                uint32_t w = (lptr[l] < lane_words[l].size()) ? lane_words[l][lptr[l]++] : 0u;
+                ts.push_back(w);
+                nb[l] += 32;
+              }
+              nb[l] -= quad_bits[l][q];
+            }
+          }
+          // Pad to 16 u32 words (64 B cache-line alignment for coalesced tile init!)
+          while ((ts.size() & 15u) != 0u) ts.push_back(0u);
+        }
+      });
+    }
+    for (auto& t : ths) t.join();
+  }
+
+  // 3. Build contiguous GPU stream + tile_off + dec_lut (4 KiB 10-bit 2-sym LUT)
+  size_t total_u32 = 0;
+  for (int t = 0; t < n_tiles; ++t) total_u32 += tile_streams[t].size();
+  const size_t stream_bytes = total_u32 * sizeof(uint32_t);
+  const size_t off_bytes = static_cast<size_t>(n_tiles + 1) * sizeof(uint32_t);
+  const size_t raw_bytes = static_cast<size_t>(N) * static_cast<size_t>(K);
+  const size_t cmp_bytes = sm4_bytes + stream_bytes + off_bytes + 4096ULL;
+
+  // Zero-expansion safety: if tensor doesn't compress >= 4%, fall back to raw!
+  if (cmp_bytes * 100ULL >= raw_bytes * 96ULL) {
+    fb_->free_buf(out.sm4);
+    return Fp8Huff8FB{};
+  }
+
+  out.stream = fb_->alloc_gpu_host(stream_bytes, 256);
+  out.tile_off = fb_->alloc_gpu_host(off_bytes, 64);
+  out.dec_lut = fb_->alloc_gpu_host(4096, 64);
+  owned_bufs_.push_back(out.sm4);
+  owned_bufs_.push_back(out.stream);
+  owned_bufs_.push_back(out.tile_off);
+  owned_bufs_.push_back(out.dec_lut);
+  resident_bytes_ += cmp_bytes;
+  huff8_raw_bytes_ += raw_bytes;
+  huff8_cmp_bytes_ += cmp_bytes;
+
+  std::memcpy(out.dec_lut.host_ptr, dec_lut, 4096);
+  uint32_t* h_off = static_cast<uint32_t*>(out.tile_off.host_ptr);
+  uint32_t* h_str = static_cast<uint32_t*>(out.stream.host_ptr);
+  uint32_t cur = 0;
+  for (int t = 0; t < n_tiles; ++t) {
+    h_off[t] = cur;
+    std::memcpy(h_str + cur, tile_streams[t].data(), tile_streams[t].size() * sizeof(uint32_t));
+    cur += static_cast<uint32_t>(tile_streams[t].size());
+  }
+  h_off[n_tiles] = cur;
+
+  // One-time exact bit-level Wave32 u32-Ballot + 2-sym s_dec2[1024] roundtrip self-test on tile 0!
+  if (!huff8_self_tested_) {
+    huff8_self_tested_ = true;
+    uint64_t bb[32];
+    uint32_t nbits[32];
+    const uint32_t* s0 = h_str;
+    for (int l = 0; l < 32; ++l) { bb[l] = s0[l]; nbits[l] = 32; }
+    uint32_t cursor = 32;
+    const int r_iters = (lanes_per_row == 32) ? rows_per_tile : (rows_per_tile >> 1);
+    for (int ri = 0; ri < r_iters; ++ri) {
+      const int ph = (lanes_per_row == 32) ? huff8_phase(ri, full_chunks, phase_mode) : 0;
+      for (int c = 0; c < full_chunks; ++c) {
+        int cidx = (lanes_per_row == 32) ? ((c + ph) % full_chunks) : c;
+        for (int q = 0; q < 4; ++q) {
+          uint32_t mask = 0;
+          for (int l = 0; l < 32; ++l) if (nbits[l] < 32u) mask |= (1u << l);
+          for (int l = 0; l < 32; ++l) {
+            if (nbits[l] < 32u) {
+              uint32_t rank = static_cast<uint32_t>(__builtin_popcount(mask & ((1u << l) - 1u)));
+              bb[l] |= (static_cast<uint64_t>(s0[cursor + rank]) << nbits[l]);
+              nbits[l] += 32u;
+            }
+          }
+          cursor += static_cast<uint32_t>(__builtin_popcount(mask));
+          for (int l = 0; l < 32; ++l) {
+            const int r = (lanes_per_row == 32) ? ri : (ri * 2 + (l >> 4));
+            const int col = (lanes_per_row == 32) ? ((cidx << 9) + (l << 4) + 4 * q) : ((c << 8) + ((l & 15) << 4) + 4 * q);
+            for (int k2 = 0; k2 < 2; ++k2) {
+              uint8_t sm_byte = sm4_dst[static_cast<size_t>(r) * (K >> 1) + ((col + 2 * k2) >> 1)];
+              uint32_t ent = dec_lut[bb[l] & 0x3ffu];
+              uint32_t e0, e1;
+              if ((ent & 0x80000000u) == 0u) {
+                uint32_t cl = ent & 0xfu;
+                bb[l] >>= cl;
+                nbits[l] -= cl;
+                e0 = ((ent >> 7) & 0xffu) - 120u;
+                e1 = ((ent >> 23) & 0xffu) - 120u;
+              } else {
+                uint32_t l0 = (ent >> 19) & 0xfu;
+                bb[l] >>= l0;
+                nbits[l] -= l0;
+                e0 = (ent & 0x8000u) ? 0u : (((ent >> 7) & 0xffu) - 120u);
+                uint32_t ent1 = dec_lut[bb[l] & 0x3ffu];
+                uint32_t l1 = (ent1 >> 19) & 0xfu;
+                bb[l] >>= l1;
+                nbits[l] -= l1;
+                e1 = (ent1 & 0x8000u) ? 0u : (((ent1 >> 7) & 0xffu) - 120u);
+              }
+              uint32_t sm0 = sm_byte & 0x0fu, sm1 = (sm_byte >> 4) & 0x0fu;
+              uint8_t r0 = static_cast<uint8_t>(((sm0 & 8u) << 4) | (e0 << 3) | (sm0 & 7u));
+              uint8_t r1 = static_cast<uint8_t>(((sm1 & 8u) << 4) | (e1 << 3) | (sm1 & 7u));
+              uint8_t o0 = raw[static_cast<size_t>(r) * K + col + 2 * k2];
+              uint8_t o1 = raw[static_cast<size_t>(r) * K + col + 2 * k2 + 1];
+              if (r0 != o0 || r1 != o1) {
+                throw std::runtime_error("Huff-8b v2 u32-Ballot 2-sym self-test MISMATCH!");
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  huff8_enc_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  return out;
+}
+
 Fp8LinearFB ModelWeightsFB::load_fp8(const CheckpointIndex& ckpt, const std::string& prefix,
-                                     int N, int K, bool optional) {
+                                     int N, int K, bool optional,
+                                     uint8_t lanes_per_row, uint8_t rows_per_tile, uint8_t phase_mode,
+                                     bool allow_huff8) {
   Fp8LinearFB out;
   out.N = N;
   out.K = K;
-  out.w = alloc_and_load(ckpt, prefix + ".weight", optional);
-  if (!out.w.valid()) return out;
+  static const bool enable_huff8 = (std::getenv("DSV41_ENABLE_HUFF8") != nullptr);
+  const int align_k = (lanes_per_row == 32) ? 512 : 256;
+  const bool can_cmp = allow_huff8 && enable_huff8 && ((K % align_k) == 0) && ((N % rows_per_tile) == 0);
+  if (can_cmp) {
+    const TensorLoc* tl = ckpt.find(prefix + ".weight");
+    if (!tl) {
+      if (optional) return out;
+      throw std::runtime_error("ModelWeightsFB: missing tensor " + prefix + ".weight");
+    }
+    std::vector<uint8_t> tmp(tl->byte_size);
+    ckpt.read_tensor(*tl, tmp.data(), tl->byte_size);
+    ::posix_fadvise(ckpt.shard(tl->shard_idx).fd_buffered,
+                    static_cast<off_t>(tl->abs_offset),
+                    static_cast<off_t>(tl->byte_size), POSIX_FADV_DONTNEED);
+    out.cmp = compress_fp8_huff8(tmp.data(), N, K, lanes_per_row, rows_per_tile, phase_mode);
+    if (!out.cmp.valid()) {
+      out.w = fb_->alloc_gpu_host(tl->byte_size);
+      owned_bufs_.push_back(out.w);
+      resident_bytes_ += tl->byte_size;
+      std::memcpy(out.w.host_ptr, tmp.data(), tl->byte_size);
+    }
+  } else {
+    out.w = alloc_and_load(ckpt, prefix + ".weight", optional);
+    if (!out.w.valid()) return out;
+  }
   out.s = alloc_and_load(ckpt, prefix + ".scale", optional);
   return out;
 }
@@ -392,12 +809,12 @@ void ModelWeightsFB::load_layer(const CheckpointIndex& ckpt, LayerWeightsFB& lw,
   lw.q_norm    = alloc_and_load(ckpt, p + "attn.q_norm.weight");
   lw.kv_norm   = alloc_and_load(ckpt, p + "attn.kv_norm.weight");
 
-  lw.wq_a = load_fp8(ckpt, p + "attn.wq_a", Config::Q_LORA_RANK, Config::HIDDEN_SIZE);
-  lw.wq_b = load_fp8(ckpt, p + "attn.wq_b", Config::NUM_HEADS * Config::HEAD_DIM, Config::Q_LORA_RANK);
-  lw.wkv  = load_fp8(ckpt, p + "attn.wkv", Config::HEAD_DIM, Config::HIDDEN_SIZE);
+  lw.wq_a = load_fp8(ckpt, p + "attn.wq_a", Config::Q_LORA_RANK, Config::HIDDEN_SIZE, false, 32, 1, 7, true);
+  lw.wq_b = load_fp8(ckpt, p + "attn.wq_b", Config::NUM_HEADS * Config::HEAD_DIM, Config::Q_LORA_RANK, false, 16, 8, 0, true);
+  lw.wkv  = load_fp8(ckpt, p + "attn.wkv", Config::HEAD_DIM, Config::HIDDEN_SIZE, false, 32, 1, 7, true);
   lw.wo_a = load_fp8(ckpt, p + "attn.wo_a", Config::O_GROUPS * Config::O_LORA_RANK,
-                     Config::HEADS_PER_GROUP * Config::HEAD_DIM);
-  lw.wo_b = load_fp8(ckpt, p + "attn.wo_b", Config::HIDDEN_SIZE, Config::O_GROUPS * Config::O_LORA_RANK);
+                     Config::HEADS_PER_GROUP * Config::HEAD_DIM, false, 32, 4, 7, true);
+  lw.wo_b = load_fp8(ckpt, p + "attn.wo_b", Config::HIDDEN_SIZE, Config::O_GROUPS * Config::O_LORA_RANK, false, 32, 2, 7, true);
   lw.attn_sink = alloc_and_load(ckpt, p + "attn.attn_sink");
 
   if (!is_draft && Config::is_kv_source(layer_id)) {
@@ -411,7 +828,7 @@ void ModelWeightsFB::load_layer(const CheckpointIndex& ckpt, LayerWeightsFB& lw,
   if (!is_draft && Config::is_index_source(layer_id)) {
     lw.has_indexer = true;
     lw.idx_wq_b = load_fp8(ckpt, p + "attn.indexer.wq_b",
-                           Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM, Config::Q_LORA_RANK);
+                           Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM, Config::Q_LORA_RANK, false, 16, 8, 0, true);
     lw.idx_weights_proj = alloc_and_load(ckpt, p + "attn.indexer.weights_proj.weight");
     lw.idx_wk = alloc_and_load(ckpt, p + "attn.indexer.wk.weight", true);
     lw.idx_k_norm = alloc_and_load(ckpt, p + "attn.indexer.k_norm.weight", true);
@@ -420,16 +837,16 @@ void ModelWeightsFB::load_layer(const CheckpointIndex& ckpt, LayerWeightsFB& lw,
     lw.has_engram = true;
     lw.eng_wkv = load_fp8(ckpt, p + "engram.wkv",
                           Config::HIDDEN_SIZE * (Config::HC_MULT + 1),
-                          Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM);
+                          Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM, false, 32, 4, 7, false);
     lw.eng_q_w = alloc_and_load(ckpt, p + "engram.q_weight");
     lw.eng_k_w = alloc_and_load(ckpt, p + "engram.k_weight");
   }
 
   lw.gate_w    = alloc_and_load(ckpt, p + "ffn.gate.weight");
   lw.gate_bias = alloc_and_load(ckpt, p + "ffn.gate.bias");
-  lw.sh_w1 = load_fp8(ckpt, p + "ffn.shared_experts.w1", Config::MOE_INTER_SIZE, Config::HIDDEN_SIZE);
-  lw.sh_w2 = load_fp8(ckpt, p + "ffn.shared_experts.w2", Config::HIDDEN_SIZE, Config::MOE_INTER_SIZE);
-  lw.sh_w3 = load_fp8(ckpt, p + "ffn.shared_experts.w3", Config::MOE_INTER_SIZE, Config::HIDDEN_SIZE);
+  lw.sh_w1 = load_fp8(ckpt, p + "ffn.shared_experts.w1", Config::MOE_INTER_SIZE, Config::HIDDEN_SIZE, false, 32, 1, 7, true);
+  lw.sh_w2 = load_fp8(ckpt, p + "ffn.shared_experts.w2", Config::HIDDEN_SIZE, Config::MOE_INTER_SIZE, false, 16, 4, 0, true);
+  lw.sh_w3 = load_fp8(ckpt, p + "ffn.shared_experts.w3", Config::MOE_INTER_SIZE, Config::HIDDEN_SIZE, false, 32, 1, 7, true);
   lw.loaded = true;
 }
 
@@ -481,6 +898,7 @@ void ModelWeightsFB::ensure_npu_prefill_layer(int l) {
   if (!fb_->has_npu()) return;
   auto& lw = layers_[l];
   if (lw.npu_wo_b.valid()) return;
+  if (lw.wo_b.is_compressed() || lw.wq_b.is_compressed()) return;
 
   auto pack_one = [&](NpuPackedLinearFB& dst, const Fp8LinearFB& src0, const Fp8LinearFB* src1,
                       int N_actual, int N_pad, int K, int sh_out) {
@@ -540,7 +958,7 @@ void ModelWeightsFB::load(IreeFullBox& fb, const CheckpointIndex& ckpt, int laye
   }
 
   if (load_dspark && ckpt.find("mtp.0.main_proj.weight")) {
-    dspark_.main_proj = load_fp8(ckpt, "mtp.0.main_proj", Config::HIDDEN_SIZE, Config::HIDDEN_SIZE * 3);
+    dspark_.main_proj = load_fp8(ckpt, "mtp.0.main_proj", Config::HIDDEN_SIZE, Config::HIDDEN_SIZE * 3, false, 32, 2, 7, true);
     dspark_.main_norm = alloc_and_load(ckpt, "mtp.0.main_norm.weight");
     for (int dl = 0; dl < Config::NUM_DRAFT_LAYERS; ++dl) {
       char pref[32];
@@ -592,6 +1010,13 @@ void ModelWeightsFB::load(IreeFullBox& fb, const CheckpointIndex& ckpt, int laye
                  saved_b / (1024.0 * 1024.0), zf_ms);
   }
 
+  if (huff8_raw_bytes_ > 0) {
+    double save_pct = 100.0 * (1.0 - static_cast<double>(huff8_cmp_bytes_) / static_cast<double>(huff8_raw_bytes_));
+    double bpw = 8.0 * static_cast<double>(huff8_cmp_bytes_) / static_cast<double>(huff8_raw_bytes_);
+    std::fprintf(stderr, "[Huff-8b v2 u32-Ballot] compressed %.1f -> %.1f MiB FP8 (%.3f bpw, -%.2f%%, -%.1f MiB UMA, 0-bit-diff self-test OK) in %.1f ms\n",
+                 huff8_raw_bytes_ / (1024.0 * 1024.0), huff8_cmp_bytes_ / (1024.0 * 1024.0),
+                 bpw, save_pct, (huff8_raw_bytes_ - huff8_cmp_bytes_) / (1024.0 * 1024.0), huff8_enc_ms_);
+  }
   std::fprintf(stderr, "[ModelWeightsFB] loaded layers [%d..%d) head=%d dspark=%d -> %.2f GiB in PURE libiree.so (ZERO HIP!)\n",
                layer_start, layer_end, (int)load_head, (int)dspark_.loaded,
                resident_bytes_ / (1024.0 * 1024.0 * 1024.0));

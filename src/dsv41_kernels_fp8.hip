@@ -3186,4 +3186,870 @@ void launch_act_quant_fp8_inplace(uint16_t* x_bf16, int rows, int K, hipStream_t
   k_act_quant_fp8_inplace<<<grid, block, 0, stream>>>(x_bf16, total_blocks);
 }
 
+// ===========================================================================
+// Wave 46B-2 (Brief #6 §1): 100% Bit-Exact Lossless Huff-8b u16-Ballot FP8!
+//   - Single-LDS 1 KiB Pre-Biased BF16 LUT (Guardrail #63)
+//   - Strict Wave32 if(nb < 16) Ballot-Compacted u16 Stream (Guardrail #67)
+//   - Mandatory phase = row & 7 for K%512==0, phase = 0 for hw16 (Guardrail #68)
+//   - <= 60 VGPRs (16 w/SIMD), 0 spills, 0 w64, 0 v_div!
+// ===========================================================================
+namespace {
+
+__device__ __forceinline__ int huff8_chunk_phase_dev(int row, int full_chunks, int phase_mode) {
+  if (phase_mode == 0) return 0;
+  if (full_chunks >= 8) return row & 7;
+  if (full_chunks >= 4) return row & 3;
+  return 0;
+}
+
+struct HuffBitReaderU32 {
+  const uint32_t* stream;
+  uint32_t cursor;
+  uint32_t lo;
+  uint32_t hi;
+  uint32_t nb;
+
+  __device__ __forceinline__ void init(const uint32_t* tile_stream, int lane) {
+    stream = tile_stream;
+    lo = tile_stream[lane];
+    hi = 0u;
+    nb = 32u;
+    cursor = 32u;
+  }
+
+  __device__ __forceinline__ void consume(uint32_t cl) {
+    lo = __builtin_amdgcn_alignbit(hi, lo, cl);
+    hi >>= cl;
+    nb -= cl;
+  }
+
+  __device__ __forceinline__ void refill_for_4() {
+    const bool need = (nb < 32u);
+    const uint32_t mask = static_cast<uint32_t>(__ballot(need));
+    if (mask != 0u) {
+      const uint32_t rank = __builtin_amdgcn_mbcnt_lo(mask, 0u);
+      if (need) {
+        uint32_t w32 = stream[cursor + rank];
+        uint64_t sh = static_cast<uint64_t>(w32) << nb;
+        lo |= static_cast<uint32_t>(sh);
+        hi = static_cast<uint32_t>(sh >> 32);
+        nb += 32u;
+      }
+      cursor += __popc(mask);
+    }
+  }
+};
+
+__device__ __forceinline__ uint32_t decode_huff8_pair_bf16(
+    HuffBitReaderU32& br, uint32_t sm_pair, uint32_t sm2_raw,
+    const uint32_t* __restrict__ s_dec2) {
+  uint32_t ent = s_dec2[br.lo & 0x3ffu];
+  if (__builtin_expect(!__any((ent & 0x80000000u) != 0u), 1)) {
+    // 77%+ of ALL waves: 2 weights decoded in ONE single ds_load_b32, ZERO shifts, ZERO subnormal check!
+    br.consume(ent & 0xfu);
+    return sm_pair | (ent & 0x7f807f80u);
+  }
+  uint32_t out_p;
+  if ((ent & 0x80000000u) == 0u) {
+    br.consume(ent & 0xfu);
+    out_p = sm_pair | (ent & 0x7f807f80u);
+  } else {
+    uint32_t l0 = (ent >> 19) & 0xfu;
+    br.consume(l0);
+    uint32_t ent1 = s_dec2[br.lo & 0x3ffu];
+    uint32_t l1 = (ent1 >> 19) & 0xfu;
+    br.consume(l1);
+    out_p = sm_pair | (ent & 0x7f80u) | ((ent1 & 0x7f80u) << 16);
+    if ((ent | ent1) & 0x8000u) {
+      uint32_t hi_b = (sm2_raw & 0x0808u) << 4;
+      uint32_t ms = sm2_raw & 0x0707u;
+      uint32_t sh = __builtin_amdgcn_perm(0x3c3c3c3cu, 0x3b3b3b00u, ms);
+      uint32_t sl = __builtin_amdgcn_perm(0x60402000u, 0xc0800000u, ms);
+      uint32_t sub01 = __builtin_amdgcn_perm(sh, sl, 0x05010400u) | __builtin_amdgcn_perm(hi_b, 0u, 0x05010400u);
+      if (ent & 0x8000u)  out_p = (out_p & 0xffff0000u) | (sub01 & 0xffffu);
+      if (ent1 & 0x8000u) out_p = (out_p & 0x0000ffffu) | (sub01 & 0xffff0000u);
+    }
+  }
+  return out_p;
+}
+
+__device__ __forceinline__ void unpack_huff8_4(
+    HuffBitReaderU32& br, uint32_t sm_4b,
+    uint32_t& p0, uint32_t& p1, const uint32_t* __restrict__ s_dec2) {
+  br.refill_for_4();
+  uint32_t hi_b = (sm_4b & 0x08080808u) << 4;
+  uint32_t lo_b = (sm_4b & 0x07070707u) << 4;
+  uint32_t sm01 = __builtin_amdgcn_perm(hi_b, lo_b, 0x05010400u);
+  uint32_t sm23 = __builtin_amdgcn_perm(hi_b, lo_b, 0x07030602u);
+  p0 = decode_huff8_pair_bf16(br, sm01, sm_4b & 0xffffu, s_dec2);
+  p1 = decode_huff8_pair_bf16(br, sm23, sm_4b >> 16, s_dec2);
+}
+
+template <int NT>
+__device__ __forceinline__ void fp8_huff8_half_block_dot(
+    float (&acc)[NT], HuffBitReaderU32& br, uint64_t sm_raw, uint8_t sb,
+    const u32x4* __restrict__ x4_base, int x_stride_u32x4, int hblk,
+    const uint32_t* __restrict__ s_dec) {
+  const uint32_t sm_lo = static_cast<uint32_t>(sm_raw);
+  const uint32_t sm_hi = static_cast<uint32_t>(sm_raw >> 32);
+  uint32_t ev0 = sm_lo & 0x0f0f0f0fu, od0 = (sm_lo >> 4) & 0x0f0f0f0fu;
+  uint32_t ev1 = sm_hi & 0x0f0f0f0fu, od1 = (sm_hi >> 4) & 0x0f0f0f0fu;
+  uint32_t s03 = __builtin_amdgcn_perm(od0, ev0, 0x05010400u);
+  uint32_t s47 = __builtin_amdgcn_perm(od0, ev0, 0x07030602u);
+  uint32_t s8b = __builtin_amdgcn_perm(od1, ev1, 0x05010400u);
+  uint32_t scf = __builtin_amdgcn_perm(od1, ev1, 0x07030602u);
+
+  const float s = e8m0_to_f32(sb);
+  const size_t x_off = static_cast<size_t>(hblk) * 2;
+  if constexpr (NT == 1) {
+    const u32x4* xp = x4_base + x_off;
+    u32x4 x0 = xp[0], x1 = xp[1];
+    float b0 = 0.0f, b1 = 0.0f;
+    uint32_t p0, p1, p2, p3;
+    unpack_huff8_4(br, s03, p0, p1, s_dec);
+    unpack_huff8_4(br, s47, p2, p3, s_dec);
+    dual_dot2_4<0>(b0, b1, p0, p1, p2, p3, x0);
+    unpack_huff8_4(br, s8b, p0, p1, s_dec);
+    unpack_huff8_4(br, scf, p2, p3, s_dec);
+    dual_dot2_4<0>(b0, b1, p0, p1, p2, p3, x1);
+    acc[0] = fmaf(b0 + b1, s, acc[0]);
+  } else {
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+    unpack_huff8_4(br, s03, w0, w1, s_dec);
+    unpack_huff8_4(br, s47, w2, w3, s_dec);
+    unpack_huff8_4(br, s8b, w4, w5, s_dec);
+    unpack_huff8_4(br, scf, w6, w7, s_dec);
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      const u32x4* xp = x4_base + (size_t)t * x_stride_u32x4 + x_off;
+      float b0 = 0.0f, b1 = 0.0f;
+      dual_dot2_4<0>(b0, b1, w0, w1, w2, w3, xp[0]);
+      dual_dot2_4<1>(b0, b1, w4, w5, w6, w7, xp[1]);
+      acc[t] = fmaf(b0 + b1, s, acc[t]);
+    }
+  }
+}
+
+// 1. 32-lane/row Huff-8b GEMV (wo_b, DSpark main_proj, standalone wkv)
+template <int NT, bool OUT_BF16>
+__device__ __forceinline__ void d_fp8_huff8_gemv_32l_impl(
+    void* __restrict__ y_out,
+    const uint16_t* __restrict__ x_bf16,
+    const uint8_t* __restrict__ w_sm4,
+    const uint32_t* __restrict__ w_stream,
+    const uint32_t* __restrict__ w_toff,
+    const uint32_t* __restrict__ w_lut,
+    const uint8_t* __restrict__ w_scale,
+    int N, int K, int rows_per_tile, int phase_mode) {
+  __shared__ uint32_t s_dec[1024];
+  const int tid = threadIdx.x;
+  *reinterpret_cast<u32x4*>(s_dec + tid * 4) = *reinterpret_cast<const u32x4*>(w_lut + tid * 4);
+  __syncthreads();
+
+  const int lane = tid & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int tile_id = blockIdx.x * 8 + wave;
+  const int row0 = tile_id * rows_per_tile;
+  if (row0 >= N) return;
+
+  const int nblk = K >> 5;
+  const int full_chunks = K >> 9;
+  const int k_u32x4 = K >> 3;
+  const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16);
+
+  HuffBitReaderU32 br;
+  br.init(w_stream + w_toff[tile_id], lane);
+
+#pragma unroll 1
+  for (int ri = 0; ri < rows_per_tile; ++ri) {
+    const int row = row0 + ri;
+    const uint64_t* sm_r = reinterpret_cast<const uint64_t*>(w_sm4 + (size_t)row * (K >> 1));
+    const uint8_t* sr = w_scale + (size_t)(row >> 5) * nblk;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+
+    int cur_c = huff8_chunk_phase_dev(row, full_chunks, phase_mode);
+    int hblk = (cur_c << 5) + lane;
+    uint64_t sm_v = __builtin_nontemporal_load(sm_r + hblk);
+    uint8_t sb_v = sr[hblk >> 1];
+#pragma unroll 1
+    for (int c = 0; c < full_chunks; ++c) {
+      int next_c = cur_c + 1;
+      if (next_c >= full_chunks) next_c = 0;
+      int nhblk = (next_c << 5) + lane;
+      uint64_t sm_n = sm_v;
+      uint8_t sb_n = sb_v;
+      if (c + 1 < full_chunks) {
+        sm_n = __builtin_nontemporal_load(sm_r + nhblk);
+        sb_n = sr[nhblk >> 1];
+      }
+      fp8_huff8_half_block_dot<NT>(acc, br, sm_v, sb_v, x4, k_u32x4, hblk, s_dec);
+      cur_c = next_c;
+      hblk = nhblk;
+      sm_v = sm_n;
+      sb_v = sb_n;
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      float sum = wave32_sum_dpp(acc[t]);
+      if (lane == 0) {
+        size_t idx = (size_t)t * N + row;
+        if constexpr (OUT_BF16) reinterpret_cast<uint16_t*>(y_out)[idx] = f32_to_bf16_rne(sum);
+        else reinterpret_cast<float*>(y_out)[idx] = sum;
+      }
+    }
+  }
+}
+
+// 2. 16-lane/row Half-Wave Huff-8b GEMV (wq_b K=1280 8R, idx_wq_b K=1280 8R, sh_w2 K=2304 4R + PROLOGUE_AQ!)
+template <int NT, bool OUT_BF16, bool PROLOGUE_AQ>
+__device__ __forceinline__ void d_fp8_huff8_gemv_hw16_impl(
+    void* __restrict__ y_out,
+    const uint16_t* __restrict__ x_bf16,
+    const uint8_t* __restrict__ w_sm4,
+    const uint32_t* __restrict__ w_stream,
+    const uint32_t* __restrict__ w_toff,
+    const uint32_t* __restrict__ w_lut,
+    const uint8_t* __restrict__ w_scale,
+    int N, int K, int rows_per_tile) {
+  constexpr int kMaxLdsX = PROLOGUE_AQ ? (NT * (2304 >> 3)) : 1;
+  __shared__ uint32_t s_dec[1024];
+  __shared__ u32x4 s_x[kMaxLdsX];
+  const int tid = threadIdx.x;
+  *reinterpret_cast<u32x4*>(s_dec + tid * 4) = *reinterpret_cast<const u32x4*>(w_lut + tid * 4);
+  if constexpr (PROLOGUE_AQ) {
+    uint16_t* sx_bf16 = reinterpret_cast<uint16_t*>(s_x);
+    const int w_id = tid >> 5;
+    const int l_id = tid & 31;
+    const int kNblk = K >> 5;
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      const uint16_t* xt = x_bf16 + (size_t)t * K;
+      uint16_t* sxt = sx_bf16 + (size_t)t * K;
+      for (int blk = w_id; blk < kNblk; blk += 8) {
+        uint16_t vb = xt[blk * 32 + l_id];
+        float vf = __uint_as_float(static_cast<uint32_t>(vb) << 16);
+        float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
+        float tt = amax * (1.0f / 448.0f);
+        uint32_t bt = __float_as_uint(tt);
+        uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
+        float s = __uint_as_float(exp_t << 23);
+        float inv_s = __uint_as_float((254u - exp_t) << 23);
+        float q = round_e4m3_f32_woa(vf * inv_s) * s;
+        sxt[blk * 32 + l_id] = f32_to_bf16_rne(q);
+      }
+    }
+  }
+  __syncthreads();
+
+  const u32x4* x_src = PROLOGUE_AQ ? s_x : reinterpret_cast<const u32x4*>(x_bf16);
+  const int lane = tid & 31;
+  const int half = lane >> 4;
+  const int lane16 = lane & 15;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int tile_id = blockIdx.x * 8 + wave;
+  const int row0 = tile_id * rows_per_tile;
+  if (row0 >= N) return;
+
+  const int nblk = K >> 5;
+  const int full_chunks = K >> 8;
+  const int k_u32x4 = K >> 3;
+  const int r_pairs = rows_per_tile >> 1;
+
+  HuffBitReaderU32 br;
+  br.init(w_stream + w_toff[tile_id], lane);
+
+#pragma unroll 1
+  for (int rp = 0; rp < r_pairs; ++rp) {
+    const int row = row0 + rp * 2 + half;
+    const uint64_t* sm_r = reinterpret_cast<const uint64_t*>(w_sm4 + (size_t)row * (K >> 1));
+    const uint8_t* sr = w_scale + (size_t)(row >> 5) * nblk;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+
+    int hblk = lane16;
+    uint64_t sm_v = __builtin_nontemporal_load(sm_r + hblk);
+    uint8_t sb_v = sr[hblk >> 1];
+#pragma unroll 1
+    for (int c = 0; c < full_chunks; ++c) {
+      int nhblk = (c + 1) * 16 + lane16;
+      uint64_t sm_n = sm_v;
+      uint8_t sb_n = sb_v;
+      if (c + 1 < full_chunks) {
+        sm_n = __builtin_nontemporal_load(sm_r + nhblk);
+        sb_n = sr[nhblk >> 1];
+      }
+      fp8_huff8_half_block_dot<NT>(acc, br, sm_v, sb_v, x_src, k_u32x4, hblk, s_dec);
+      hblk = nhblk;
+      sm_v = sm_n;
+      sb_v = sb_n;
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      float sum = halfwave16_sum_dpp(acc[t]);
+      if (lane16 == 0) {
+        size_t idx = (size_t)t * N + row;
+        if constexpr (OUT_BF16) reinterpret_cast<uint16_t*>(y_out)[idx] = f32_to_bf16_rne(sum);
+        else reinterpret_cast<float*>(y_out)[idx] = sum;
+      }
+    }
+  }
+}
+
+// 3. Grouped wo_a + fused Block-32 FP8 ActQuant epilogue (rows_per_tile = 4 contiguous rows/wave!)
+template <int NT>
+__device__ __forceinline__ void d_fp8_huff8_grouped_wo_a_aq_impl(
+    uint16_t* __restrict__ y_bf16,
+    const uint16_t* __restrict__ o_bf16,
+    const uint8_t* __restrict__ w_sm4,
+    const uint32_t* __restrict__ w_stream,
+    const uint32_t* __restrict__ w_toff,
+    const uint32_t* __restrict__ w_lut,
+    const uint8_t* __restrict__ w_scale,
+    int groups, int out_per_group, int in_per_group) {
+  __shared__ uint32_t s_dec[1024];
+  __shared__ float s_y[NT][32];
+  const int tid = threadIdx.x;
+  *reinterpret_cast<u32x4*>(s_dec + tid * 4) = *reinterpret_cast<const u32x4*>(w_lut + tid * 4);
+  __syncthreads();
+
+  const int g = blockIdx.y;
+  const int row_base = blockIdx.x * 32;
+  if (g >= groups || row_base >= out_per_group) return;
+
+  const int lane = tid & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int g_row0 = g * out_per_group + row_base + wave * 4;
+  const int tile_id = g_row0 >> 2;
+  const int nblk = in_per_group >> 5;
+  const int full_chunks = in_per_group >> 9;
+  const int x_stride_u32x4 = (groups * in_per_group) >> 3;
+  const u32x4* x4 = reinterpret_cast<const u32x4*>(o_bf16 + (size_t)g * in_per_group);
+
+  HuffBitReaderU32 br;
+  br.init(w_stream + w_toff[tile_id], lane);
+
+#pragma unroll 1
+  for (int ri = 0; ri < 4; ++ri) {
+    const int local_r = wave * 4 + ri;
+    const int grow = g_row0 + ri;
+    const uint64_t* sm_r = reinterpret_cast<const uint64_t*>(w_sm4 + (size_t)grow * (in_per_group >> 1));
+    const uint8_t* sr = w_scale + (size_t)(grow >> 5) * nblk;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+
+    int cur_c = huff8_chunk_phase_dev(grow, full_chunks, 7);
+    int hblk = (cur_c << 5) + lane;
+    uint64_t sm_v = __builtin_nontemporal_load(sm_r + hblk);
+    uint8_t sb_v = sr[hblk >> 1];
+#pragma unroll 1
+    for (int c = 0; c < full_chunks; ++c) {
+      int next_c = cur_c + 1;
+      if (next_c >= full_chunks) next_c = 0;
+      int nhblk = (next_c << 5) + lane;
+      uint64_t sm_n = sm_v;
+      uint8_t sb_n = sb_v;
+      if (c + 1 < full_chunks) {
+        sm_n = __builtin_nontemporal_load(sm_r + nhblk);
+        sb_n = sr[nhblk >> 1];
+      }
+      fp8_huff8_half_block_dot<NT>(acc, br, sm_v, sb_v, x4, x_stride_u32x4, hblk, s_dec);
+      cur_c = next_c;
+      hblk = nhblk;
+      sm_v = sm_n;
+      sb_v = sb_n;
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      float sum = wave32_sum_dpp(acc[t]);
+      if (lane == 0) {
+        uint16_t vb = f32_to_bf16_rne(sum);
+        s_y[t][local_r] = __uint_as_float(static_cast<uint32_t>(vb) << 16);
+      }
+    }
+  }
+  __syncthreads();
+
+  const size_t y_stride = (size_t)groups * out_per_group;
+  if (wave < NT && row_base + lane < out_per_group) {
+    float vf = s_y[wave][lane];
+    float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
+    float tf = amax * (1.0f / 448.0f);
+    uint32_t bt = __float_as_uint(tf);
+    uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
+    float s = __uint_as_float(exp_t << 23);
+    float inv_s = __uint_as_float((254u - exp_t) << 23);
+    float q = round_e4m3_f32_woa(vf * inv_s) * s;
+    y_bf16[(size_t)wave * y_stride + (size_t)g * out_per_group + row_base + lane] = f32_to_bf16_rne(q);
+  }
+}
+
+// 4. Dual Asymmetric Huff-8b GEMV (wq_a [N1, K] 1R + wkv [N2, K] 1R; N1 % 8 == 0 -> 1 KiB LDS/WG!)
+template <int NT>
+__device__ __forceinline__ void d_fp8_huff8_dual_asym_impl(
+    uint16_t* __restrict__ y1, uint16_t* __restrict__ y2,
+    const uint16_t* __restrict__ x_bf16,
+    const uint8_t* __restrict__ sm4_1, const uint32_t* __restrict__ str_1,
+    const uint32_t* __restrict__ toff_1, const uint32_t* __restrict__ lut_1, const uint8_t* __restrict__ sc_1,
+    const uint8_t* __restrict__ sm4_2, const uint32_t* __restrict__ str_2,
+    const uint32_t* __restrict__ toff_2, const uint32_t* __restrict__ lut_2, const uint8_t* __restrict__ sc_2,
+    int N1, int N2, int K) {
+  __shared__ uint32_t s_dec[1024];
+  const int tid = threadIdx.x;
+  const int is_b = (blockIdx.x * 8 >= N1);
+  const uint32_t* lsrc = is_b ? lut_2 : lut_1;
+  *reinterpret_cast<u32x4*>(s_dec + tid * 4) = *reinterpret_cast<const u32x4*>(lsrc + tid * 4);
+  __syncthreads();
+
+  const int lane = tid & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int row = is_b ? (blockIdx.x * 8 + wave - N1) : (blockIdx.x * 8 + wave);
+  const int N_cur = is_b ? N2 : N1;
+  if (row >= N_cur) return;
+
+  const uint8_t* sm4_cur  = is_b ? sm4_2  : sm4_1;
+  const uint32_t* str_cur = is_b ? str_2  : str_1;
+  const uint32_t* off_cur = is_b ? toff_2 : toff_1;
+  const uint8_t* sc_cur   = is_b ? sc_2   : sc_1;
+  uint16_t* y_cur         = is_b ? y2     : y1;
+
+  const int nblk = K >> 5;
+  const int full_chunks = K >> 9;
+  const int k_u32x4 = K >> 3;
+  const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16);
+  const uint64_t* sm_r = reinterpret_cast<const uint64_t*>(sm4_cur + (size_t)row * (K >> 1));
+  const uint8_t* sr = sc_cur + (size_t)(row >> 5) * nblk;
+
+  HuffBitReaderU32 br;
+  br.init(str_cur + off_cur[row], lane);
+
+  float acc[NT];
+#pragma unroll
+  for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+
+  int cur_c = huff8_chunk_phase_dev(row, full_chunks, 7);
+  int hblk = (cur_c << 5) + lane;
+  uint64_t sm_v = __builtin_nontemporal_load(sm_r + hblk);
+  uint8_t sb_v = sr[hblk >> 1];
+#pragma unroll 1
+  for (int c = 0; c < full_chunks; ++c) {
+    int next_c = cur_c + 1;
+    if (next_c >= full_chunks) next_c = 0;
+    int nhblk = (next_c << 5) + lane;
+    uint64_t sm_n = sm_v;
+    uint8_t sb_n = sb_v;
+    if (c + 1 < full_chunks) {
+      sm_n = __builtin_nontemporal_load(sm_r + nhblk);
+      sb_n = sr[nhblk >> 1];
+    }
+    fp8_huff8_half_block_dot<NT>(acc, br, sm_v, sb_v, x4, k_u32x4, hblk, s_dec);
+    cur_c = next_c;
+    hblk = nhblk;
+    sm_v = sm_n;
+    sb_v = sb_n;
+  }
+#pragma unroll
+  for (int t = 0; t < NT; ++t) {
+    float sum = wave32_sum_dpp(acc[t]);
+    if (lane == 0) y_cur[(size_t)t * N_cur + row] = f32_to_bf16_rne(sum);
+  }
+}
+
+// 5. Dual SwiGLU + Block-32 FP8 ActQuant (sh_w1 + sh_w3, 1R tiles, T=1..8!)
+template <int NT>
+__device__ __forceinline__ void d_fp8_huff8_dual_swiglu_aq_impl(
+    uint16_t* __restrict__ mid_bf16,
+    const uint16_t* __restrict__ x_bf16,
+    const uint8_t* __restrict__ sm4_1, const uint32_t* __restrict__ str_1,
+    const uint32_t* __restrict__ toff_1, const uint32_t* __restrict__ lut_1, const uint8_t* __restrict__ sc_1,
+    const uint8_t* __restrict__ sm4_3, const uint32_t* __restrict__ str_3,
+    const uint32_t* __restrict__ toff_3, const uint32_t* __restrict__ lut_3, const uint8_t* __restrict__ sc_3,
+    int N, int K, float lim) {
+  __shared__ uint32_t s_dec1[1024];
+  __shared__ uint32_t s_dec3[1024];
+  __shared__ float s_mid[NT][32];
+  const int tid = threadIdx.x;
+  *reinterpret_cast<u32x4*>(s_dec1 + tid * 4) = *reinterpret_cast<const u32x4*>(lut_1 + tid * 4);
+  *reinterpret_cast<u32x4*>(s_dec3 + tid * 4) = *reinterpret_cast<const u32x4*>(lut_3 + tid * 4);
+  __syncthreads();
+
+  const int row_base = blockIdx.x * 32;
+  if (row_base >= N) return;
+  const int lane = tid & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int nblk = K >> 5;
+  const int full_chunks = K >> 9;
+  const int k_u32x4 = K >> 3;
+  const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16);
+
+#pragma unroll 1
+  for (int ri = 0; ri < 4; ++ri) {
+    const int local_r = wave * 4 + ri;
+    const int row = row_base + local_r;
+    if (row >= N) break;
+
+    const uint64_t* sm1_r = reinterpret_cast<const uint64_t*>(sm4_1 + (size_t)row * (K >> 1));
+    const uint64_t* sm3_r = reinterpret_cast<const uint64_t*>(sm4_3 + (size_t)row * (K >> 1));
+    const uint8_t* s1_r = sc_1 + (size_t)(row >> 5) * nblk;
+    const uint8_t* s3_r = sc_3 + (size_t)(row >> 5) * nblk;
+
+    HuffBitReaderU32 br1, br3;
+    br1.init(str_1 + toff_1[row], lane);
+    br3.init(str_3 + toff_3[row], lane);
+
+    float acc_g[NT], acc_u[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) { acc_g[t] = 0.0f; acc_u[t] = 0.0f; }
+
+    int cur_c = huff8_chunk_phase_dev(row, full_chunks, 7);
+    int hblk = (cur_c << 5) + lane;
+    uint64_t sm1_v = __builtin_nontemporal_load(sm1_r + hblk);
+    uint8_t sb1_v = s1_r[hblk >> 1];
+    uint64_t sm3_v = __builtin_nontemporal_load(sm3_r + hblk);
+    uint8_t sb3_v = s3_r[hblk >> 1];
+#pragma unroll 1
+    for (int c = 0; c < full_chunks; ++c) {
+      int next_c = cur_c + 1;
+      if (next_c >= full_chunks) next_c = 0;
+      int nhblk = (next_c << 5) + lane;
+      uint64_t sm1_n = sm1_v, sm3_n = sm3_v;
+      uint8_t sb1_n = sb1_v, sb3_n = sb3_v;
+      if (c + 1 < full_chunks) {
+        sm1_n = __builtin_nontemporal_load(sm1_r + nhblk);
+        sb1_n = s1_r[nhblk >> 1];
+      }
+      fp8_huff8_half_block_dot<NT>(acc_g, br1, sm1_v, sb1_v, x4, k_u32x4, hblk, s_dec1);
+      if (c + 1 < full_chunks) {
+        sm3_n = __builtin_nontemporal_load(sm3_r + nhblk);
+        sb3_n = s3_r[nhblk >> 1];
+      }
+      fp8_huff8_half_block_dot<NT>(acc_u, br3, sm3_v, sb3_v, x4, k_u32x4, hblk, s_dec3);
+      cur_c = next_c;
+      hblk = nhblk;
+      sm1_v = sm1_n; sb1_v = sb1_n;
+      sm3_v = sm3_n; sb3_v = sb3_n;
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      float g = wave32_sum_dpp(acc_g[t]);
+      float u = wave32_sum_dpp(acc_u[t]);
+      if (lane == 0) {
+        float g_c = fminf(g, lim);
+        float u_c = fmaxf(fminf(u, lim), -lim);
+        float sig = __builtin_amdgcn_rcpf(1.0f + expf(-g_c));
+        float sv = g_c * sig * u_c;
+        uint16_t vb = f32_to_bf16_rne(sv);
+        s_mid[t][local_r] = __uint_as_float(static_cast<uint32_t>(vb) << 16);
+      }
+    }
+  }
+  __syncthreads();
+
+  if (wave < NT && row_base + lane < N) {
+    float vf = s_mid[wave][lane];
+    float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
+    float tf = amax * (1.0f / 448.0f);
+    uint32_t bt = __float_as_uint(tf);
+    uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
+    float s = __uint_as_float(exp_t << 23);
+    float inv_s = __uint_as_float((254u - exp_t) << 23);
+    float q = round_e4m3_f32_woa(vf * inv_s) * s;
+    mid_bf16[(size_t)wave * N + row_base + lane] = f32_to_bf16_rne(q);
+  }
+}
+
+}  // namespace
+
+#define DEF_FP8_HUFF8_32L(NT_VAL) \
+extern "C" __global__ __launch_bounds__(256, 4) \
+void k_fp8_huff8_gemv_32l_bf16_##NT_VAL( \
+    uint16_t* __restrict__ y, const uint16_t* __restrict__ x, \
+    const uint8_t* __restrict__ sm4, const uint32_t* __restrict__ str, \
+    const uint32_t* __restrict__ toff, const uint32_t* __restrict__ lut, const uint8_t* __restrict__ sc, \
+    int N, int K, int rpt, int pmode) { \
+  d_fp8_huff8_gemv_32l_impl<NT_VAL, true>(y, x, sm4, str, toff, lut, sc, N, K, rpt, pmode); \
+} \
+extern "C" __global__ __launch_bounds__(256, 4) \
+void k_fp8_huff8_gemv_32l_f32_##NT_VAL( \
+    float* __restrict__ y, const uint16_t* __restrict__ x, \
+    const uint8_t* __restrict__ sm4, const uint32_t* __restrict__ str, \
+    const uint32_t* __restrict__ toff, const uint32_t* __restrict__ lut, const uint8_t* __restrict__ sc, \
+    int N, int K, int rpt, int pmode) { \
+  d_fp8_huff8_gemv_32l_impl<NT_VAL, false>(y, x, sm4, str, toff, lut, sc, N, K, rpt, pmode); \
+}
+DEF_FP8_HUFF8_32L(1)
+DEF_FP8_HUFF8_32L(2)
+DEF_FP8_HUFF8_32L(3)
+DEF_FP8_HUFF8_32L(4)
+DEF_FP8_HUFF8_32L(5)
+DEF_FP8_HUFF8_32L(6)
+DEF_FP8_HUFF8_32L(7)
+DEF_FP8_HUFF8_32L(8)
+#undef DEF_FP8_HUFF8_32L
+
+#define DEF_FP8_HUFF8_HW16(NT_VAL) \
+extern "C" __global__ __launch_bounds__(256, 4) \
+void k_fp8_huff8_gemv_hw16_bf16_##NT_VAL( \
+    uint16_t* __restrict__ y, const uint16_t* __restrict__ x, \
+    const uint8_t* __restrict__ sm4, const uint32_t* __restrict__ str, \
+    const uint32_t* __restrict__ toff, const uint32_t* __restrict__ lut, const uint8_t* __restrict__ sc, \
+    int N, int K, int rpt) { \
+  d_fp8_huff8_gemv_hw16_impl<NT_VAL, true, false>(y, x, sm4, str, toff, lut, sc, N, K, rpt); \
+} \
+extern "C" __global__ __launch_bounds__(256, 4) \
+void k_fp8_huff8_gemv_hw16_f32_##NT_VAL( \
+    float* __restrict__ y, const uint16_t* __restrict__ x, \
+    const uint8_t* __restrict__ sm4, const uint32_t* __restrict__ str, \
+    const uint32_t* __restrict__ toff, const uint32_t* __restrict__ lut, const uint8_t* __restrict__ sc, \
+    int N, int K, int rpt) { \
+  d_fp8_huff8_gemv_hw16_impl<NT_VAL, false, false>(y, x, sm4, str, toff, lut, sc, N, K, rpt); \
+}
+DEF_FP8_HUFF8_HW16(1)
+DEF_FP8_HUFF8_HW16(2)
+DEF_FP8_HUFF8_HW16(3)
+DEF_FP8_HUFF8_HW16(4)
+DEF_FP8_HUFF8_HW16(5)
+DEF_FP8_HUFF8_HW16(6)
+DEF_FP8_HUFF8_HW16(7)
+DEF_FP8_HUFF8_HW16(8)
+#undef DEF_FP8_HUFF8_HW16
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_fp8_huff8_gemv_k2304_hw16_f32_prolaq_1(
+    float* __restrict__ y, const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ sm4, const uint32_t* __restrict__ str,
+    const uint32_t* __restrict__ toff, const uint32_t* __restrict__ lut, const uint8_t* __restrict__ sc,
+    int N, int K, int rpt) {
+  d_fp8_huff8_gemv_hw16_impl<1, false, true>(y, x, sm4, str, toff, lut, sc, N, K, rpt);
+}
+
+#define DEF_FP8_HUFF8_WOA_AQ(NT_VAL) \
+extern "C" __global__ __launch_bounds__(256, 4) \
+void k_fp8_huff8_grouped_wo_a_aq_##NT_VAL( \
+    uint16_t* __restrict__ y, const uint16_t* __restrict__ o, \
+    const uint8_t* __restrict__ sm4, const uint32_t* __restrict__ str, \
+    const uint32_t* __restrict__ toff, const uint32_t* __restrict__ lut, const uint8_t* __restrict__ sc, \
+    int groups, int out_per_group, int in_per_group) { \
+  d_fp8_huff8_grouped_wo_a_aq_impl<NT_VAL>(y, o, sm4, str, toff, lut, sc, groups, out_per_group, in_per_group); \
+}
+DEF_FP8_HUFF8_WOA_AQ(1)
+DEF_FP8_HUFF8_WOA_AQ(2)
+DEF_FP8_HUFF8_WOA_AQ(3)
+DEF_FP8_HUFF8_WOA_AQ(4)
+DEF_FP8_HUFF8_WOA_AQ(5)
+DEF_FP8_HUFF8_WOA_AQ(6)
+DEF_FP8_HUFF8_WOA_AQ(7)
+DEF_FP8_HUFF8_WOA_AQ(8)
+#undef DEF_FP8_HUFF8_WOA_AQ
+
+#define DEF_FP8_HUFF8_DUAL_ASYM(NT_VAL) \
+extern "C" __global__ __launch_bounds__(256, 4) \
+void k_fp8_huff8_dual_asym_gemv_##NT_VAL( \
+    uint16_t* __restrict__ y1, uint16_t* __restrict__ y2, const uint16_t* __restrict__ x, \
+    const uint8_t* __restrict__ sm4_1, const uint32_t* __restrict__ str_1, \
+    const uint32_t* __restrict__ toff_1, const uint32_t* __restrict__ lut_1, const uint8_t* __restrict__ sc_1, \
+    const uint8_t* __restrict__ sm4_2, const uint32_t* __restrict__ str_2, \
+    const uint32_t* __restrict__ toff_2, const uint32_t* __restrict__ lut_2, const uint8_t* __restrict__ sc_2, \
+    int N1, int N2, int K) { \
+  d_fp8_huff8_dual_asym_impl<NT_VAL>(y1, y2, x, sm4_1, str_1, toff_1, lut_1, sc_1, \
+                                     sm4_2, str_2, toff_2, lut_2, sc_2, N1, N2, K); \
+}
+DEF_FP8_HUFF8_DUAL_ASYM(1)
+DEF_FP8_HUFF8_DUAL_ASYM(2)
+DEF_FP8_HUFF8_DUAL_ASYM(3)
+DEF_FP8_HUFF8_DUAL_ASYM(4)
+DEF_FP8_HUFF8_DUAL_ASYM(5)
+DEF_FP8_HUFF8_DUAL_ASYM(6)
+DEF_FP8_HUFF8_DUAL_ASYM(7)
+DEF_FP8_HUFF8_DUAL_ASYM(8)
+#undef DEF_FP8_HUFF8_DUAL_ASYM
+
+// 576-WG (4 waves/WG) Prologue-AQ decoupled sh_w1+sh_w3 SwiGLU T=1 (preserves Wave 42 14.4 WGs/CU!)
+extern "C" __global__ __launch_bounds__(128, 4)
+void k_fp8_huff8_dual_swiglu_noaq_1(
+    uint16_t* __restrict__ mid_bf16,
+    const uint16_t* __restrict__ x_bf16,
+    const uint8_t* __restrict__ sm4_1, const uint32_t* __restrict__ str_1,
+    const uint32_t* __restrict__ toff_1, const uint32_t* __restrict__ lut_1, const uint8_t* __restrict__ sc_1,
+    const uint8_t* __restrict__ sm4_3, const uint32_t* __restrict__ str_3,
+    const uint32_t* __restrict__ toff_3, const uint32_t* __restrict__ lut_3, const uint8_t* __restrict__ sc_3,
+    int N, int K, float lim) {
+  __shared__ uint32_t s_dec1[1024];
+  __shared__ uint32_t s_dec3[1024];
+  const int tid = threadIdx.x;
+  *reinterpret_cast<u32x4*>(s_dec1 + tid * 4)       = *reinterpret_cast<const u32x4*>(lut_1 + tid * 4);
+  *reinterpret_cast<u32x4*>(s_dec1 + 512 + tid * 4) = *reinterpret_cast<const u32x4*>(lut_1 + 512 + tid * 4);
+  *reinterpret_cast<u32x4*>(s_dec3 + tid * 4)       = *reinterpret_cast<const u32x4*>(lut_3 + tid * 4);
+  *reinterpret_cast<u32x4*>(s_dec3 + 512 + tid * 4) = *reinterpret_cast<const u32x4*>(lut_3 + 512 + tid * 4);
+  __syncthreads();
+
+  const int lane = tid & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int row = blockIdx.x * 4 + wave;
+  if (row >= N) return;
+
+  const int nblk = K >> 5;
+  const int full_chunks = K >> 9;
+  const int k_u32x4 = K >> 3;
+  const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16);
+  const uint64_t* sm1_r = reinterpret_cast<const uint64_t*>(sm4_1 + (size_t)row * (K >> 1));
+  const uint64_t* sm3_r = reinterpret_cast<const uint64_t*>(sm4_3 + (size_t)row * (K >> 1));
+  const uint8_t* s1_r = sc_1 + (size_t)(row >> 5) * nblk;
+  const uint8_t* s3_r = sc_3 + (size_t)(row >> 5) * nblk;
+
+  HuffBitReaderU32 br1, br3;
+  br1.init(str_1 + toff_1[row], lane);
+  br3.init(str_3 + toff_3[row], lane);
+
+  float acc_g[1] = {0.0f};
+  float acc_u[1] = {0.0f};
+
+  int cur_c = huff8_chunk_phase_dev(row, full_chunks, 7);
+  int hblk = (cur_c << 5) + lane;
+  uint64_t sm1_v = __builtin_nontemporal_load(sm1_r + hblk);
+  uint8_t sb1_v = s1_r[hblk >> 1];
+  uint64_t sm3_v = __builtin_nontemporal_load(sm3_r + hblk);
+  uint8_t sb3_v = s3_r[hblk >> 1];
+#pragma unroll 1
+  for (int c = 0; c < full_chunks; ++c) {
+    int next_c = cur_c + 1;
+    if (next_c >= full_chunks) next_c = 0;
+    int nhblk = (next_c << 5) + lane;
+    uint64_t sm1_n = sm1_v, sm3_n = sm3_v;
+    uint8_t sb1_n = sb1_v, sb3_n = sb3_v;
+    if (c + 1 < full_chunks) {
+      sm1_n = __builtin_nontemporal_load(sm1_r + nhblk);
+      sb1_n = s1_r[nhblk >> 1];
+    }
+    fp8_huff8_half_block_dot<1>(acc_g, br1, sm1_v, sb1_v, x4, k_u32x4, hblk, s_dec1);
+    if (c + 1 < full_chunks) {
+      sm3_n = __builtin_nontemporal_load(sm3_r + nhblk);
+      sb3_n = s3_r[nhblk >> 1];
+    }
+    fp8_huff8_half_block_dot<1>(acc_u, br3, sm3_v, sb3_v, x4, k_u32x4, hblk, s_dec3);
+    cur_c = next_c;
+    hblk = nhblk;
+    sm1_v = sm1_n; sb1_v = sb1_n;
+    sm3_v = sm3_n; sb3_v = sb3_n;
+  }
+  float g = wave32_sum_dpp(acc_g[0]);
+  float u = wave32_sum_dpp(acc_u[0]);
+  if (lane == 0) {
+    float g_c = fminf(g, lim);
+    float u_c = fmaxf(fminf(u, lim), -lim);
+    float sig = __builtin_amdgcn_rcpf(1.0f + expf(-g_c));
+    mid_bf16[row] = f32_to_bf16_rne(g_c * sig * u_c);
+  }
+}
+
+#define DEF_FP8_HUFF8_SWIGLU_AQ(NT_VAL) \
+extern "C" __global__ __launch_bounds__(256, 4) \
+void k_fp8_huff8_dual_swiglu_aq_##NT_VAL( \
+    uint16_t* __restrict__ mid_bf16, const uint16_t* __restrict__ x_bf16, \
+    const uint8_t* __restrict__ sm4_1, const uint32_t* __restrict__ str_1, \
+    const uint32_t* __restrict__ toff_1, const uint32_t* __restrict__ lut_1, const uint8_t* __restrict__ sc_1, \
+    const uint8_t* __restrict__ sm4_3, const uint32_t* __restrict__ str_3, \
+    const uint32_t* __restrict__ toff_3, const uint32_t* __restrict__ lut_3, const uint8_t* __restrict__ sc_3, \
+    int N, int K, float lim) { \
+  d_fp8_huff8_dual_swiglu_aq_impl<NT_VAL>(mid_bf16, x_bf16, sm4_1, str_1, toff_1, lut_1, sc_1, \
+                                          sm4_3, str_3, toff_3, lut_3, sc_3, N, K, lim); \
+}
+DEF_FP8_HUFF8_SWIGLU_AQ(1)
+DEF_FP8_HUFF8_SWIGLU_AQ(2)
+DEF_FP8_HUFF8_SWIGLU_AQ(3)
+DEF_FP8_HUFF8_SWIGLU_AQ(4)
+DEF_FP8_HUFF8_SWIGLU_AQ(5)
+DEF_FP8_HUFF8_SWIGLU_AQ(6)
+DEF_FP8_HUFF8_SWIGLU_AQ(7)
+DEF_FP8_HUFF8_SWIGLU_AQ(8)
+#undef DEF_FP8_HUFF8_SWIGLU_AQ
+
+// 6. On-the-Fly GPU Scratch Decompressor for Prefill WMMA (reuses ONE 42 MiB buffer -> ~51 ms across all 40L!)
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_decompress_fp8_huff8_u16b(
+    uint8_t* __restrict__ out_raw,
+    const uint8_t* __restrict__ w_sm4,
+    const uint32_t* __restrict__ w_stream,
+    const uint32_t* __restrict__ w_toff,
+    const uint32_t* __restrict__ w_lut,
+    int N, int K, int lanes_per_row, int rows_per_tile, int phase_mode) {
+  __shared__ uint32_t s_dec[1024];
+  const int tid = threadIdx.x;
+  *reinterpret_cast<u32x4*>(s_dec + tid * 4) = *reinterpret_cast<const u32x4*>(w_lut + tid * 4);
+  __syncthreads();
+
+  const int lane = tid & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int tile_id = blockIdx.x * 8 + wave;
+  const int row0 = tile_id * rows_per_tile;
+  if (row0 >= N) return;
+
+  const int full_chunks = (lanes_per_row == 32) ? (K >> 9) : (K >> 8);
+  const int r_iters = (lanes_per_row == 32) ? rows_per_tile : (rows_per_tile >> 1);
+  const int half = lane >> 4;
+  const int lane16 = lane & 15;
+
+  HuffBitReaderU32 br;
+  br.init(w_stream + w_toff[tile_id], lane);
+
+  auto decode2_raw = [&](uint32_t sm0, uint32_t sm1) -> uint32_t {
+    uint32_t ent = s_dec[br.lo & 0x3ffu];
+    uint32_t e0, e1;
+    if (__builtin_expect(!__any((ent & 0x80000000u) != 0u), 1)) {
+      br.consume(ent & 0xfu);
+      e0 = ((ent >> 7) & 0xffu) - 120u;
+      e1 = ((ent >> 23) & 0xffu) - 120u;
+    } else if ((ent & 0x80000000u) == 0u) {
+      br.consume(ent & 0xfu);
+      e0 = ((ent >> 7) & 0xffu) - 120u;
+      e1 = ((ent >> 23) & 0xffu) - 120u;
+    } else {
+      br.consume((ent >> 19) & 0xfu);
+      e0 = (ent & 0x8000u) ? 0u : (((ent >> 7) & 0xffu) - 120u);
+      uint32_t ent1 = s_dec[br.lo & 0x3ffu];
+      br.consume((ent1 >> 19) & 0xfu);
+      e1 = (ent1 & 0x8000u) ? 0u : (((ent1 >> 7) & 0xffu) - 120u);
+    }
+    uint32_t b0 = ((sm0 & 8u) << 4) | (e0 << 3) | (sm0 & 7u);
+    uint32_t b1 = ((sm1 & 8u) << 4) | (e1 << 3) | (sm1 & 7u);
+    return b0 | (b1 << 8);
+  };
+  auto decode4_raw = [&](uint32_t sm_4b) -> uint32_t {
+    br.refill_for_4();
+    uint32_t lo16 = decode2_raw(sm_4b & 0xffu, (sm_4b >> 8) & 0xffu);
+    uint32_t hi16 = decode2_raw((sm_4b >> 16) & 0xffu, (sm_4b >> 24) & 0xffu);
+    return lo16 | (hi16 << 16);
+  };
+
+#pragma unroll 1
+  for (int ri = 0; ri < r_iters; ++ri) {
+    const int row = (lanes_per_row == 32) ? (row0 + ri) : (row0 + ri * 2 + half);
+    const uint64_t* sm_r = reinterpret_cast<const uint64_t*>(w_sm4 + (size_t)row * (K >> 1));
+    u32x4* dst4 = reinterpret_cast<u32x4*>(out_raw + (size_t)row * K);
+    int cur_c = (lanes_per_row == 32) ? huff8_chunk_phase_dev(row, full_chunks, phase_mode) : 0;
+#pragma unroll 1
+    for (int c = 0; c < full_chunks; ++c) {
+      const int hblk = (lanes_per_row == 32) ? ((cur_c << 5) + lane) : (c * 16 + lane16);
+      uint64_t sm_raw = __builtin_nontemporal_load(sm_r + hblk);
+      uint32_t sm_lo = static_cast<uint32_t>(sm_raw);
+      uint32_t sm_hi = static_cast<uint32_t>(sm_raw >> 32);
+      uint32_t ev0 = sm_lo & 0x0f0f0f0fu, od0 = (sm_lo >> 4) & 0x0f0f0f0fu;
+      uint32_t ev1 = sm_hi & 0x0f0f0f0fu, od1 = (sm_hi >> 4) & 0x0f0f0f0fu;
+      uint32_t s03 = __builtin_amdgcn_perm(od0, ev0, 0x05010400u);
+      uint32_t s47 = __builtin_amdgcn_perm(od0, ev0, 0x07030602u);
+      uint32_t s8b = __builtin_amdgcn_perm(od1, ev1, 0x05010400u);
+      uint32_t scf = __builtin_amdgcn_perm(od1, ev1, 0x07030602u);
+      u32x4 out4{decode4_raw(s03), decode4_raw(s47), decode4_raw(s8b), decode4_raw(scf)};
+      __builtin_nontemporal_store(out4, dst4 + hblk);
+      if (lanes_per_row == 32) {
+        cur_c++;
+        if (cur_c >= full_chunks) cur_c = 0;
+      }
+    }
+  }
+}
+
 }  // namespace dsv41

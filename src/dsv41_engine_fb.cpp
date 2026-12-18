@@ -475,6 +475,10 @@ void Dsv41EngineFB::alloc_runtime_buffers() {
   b_cur_pos_      = alloc_g(64);
   // Wave 46B-1: 5 MiB reusable scratch for prefill ZipFusion-12 decompress (max(gate_w=3.75M, comp=5.0M)!)
   b_zf12_scratch_ = alloc_g(512ULL * Config::HIDDEN_SIZE * 2ULL);
+  // Wave 46B-2: 42 MiB reusable scratch for prefill Huff-8b FP8 WMMA decompress (max(wq_b=40M, wo_b=40M, sh_w1+sh_w3=22.5M)!)
+  b_fp8_scratch_    = alloc_g(42ULL * 1024ULL * 1024ULL);
+  b_fp8_scratch_hi_ = b_fp8_scratch_.view(16ULL * 1024ULL * 1024ULL, 16ULL * 1024ULL * 1024ULL);
+  last_fp8_decomp_buf_ = nullptr;
 
   // Zero-copy GPU+NPU shared buffers!
   if (fb_.has_npu()) {
@@ -528,6 +532,7 @@ void Dsv41EngineFB::free_runtime_buffers() {
   if (cache_buf_.valid()) fb_.free_buf(cache_buf_);
   head_screen_ready_ = false;
   markov_q4_ready_ = false;
+  last_fp8_decomp_buf_ = nullptr;
 }
 
 void Dsv41EngineFB::bf16_lin_auto(
@@ -545,6 +550,123 @@ void Dsv41EngineFB::bf16_lin_auto(
   } else {
     kern_.bf16_linear(y, y_off, x, x_off, raw_w, 0, M, N, K, out_bf16);
   }
+}
+
+const FbBuf& Dsv41EngineFB::fp8_get_raw_w(const Fp8LinearFB& lin, size_t scratch_off) {
+  if (!lin.is_compressed()) return lin.w;
+  if (scratch_off == 0) {
+    if (last_fp8_decomp_buf_ != lin.cmp.stream.buf) {
+      kern_.decompress_fp8_huff8_u16b(b_fp8_scratch_, 0, lin.cmp.sm4, lin.cmp.stream, lin.cmp.tile_off, lin.cmp.dec_lut,
+                                      lin.N, lin.K, lin.cmp.lanes_per_row, lin.cmp.rows_per_tile, lin.cmp.phase_mode);
+      last_fp8_decomp_buf_ = lin.cmp.stream.buf;
+    }
+    return b_fp8_scratch_;
+  }
+  last_fp8_decomp_buf_ = nullptr;
+  kern_.decompress_fp8_huff8_u16b(b_fp8_scratch_hi_, 0, lin.cmp.sm4, lin.cmp.stream, lin.cmp.tile_off, lin.cmp.dec_lut,
+                                  lin.N, lin.K, lin.cmp.lanes_per_row, lin.cmp.rows_per_tile, lin.cmp.phase_mode);
+  return b_fp8_scratch_hi_;
+}
+
+void Dsv41EngineFB::fp8_gemv_auto(
+    const FbBuf& y, size_t y_off, const FbBuf& x, size_t x_off,
+    const Fp8LinearFB& lin, int T, int N, int K, bool out_bf16, bool accum_y) {
+  if (lin.is_compressed() && !accum_y && T >= 1 && T <= 8) {
+    kern_.fp8_huff8_gemv(y, y_off, x, x_off,
+                         lin.cmp.sm4, lin.cmp.stream, lin.cmp.tile_off, lin.cmp.dec_lut, lin.s,
+                         T, N, K, lin.cmp.lanes_per_row, lin.cmp.rows_per_tile, lin.cmp.phase_mode, out_bf16);
+  } else {
+    const FbBuf& rw = fp8_get_raw_w(lin, 0);
+    kern_.fp8_gemv(y, y_off, x, x_off, rw, lin.s, T, N, K, out_bf16, accum_y);
+  }
+}
+
+void Dsv41EngineFB::fp8_dual_asym_auto(
+    const FbBuf& y0, const FbBuf& y1, const FbBuf& x,
+    const Fp8LinearFB& l0, const Fp8LinearFB& l1, int T, int N0, int N1, int K) {
+  if (l0.is_compressed() && l1.is_compressed() && T >= 1 && T <= 8) {
+    kern_.fp8_huff8_dual_asym_gemv(
+        y0, y1, x,
+        l0.cmp.sm4, l0.cmp.stream, l0.cmp.tile_off, l0.cmp.dec_lut, l0.s,
+        l1.cmp.sm4, l1.cmp.stream, l1.cmp.tile_off, l1.cmp.dec_lut, l1.s,
+        T, N0, N1, K);
+  } else {
+    kern_.fp8_dual_asym_gemv(y0, y1, x, l0.w, l0.s, l1.w, l1.s, T, N0, N1, K);
+  }
+}
+
+void Dsv41EngineFB::fp8_grouped_wo_a_aq_auto(
+    const FbBuf& y, const FbBuf& o, const Fp8LinearFB& lin,
+    int T, int groups, int out_per_group, int in_per_group) {
+  if (lin.is_compressed() && T >= 1 && T <= 8) {
+    kern_.fp8_huff8_grouped_wo_a_aq(y, o, lin.cmp.sm4, lin.cmp.stream, lin.cmp.tile_off, lin.cmp.dec_lut, lin.s,
+                                    T, groups, out_per_group, in_per_group);
+  } else {
+    kern_.fp8_grouped_wo_a_aq(y, o, lin.w, lin.s, T, groups, out_per_group, in_per_group);
+  }
+}
+
+void Dsv41EngineFB::fp8_dual_swiglu_noaq_t1_auto(
+    const FbBuf& mid, const FbBuf& x,
+    const Fp8LinearFB& l1, const Fp8LinearFB& l3, int N, int K, float limit) {
+  if (l1.is_compressed() && l3.is_compressed()) {
+    kern_.fp8_huff8_dual_swiglu_noaq_t1(
+        mid, x,
+        l1.cmp.sm4, l1.cmp.stream, l1.cmp.tile_off, l1.cmp.dec_lut, l1.s,
+        l3.cmp.sm4, l3.cmp.stream, l3.cmp.tile_off, l3.cmp.dec_lut, l3.s,
+        N, K, limit);
+  } else {
+    kern_.fp8_dual_swiglu_noaq_t1(mid, x, l1.w, l1.s, l3.w, l3.s, N, K, limit);
+  }
+}
+
+void Dsv41EngineFB::fp8_dual_swiglu_aq_auto(
+    const FbBuf& mid, const FbBuf& x,
+    const Fp8LinearFB& l1, const Fp8LinearFB& l3, int T, int N, int K, float limit) {
+  if (l1.is_compressed() && l3.is_compressed() && T >= 1 && T <= 8) {
+    kern_.fp8_huff8_dual_swiglu_aq(
+        mid, x,
+        l1.cmp.sm4, l1.cmp.stream, l1.cmp.tile_off, l1.cmp.dec_lut, l1.s,
+        l3.cmp.sm4, l3.cmp.stream, l3.cmp.tile_off, l3.cmp.dec_lut, l3.s,
+        T, N, K, limit);
+  } else {
+    kern_.fp8_dual_swiglu_aq(mid, x, l1.w, l1.s, l3.w, l3.s, T, N, K, limit);
+  }
+}
+
+void Dsv41EngineFB::fp8_k2304_prolaq_t1_auto(
+    const FbBuf& y, const FbBuf& x, const Fp8LinearFB& lin, int N) {
+  if (lin.is_compressed()) {
+    kern_.fp8_huff8_k2304_prolaq_t1(y, x, lin.cmp.sm4, lin.cmp.stream, lin.cmp.tile_off, lin.cmp.dec_lut, lin.s,
+                                    N, lin.cmp.rows_per_tile);
+  } else {
+    kern_.fp8_gemv_k2304_prolaq_t1(y, x, lin.w, lin.s, N);
+  }
+}
+
+void Dsv41EngineFB::fp8_wmma_auto(
+    const FbBuf& y, size_t y_off, const FbBuf& x, size_t x_off,
+    const Fp8LinearFB& lin, int M, int N, int K, bool out_bf16, bool accum_y,
+    int x_stride, int y_stride) {
+  const FbBuf& rw = fp8_get_raw_w(lin, 0);
+  kern_.fp8_wmma_gemm(y, y_off, x, x_off, rw, lin.s, M, N, K, out_bf16, accum_y, x_stride, y_stride);
+}
+
+void Dsv41EngineFB::fp8_grouped_wo_a_wmma_auto(
+    const FbBuf& y, const FbBuf& o, const Fp8LinearFB& lin,
+    int T, int groups, int out_per_group, int in_per_group,
+    int x_stride, int y_stride, size_t y_off) {
+  const FbBuf& rw = fp8_get_raw_w(lin, 0);
+  kern_.fp8_grouped_wo_a(y, o, rw, lin.s, T, groups, out_per_group, in_per_group, x_stride, y_stride, y_off);
+}
+
+void Dsv41EngineFB::fp8_wmma_w1w3_swiglu_aq_auto(
+    const FbBuf& mid, const FbBuf& x,
+    const Fp8LinearFB& l1, const Fp8LinearFB& l3,
+    int M, int N, int K, float limit) {
+  const FbBuf& rw1 = fp8_get_raw_w(l1, 0);
+  const FbBuf& rw3 = fp8_get_raw_w(l3, 1);
+  kern_.fp8_wmma_w1w3_swiglu_aq(mid, x, rw1, l1.s, rw3, l3.s, M, N, K, limit);
 }
 
 void Dsv41EngineFB::head_argmax_auto(int T) {
@@ -959,7 +1081,7 @@ void Dsv41EngineFB::run_fullbox_linear(const FbBuf& dst, const FbBuf& x,
                                        const Fp8LinearFB& gpu_w, const NpuPackedLinearFB& npu_w,
                                        const FbKernel& npu_k, int M, int N, int K, bool out_bf16, int M_npu) {
   if (!fb_.has_npu() || !opts_.enable_npu_prefill || !npu_w.valid() || !npu_k.valid() || M < 512 || M_npu <= 0) {
-    kern_.fp8_wmma_gemm(dst, 0, x, 0, gpu_w.w, gpu_w.s, M, N, K, out_bf16, false);
+    fp8_wmma_auto(dst, 0, x, 0, gpu_w, M, N, K, out_bf16, false);
     return;
   }
   const int M_gpu = M - M_npu;
@@ -974,7 +1096,7 @@ void Dsv41EngineFB::run_fullbox_linear(const FbBuf& dst, const FbBuf& x,
 
   // (b) Simultaneously: GPU computes rows [0..M_gpu-1] with FP8 4x4 WMMA!
   if (M_gpu > 0) {
-    kern_.fp8_wmma_gemm(dst, 0, x, 0, gpu_w.w, gpu_w.s, M_gpu, N, K, out_bf16, false);
+    fp8_wmma_auto(dst, 0, x, 0, gpu_w, M_gpu, N, K, out_bf16, false);
   }
 
   // (c) XDNA 2 NPU waits in hardware on sem_pack, runs 32-core AIE2P GEMM -> signals sem_npu!
@@ -1035,17 +1157,17 @@ void Dsv41EngineFB::run_layer_front(int l, int T, int start_pos) {
                                       b_mhc_pmix_, b_mhc_pss_, lw.hc_attn_scale, lw.hc_attn_base,
                                       skip_attn_mhc_mix ? 40 : 8, T, D,
                                       Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
-    kern_.fp8_dual_asym_gemv(b_qr_, b_kv_, b_x_, lw.wq_a.w, lw.wq_a.s, lw.wkv.w, lw.wkv.s, T, QLR, HD, D);
+    fp8_dual_asym_auto(b_qr_, b_kv_, b_x_, lw.wq_a, lw.wkv, T, QLR, HD, D);
     kern_.rmsnorm_aq(b_qr_, b_qr_, lw.q_norm, T, QLR, Config::RMS_EPS);
-    kern_.fp8_gemv(b_q_, 0, b_qr_, 0, lw.wq_b.w, lw.wq_b.s, T, H * HD, QLR, true, false);
+    fp8_gemv_auto(b_q_, 0, b_qr_, 0, lw.wq_b, T, H * HD, QLR, true, false);
     fb_.skip_next_barrier(); // b_kv_ & b_win_kv_[l] are 100% independent of b_qr_/b_q_ -> runs concurrently with wq_b!
     kern_.kv_norm_rope_aq_write_win(b_kv_, b_win_kv_[l], lw.kv_norm, b_cos_[rope_idx], b_sin_[rope_idx],
                                     T, HD, Config::ROPE_DIM, -1, Config::SLIDING_WINDOW, Config::RMS_EPS,
                                     &b_cur_pos_, 0);
   };
   auto emit_post = [&]() {
-    kern_.fp8_grouped_wo_a_aq(b_oa_, b_attn_o_, lw.wo_a.w, lw.wo_a.s, T, OG, OLR, Config::HEADS_PER_GROUP * HD);
-    kern_.fp8_gemv(b_sub_, 0, b_oa_, 0, lw.wo_b.w, lw.wo_b.s, T, D, OG * OLR, true, false);
+    fp8_grouped_wo_a_aq_auto(b_oa_, b_attn_o_, lw.wo_a, T, OG, OLR, Config::HEADS_PER_GROUP * HD);
+    fp8_gemv_auto(b_sub_, 0, b_oa_, 0, lw.wo_b, T, D, OG * OLR, true, false);
     kern_.mhc_post_proj_only_nt(b_h_next_, b_mhc_pmix_, b_mhc_pss_,
                                 b_sub_, b_h_, b_post_, b_comb_, lw.hc_ffn_fn, T, D, false);
     // Wave 18D: Fused Sinkhorn + Pre-RMSNorm + Dual (raw BF16 b_x_ for gate_w + FP8-AQ b_x_aq_ for FFN!)
@@ -1184,8 +1306,8 @@ void Dsv41EngineFB::run_layer_front(int l, int T, int start_pos) {
     // Skips 48 ungraphed query-side indexer dispatches + 45 MB DRAM/pass, 100% bit-exact!
     const bool exact_bypass_indexer = (comp_len > 0 && comp_len <= Config::INDEX_TOPK);
     if (lw.has_indexer && comp_len > 0 && !exact_bypass_indexer) {
-      kern_.fp8_gemv(b_idx_q_, 0, b_qr_, 0, lw.idx_wq_b.w, lw.idx_wq_b.s,
-                     T, Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM, QLR, true, false);
+      fp8_gemv_auto(b_idx_q_, 0, b_qr_, 0, lw.idx_wq_b,
+                    T, Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM, QLR, true, false);
       fb_.skip_next_barrier(); // Wave 26C: idx_weights_proj reads b_x_, 100% independent of b_idx_q_ -> overlaps!
       kern_.bf16_linear(b_idx_w_, 0, b_x_, 0, lw.idx_weights_proj, 0, T, Config::INDEX_N_HEADS, D, false);
       kern_.rope_inplace(b_idx_q_, b_cos_[1], b_sin_[1], T, Config::INDEX_N_HEADS,
@@ -1283,18 +1405,23 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
     static const bool no_prolaq   = (std::getenv("DSV41_NO_SH_PROLAQ") != nullptr);
     // Wave 42: Prologue-AQ Decoupling for T=1 -> 576 WGs (14.4/CU vs 72!) + exact AQ inside sh_w2 LDS load (0 extra barriers!)
     if (!no_dual_swi && !no_prolaq && T == 1 && INTER == 2304) {
-      kern_.fp8_dual_swiglu_noaq_t1(b_mid_, b_x_aq_, lw.sh_w1.w, lw.sh_w1.s, lw.sh_w3.w, lw.sh_w3.s, INTER, D, Config::SWIGLU_LIMIT);
-      kern_.fp8_gemv_k2304_prolaq_t1(b_ffn_acc_, b_mid_, lw.sh_w2.w, lw.sh_w2.s, D);
+      fp8_dual_swiglu_noaq_t1_auto(b_mid_, b_x_aq_, lw.sh_w1, lw.sh_w3, INTER, D, Config::SWIGLU_LIMIT);
+      fp8_k2304_prolaq_t1_auto(b_ffn_acc_, b_mid_, lw.sh_w2, D);
       return;
     }
     // Wave 18D + 41/42: Unified fused sh_w13 + sh_w2 for T=1..8!
     if (!no_dual_swi && T >= 1 && T <= 8) {
-      kern_.fp8_dual_swiglu_aq(b_mid_, b_x_aq_, lw.sh_w1.w, lw.sh_w1.s, lw.sh_w3.w, lw.sh_w3.s, T, INTER, D, Config::SWIGLU_LIMIT);
+      fp8_dual_swiglu_aq_auto(b_mid_, b_x_aq_, lw.sh_w1, lw.sh_w3, T, INTER, D, Config::SWIGLU_LIMIT);
     } else {
-      kern_.fp8_dual_gemv(b_gate_, b_up_, b_x_aq_, lw.sh_w1.w, lw.sh_w1.s, lw.sh_w3.w, lw.sh_w3.s, T, INTER, D);
+      if (lw.sh_w1.is_compressed() || lw.sh_w3.is_compressed()) {
+        fp8_gemv_auto(b_gate_, 0, b_x_aq_, 0, lw.sh_w1, T, INTER, D, false, false);
+        fp8_gemv_auto(b_up_, 0, b_x_aq_, 0, lw.sh_w3, T, INTER, D, false, false);
+      } else {
+        kern_.fp8_dual_gemv(b_gate_, b_up_, b_x_aq_, lw.sh_w1.w, lw.sh_w1.s, lw.sh_w3.w, lw.sh_w3.s, T, INTER, D);
+      }
       kern_.swiglu_actquant_bf16(b_mid_, 0, b_gate_, 0, b_up_, 0, T, INTER, Config::SWIGLU_LIMIT);
     }
-    kern_.fp8_gemv(b_ffn_acc_, 0, b_mid_, 0, lw.sh_w2.w, lw.sh_w2.s, T, D, INTER, false, false);
+    fp8_gemv_auto(b_ffn_acc_, 0, b_mid_, 0, lw.sh_w2, T, D, INTER, false, false);
   };
   const auto tp_sh0 = opts_.enable_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   if (opts_.enable_cmd_graphs && T >= 1 && T <= kMaxDecT) {
@@ -2024,11 +2151,11 @@ void Dsv41EngineFB::seed_dspark_kv(const FbBuf& main_hiddens_3d, int count, int 
     if (!cmd) {
       cmd = fb_.begin_record(/*acquire_host=*/true);
       kern_.act_quant_fp8_inplace(b_main_hiddens_, 0, count, 3 * D);
-      kern_.fp8_gemv(b_mtp_main_x_, 0, b_main_hiddens_, 0, ds.main_proj.w, ds.main_proj.s, count, D, 3 * D, true, false);
+      fp8_gemv_auto(b_mtp_main_x_, 0, b_main_hiddens_, 0, ds.main_proj, count, D, 3 * D, true, false);
       kern_.rmsnorm_aq(b_mtp_main_x_, b_mtp_main_x_, ds.main_norm, count, D, Config::RMS_EPS);
       for (int dl = 0; dl < Config::NUM_DRAFT_LAYERS; ++dl) {
         const auto& lw = ds.layers[dl];
-        kern_.fp8_gemv(b_kv_, 0, b_mtp_main_x_, 0, lw.wkv.w, lw.wkv.s, count, HD, D, true, false);
+        fp8_gemv_auto(b_kv_, 0, b_mtp_main_x_, 0, lw.wkv, count, HD, D, true, false);
         kern_.kv_norm_rope_aq_write_win(b_kv_, b_mtp_win_kv_[dl], lw.kv_norm, b_cos_[0], b_sin_[0],
                                         count, HD, Config::ROPE_DIM, -1, Config::SLIDING_WINDOW, Config::RMS_EPS,
                                         &b_cur_pos_, 4);
@@ -2044,11 +2171,11 @@ void Dsv41EngineFB::seed_dspark_kv(const FbBuf& main_hiddens_3d, int count, int 
     int c = std::min(kMaxDecT, count - done);
     size_t src_off = (size_t)(mh_row_off + done) * 3 * D * 2;
     kern_.act_quant_fp8_inplace(main_hiddens_3d, src_off, c, 3 * D);
-    kern_.fp8_gemv(b_mtp_main_x_, 0, main_hiddens_3d, src_off, ds.main_proj.w, ds.main_proj.s, c, D, 3 * D, true, false);
+    fp8_gemv_auto(b_mtp_main_x_, 0, main_hiddens_3d, src_off, ds.main_proj, c, D, 3 * D, true, false);
     kern_.rmsnorm_aq(b_mtp_main_x_, b_mtp_main_x_, ds.main_norm, c, D, Config::RMS_EPS);
     for (int dl = 0; dl < Config::NUM_DRAFT_LAYERS; ++dl) {
       const auto& lw = ds.layers[dl];
-      kern_.fp8_gemv(b_kv_, 0, b_mtp_main_x_, 0, lw.wkv.w, lw.wkv.s, c, HD, D, true, false);
+      fp8_gemv_auto(b_kv_, 0, b_mtp_main_x_, 0, lw.wkv, c, HD, D, true, false);
       kern_.rmsnorm(b_kv_, b_kv_, lw.kv_norm, c, HD, Config::RMS_EPS);
       kern_.rope_and_aq(b_kv_, b_cos_[0], b_sin_[0], c, 1, HD, Config::ROPE_DIM, start_pos + done, 1, false);
       kern_.write_window_kv(b_mtp_win_kv_[dl], b_kv_, c, HD, start_pos + done, Config::SLIDING_WINDOW);
@@ -2118,9 +2245,9 @@ void Dsv41EngineFB::draft_dspark(int32_t last_token, int main_pos, int n_max,
                                           b_mhc_pmix_, b_mhc_pss_, lw.hc_attn_scale, lw.hc_attn_base,
                                           (dl == 0) ? 8 : 40, B, D,
                                           Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
-        kern_.fp8_dual_asym_gemv(b_qr_, b_kv_, b_x_, lw.wq_a.w, lw.wq_a.s, lw.wkv.w, lw.wkv.s, B, QLR, HD, D);
+        fp8_dual_asym_auto(b_qr_, b_kv_, b_x_, lw.wq_a, lw.wkv, B, QLR, HD, D);
         kern_.rmsnorm_aq(b_qr_, b_qr_, lw.q_norm, B, QLR, Config::RMS_EPS);
-        kern_.fp8_gemv(b_q_, 0, b_qr_, 0, lw.wq_b.w, lw.wq_b.s, B, H * HD, QLR, true, false);
+        fp8_gemv_auto(b_q_, 0, b_qr_, 0, lw.wq_b, B, H * HD, QLR, true, false);
         fb_.skip_next_barrier(); // b_kv_ is 100% independent of b_qr_/b_q_ -> runs concurrently with wq_b!
         kern_.kv_norm_rope_aq_write_win(b_kv_, FbBuf{}, lw.kv_norm, b_cos_[0], b_sin_[0],
                                         B, HD, Config::ROPE_DIM, -2, 0, Config::RMS_EPS,
@@ -2131,8 +2258,8 @@ void Dsv41EngineFB::draft_dspark(int32_t last_token, int main_pos, int n_max,
                                   b_kv_, B, lw.attn_sink, b_cos_[0], b_sin_[0],
                                   H, HD, Config::ROPE_DIM, -1, attn_scale, &b_cur_pos_, 8);
 
-        kern_.fp8_grouped_wo_a_aq(b_oa_, b_attn_o_, lw.wo_a.w, lw.wo_a.s, B, OG, OLR, Config::HEADS_PER_GROUP * HD);
-        kern_.fp8_gemv(b_sub_, 0, b_oa_, 0, lw.wo_b.w, lw.wo_b.s, B, D, OG * OLR, true, false);
+        fp8_grouped_wo_a_aq_auto(b_oa_, b_attn_o_, lw.wo_a, B, OG, OLR, Config::HEADS_PER_GROUP * HD);
+        fp8_gemv_auto(b_sub_, 0, b_oa_, 0, lw.wo_b, B, D, OG * OLR, true, false);
         kern_.mhc_post_proj_only_nt(b_h_next_, b_mhc_pmix_, b_mhc_pss_,
                                     b_sub_, b_mtp_h_, b_post_, b_comb_, lw.hc_ffn_fn, B, D, false);
         kern_.mhc_sinkhorn_pre_rmsnorm_dual(b_x_aq_, b_x_, b_pre_, b_post_, b_comb_,
@@ -2149,9 +2276,8 @@ void Dsv41EngineFB::draft_dspark(int32_t last_token, int main_pos, int n_max,
                                        dl, B, Config::DSPARK_TOP_K, Config::DSPARK_N_EXPERTS);
         fb_.skip_next_barrier(); // dspark_build_dedup4_desc is independent of sh_w1w3 -> overlaps!
 
-        kern_.fp8_dual_swiglu_aq(b_mid_, b_x_aq_, lw.sh_w1.w, lw.sh_w1.s, lw.sh_w3.w, lw.sh_w3.s,
-                                 B, INTER, D, Config::SWIGLU_LIMIT);
-        kern_.fp8_gemv(b_ffn_acc_, 0, b_mid_, 0, lw.sh_w2.w, lw.sh_w2.s, B, D, INTER, false, false);
+        fp8_dual_swiglu_aq_auto(b_mid_, b_x_aq_, lw.sh_w1, lw.sh_w3, B, INTER, D, Config::SWIGLU_LIMIT);
+        fp8_gemv_auto(b_ffn_acc_, 0, b_mid_, 0, lw.sh_w2, B, D, INTER, false, false);
         fb_.skip_next_barrier(); // sh_w2 writes b_ffn_acc_; dedup4_w1w3 reads b_x_aq_/b_batch_desc_ -> 100% independent!
 
         kern_.mxfp4_batch_dedup4_w1w3_swiglu_aq_off(b_mid_batch_, b_x_aq_, b_dspark_slab_, b_batch_desc_,
@@ -2222,9 +2348,9 @@ void Dsv41EngineFB::draft_dspark(int32_t last_token, int main_pos, int n_max,
                         B, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
       }
       kern_.mhc_pre_rmsnorm_aq(b_x_, b_mtp_h_, 0, b_pre_, 0, lw.attn_norm, B, D, Config::RMS_EPS);
-      kern_.fp8_dual_asym_gemv(b_qr_, b_kv_, b_x_, lw.wq_a.w, lw.wq_a.s, lw.wkv.w, lw.wkv.s, B, QLR, HD, D);
+      fp8_dual_asym_auto(b_qr_, b_kv_, b_x_, lw.wq_a, lw.wkv, B, QLR, HD, D);
       kern_.rmsnorm_aq(b_qr_, b_qr_, lw.q_norm, B, QLR, Config::RMS_EPS);
-      kern_.fp8_gemv(b_q_, 0, b_qr_, 0, lw.wq_b.w, lw.wq_b.s, B, H * HD, QLR, true, false);
+      fp8_gemv_auto(b_q_, 0, b_qr_, 0, lw.wq_b, B, H * HD, QLR, true, false);
       kern_.rmsnorm(b_kv_, b_kv_, lw.kv_norm, B, HD, Config::RMS_EPS);
     };
     if (opts_.enable_cmd_graphs) {
@@ -2242,8 +2368,8 @@ void Dsv41EngineFB::draft_dspark(int32_t last_token, int main_pos, int n_max,
     kern_.rope_and_aq(b_attn_o_, b_cos_[0], b_sin_[0], B, H, HD, Config::ROPE_DIM, main_pos + 1, 1, true);
 
     auto emit_dpost = [&]() {
-      kern_.fp8_grouped_wo_a_aq(b_oa_, b_attn_o_, lw.wo_a.w, lw.wo_a.s, B, OG, OLR, Config::HEADS_PER_GROUP * HD);
-      kern_.fp8_gemv(b_sub_, 0, b_oa_, 0, lw.wo_b.w, lw.wo_b.s, B, D, OG * OLR, true, false);
+      fp8_grouped_wo_a_aq_auto(b_oa_, b_attn_o_, lw.wo_a, B, OG, OLR, Config::HEADS_PER_GROUP * HD);
+      fp8_gemv_auto(b_sub_, 0, b_oa_, 0, lw.wo_b, B, D, OG * OLR, true, false);
       kern_.mhc_post_mixes_nt(b_h_next_, b_pre_, b_post_, b_comb_, b_mhc_pmix_, b_mhc_pss_,
                               b_sub_, b_mtp_h_, b_post_, b_comb_,
                               lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
@@ -2256,9 +2382,8 @@ void Dsv41EngineFB::draft_dspark(int32_t last_token, int main_pos, int n_max,
                         Config::ROUTED_SCALING_FACTOR);
 
       kern_.act_quant_fp8_inplace(b_x_, 0, B, D);
-      kern_.fp8_dual_gemv(b_gate_, b_up_, b_x_, lw.sh_w1.w, lw.sh_w1.s, lw.sh_w3.w, lw.sh_w3.s, B, INTER, D);
-      kern_.swiglu_actquant_bf16(b_mid_, 0, b_gate_, 0, b_up_, 0, B, INTER, Config::SWIGLU_LIMIT);
-      kern_.fp8_gemv(b_ffn_acc_, 0, b_mid_, 0, lw.sh_w2.w, lw.sh_w2.s, B, D, INTER, false, false);
+      fp8_dual_swiglu_aq_auto(b_mid_, b_x_, lw.sh_w1, lw.sh_w3, B, INTER, D, Config::SWIGLU_LIMIT);
+      fp8_gemv_auto(b_ffn_acc_, 0, b_mid_, 0, lw.sh_w2, B, D, INTER, false, false);
     };
     if (opts_.enable_cmd_graphs) {
       auto*& cmd = cmd_dspark_post_[dl];
@@ -2815,11 +2940,11 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         pre_probe_sig = fb_.mark_gpu();
       }
 
-      kern_.fp8_wmma_gemm(p_qr, 0, p_x, 0, lw.wq_a.w, lw.wq_a.s, yM, QLR, D, true, false);
+      fp8_wmma_auto(p_qr, 0, p_x, 0, lw.wq_a, yM, QLR, D, true, false);
       // Wave 23D: Fused RMSNorm + Block-32 FP8 AQ on p_qr (kills 40 act_quant launches & 4.0 GiB DRAM!)
       kern_.rmsnorm_aq(p_qr, p_qr, lw.q_norm, yM, QLR, Config::RMS_EPS);
 
-      kern_.fp8_wmma_gemm(p_kv, 0, p_x, 0, lw.wkv.w, lw.wkv.s, yM, HD, D, true, false);
+      fp8_wmma_auto(p_kv, 0, p_x, 0, lw.wkv, yM, HD, D, true, false);
       kern_.rmsnorm(p_kv, p_kv, lw.kv_norm, yM, HD, Config::RMS_EPS);
       kern_.rope_and_aq(p_kv, b_cos_[rope_idx], b_sin_[rope_idx], yM, 1, HD, Config::ROPE_DIM, y_pos, 1, false);
 
@@ -2943,7 +3068,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         const int a_pos = y_pos + a0;
         const auto ta0 = opts_.enable_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         // Wave 33A: Padded q_stride (+128 BF16) + Forward Q-RoPE FUSED inside sparse_attn_mqa_wmma (-85.9 GiB DRAM!)
-        kern_.fp8_wmma_gemm(p_q, 0, p_qr, (size_t)a0 * QLR * 2, lw.wq_b.w, lw.wq_b.s, aM, H * HD, QLR, true, false, QLR, q_stride);
+        fp8_wmma_auto(p_q, 0, p_qr, (size_t)a0 * QLR * 2, lw.wq_b, aM, H * HD, QLR, true, false, QLR, q_stride);
         if (opts_.enable_profile) { fb_.sync_gpu(); pf_att_wqb_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count(); }
 
         const auto ta1 = opts_.enable_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -2954,8 +3079,8 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
           n_comp_sel = std::min(Config::INDEX_TOPK, comp_len);
           cidx_off = (size_t)(y_start + a0) * n_comp_sel * 4;
           if (lw.has_indexer) {
-            kern_.fp8_wmma_gemm(p_iq, 0, p_qr, (size_t)a0 * QLR * 2, lw.idx_wq_b.w, lw.idx_wq_b.s,
-                                aM, Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM, QLR, true, false);
+            fp8_wmma_auto(p_iq, 0, p_qr, (size_t)a0 * QLR * 2, lw.idx_wq_b,
+                          aM, Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM, QLR, true, false);
             kern_.rope_inplace(p_iq, b_cos_[1], b_sin_[1], aM, Config::INDEX_N_HEADS,
                                Config::INDEX_HEAD_DIM, Config::ROPE_DIM, a_pos, 1, false);
             kern_.fp4_act_quant_inplace(p_iq, aM * Config::INDEX_N_HEADS, Config::INDEX_HEAD_DIM, 32, false);
@@ -2992,8 +3117,8 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         if (opts_.enable_profile) { fb_.sync_gpu(); pf_att_mqa_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta2).count(); }
 
         const auto ta3 = opts_.enable_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        kern_.fp8_grouped_wo_a(p_oa, p_ao, lw.wo_a.w, lw.wo_a.s, aM, OG, OLR, Config::HEADS_PER_GROUP * HD,
-                               ao_stride, oa_stride, (size_t)a0 * oa_stride * 2);
+        fp8_grouped_wo_a_wmma_auto(p_oa, p_ao, lw.wo_a, aM, OG, OLR, Config::HEADS_PER_GROUP * HD,
+                                   ao_stride, oa_stride, (size_t)a0 * oa_stride * 2);
         // Wave 23C + 30A: Block-32 FP8 ActQuant is FUSED inside k_fp8_grouped_wo_a_wmma (aM > 8)!
         if (aM <= 8) kern_.act_quant_fp8_inplace(p_oa, (size_t)a0 * oa_stride * 2, aM, oa_stride);
         if (opts_.enable_profile) { fb_.sync_gpu(); pf_att_wo_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta3).count(); }
@@ -3001,7 +3126,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       // Wave 30A: Hoisted single-launch wo_b across ALL yM tokens (kills 15.75 GiB weight re-reads + 600 launches on 16K!)
       {
         const auto ta3b = opts_.enable_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        kern_.fp8_wmma_gemm(p_sub, 0, p_oa, 0, lw.wo_b.w, lw.wo_b.s, yM, D, OG * OLR, true, false, oa_stride, D);
+        fp8_wmma_auto(p_sub, 0, p_oa, 0, lw.wo_b, yM, D, OG * OLR, true, false, oa_stride, D);
         if (opts_.enable_profile) { fb_.sync_gpu(); pf_att_wo_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta3b).count(); }
       }
       if (opts_.enable_profile) {
@@ -3046,14 +3171,13 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       static const bool no_fused_sh = (std::getenv("DSV41_NO_FUSED_SH") != nullptr);
       if (!no_fused_sh && yM >= 64) {
         // Wave 19B + 23B: Fused 64x64 (yM<=512) / 128x128 (yM>512) W1+W3+SwiGLU+AQ (64 WMMAs/barrier, -12.1 GiB DRAM!)
-        kern_.fp8_wmma_w1w3_swiglu_aq(p_mid, p_x, lw.sh_w1.w, lw.sh_w1.s, lw.sh_w3.w, lw.sh_w3.s,
-                                      yM, INTER, D, Config::SWIGLU_LIMIT);
+        fp8_wmma_w1w3_swiglu_aq_auto(p_mid, p_x, lw.sh_w1, lw.sh_w3, yM, INTER, D, Config::SWIGLU_LIMIT);
       } else {
-        kern_.fp8_wmma_gemm(p_g, 0, p_x, 0, lw.sh_w1.w, lw.sh_w1.s, yM, INTER, D, false, false);
-        kern_.fp8_wmma_gemm(p_u, 0, p_x, 0, lw.sh_w3.w, lw.sh_w3.s, yM, INTER, D, false, false);
+        fp8_wmma_auto(p_g, 0, p_x, 0, lw.sh_w1, yM, INTER, D, false, false);
+        fp8_wmma_auto(p_u, 0, p_x, 0, lw.sh_w3, yM, INTER, D, false, false);
         kern_.swiglu_actquant_bf16(p_mid, 0, p_g, 0, p_u, 0, yM, INTER, Config::SWIGLU_LIMIT);
       }
-      kern_.fp8_wmma_gemm(p_acc, 0, p_mid, 0, lw.sh_w2.w, lw.sh_w2.s, yM, D, INTER, false, false);
+      fp8_wmma_auto(p_acc, 0, p_mid, 0, lw.sh_w2, yM, D, INTER, false, false);
 
       // Wait ONLY for router_topk (returns while GPU is still crunching sh_w1/sh_w3/sh_w2!)
       fb_.wait_gpu(rtr_sig);
@@ -4190,9 +4314,9 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
                         M, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
         kern_.mhc_pre_rmsnorm_aq(p_x, h_v, 0, pre_v, 0, lw.attn_norm, M, D, Config::RMS_EPS);
 
-        kern_.fp8_wmma_gemm(p_qr, 0, p_x, 0, lw.wq_a.w, lw.wq_a.s, M, QLR, D, true, false);
+        fp8_wmma_auto(p_qr, 0, p_x, 0, lw.wq_a, M, QLR, D, true, false);
         kern_.rmsnorm_aq(p_qr, p_qr, lw.q_norm, M, QLR, Config::RMS_EPS);
-        kern_.fp8_wmma_gemm(p_kv, 0, p_x, 0, lw.wkv.w, lw.wkv.s, M, HD, D, true, false);
+        fp8_wmma_auto(p_kv, 0, p_x, 0, lw.wkv, M, HD, D, true, false);
         kern_.rmsnorm(p_kv, p_kv, lw.kv_norm, M, HD, Config::RMS_EPS);
         kern_.rope_and_aq(p_kv, b_cos_[rope_idx], b_sin_[rope_idx], M, 1, HD, Config::ROPE_DIM, c_pos, 1, false);
 
@@ -4249,7 +4373,7 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
         for (int a0 = 0; a0 < M; a0 += attn_tile) {
           const int aM = std::min(attn_tile, M - a0);
           const int a_pos = c_pos + a0;
-          kern_.fp8_wmma_gemm(p_q, 0, p_qr, (size_t)a0 * QLR * 2, lw.wq_b.w, lw.wq_b.s, aM, H * HD, QLR, true, false, QLR, q_stride);
+          fp8_wmma_auto(p_q, 0, p_qr, (size_t)a0 * QLR * 2, lw.wq_b, aM, H * HD, QLR, true, false, QLR, q_stride);
           const FbBuf* comp_idx_ptr = nullptr;
           size_t cidx_off = 0;
           int n_comp_sel = 0;
@@ -4257,8 +4381,8 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
             n_comp_sel = std::min(Config::INDEX_TOPK, comp_len);
             cidx_off = (size_t)(c_off + a0) * n_comp_sel * 4;
             if (lw.has_indexer) {
-              kern_.fp8_wmma_gemm(p_iq, 0, p_qr, (size_t)a0 * QLR * 2, lw.idx_wq_b.w, lw.idx_wq_b.s,
-                                  aM, Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM, QLR, true, false);
+              fp8_wmma_auto(p_iq, 0, p_qr, (size_t)a0 * QLR * 2, lw.idx_wq_b,
+                            aM, Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM, QLR, true, false);
               kern_.rope_inplace(p_iq, b_cos_[1], b_sin_[1], aM, Config::INDEX_N_HEADS,
                                  Config::INDEX_HEAD_DIM, Config::ROPE_DIM, a_pos, 1, false);
               kern_.fp4_act_quant_inplace(p_iq, aM * Config::INDEX_N_HEADS, Config::INDEX_HEAD_DIM, 32, false);
@@ -4290,11 +4414,11 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
           kern_.sparse_attn_mqa_wmma(p_ao, 0, p_q, 0, p_whist, W, false, comp_kv_ptr, comp_idx_ptr, cidx_off, n_comp_sel,
                                      lw.attn_sink, aM, H, HD, a_pos, attn_scale, win_base_pos, ao_stride,
                                      &b_cos_[rope_idx], &b_sin_[rope_idx], -Config::ROPE_DIM, q_stride);
-          kern_.fp8_grouped_wo_a(p_oa, p_ao, lw.wo_a.w, lw.wo_a.s, aM, OG, OLR, Config::HEADS_PER_GROUP * HD,
-                                 ao_stride, oa_stride, (size_t)a0 * oa_stride * 2);
+          fp8_grouped_wo_a_wmma_auto(p_oa, p_ao, lw.wo_a, aM, OG, OLR, Config::HEADS_PER_GROUP * HD,
+                                     ao_stride, oa_stride, (size_t)a0 * oa_stride * 2);
           if (aM <= 8) kern_.act_quant_fp8_inplace(p_oa, (size_t)a0 * oa_stride * 2, aM, oa_stride);
         }
-        kern_.fp8_wmma_gemm(p_sub, 0, p_oa, 0, lw.wo_b.w, lw.wo_b.s, M, D, OG * OLR, true, false, oa_stride, D);
+        fp8_wmma_auto(p_sub, 0, p_oa, 0, lw.wo_b, M, D, OG * OLR, true, false, oa_stride, D);
 
         // In-place mhc_post (h_v == res) + FFN mixes + pre_rmsnorm -> x_v!
         kern_.mhc_post(h_v, p_sub, h_v, post_v, comb_v, M, D);
@@ -4308,9 +4432,8 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
         kern_.router_topk(ti_v, tw_v, FbBuf{}, p_rlog, lw.gate_bias,
                           M, Config::N_ROUTED_EXPERTS, Config::TOP_K, Config::TOP_K, Config::ROUTED_SCALING_FACTOR);
         kern_.act_quant_fp8_inplace(x_v, 0, M, D);
-        kern_.fp8_wmma_w1w3_swiglu_aq(p_mid, x_v, lw.sh_w1.w, lw.sh_w1.s, lw.sh_w3.w, lw.sh_w3.s,
-                                      M, INTER, D, Config::SWIGLU_LIMIT);
-        kern_.fp8_wmma_gemm(acc_v, 0, p_mid, 0, lw.sh_w2.w, lw.sh_w2.s, M, D, INTER, false, false);
+        fp8_wmma_w1w3_swiglu_aq_auto(p_mid, x_v, lw.sh_w1, lw.sh_w3, M, INTER, D, Config::SWIGLU_LIMIT);
+        fp8_wmma_auto(acc_v, 0, p_mid, 0, lw.sh_w2, M, D, INTER, false, false);
       }
       fb_.sync_gpu();
 
