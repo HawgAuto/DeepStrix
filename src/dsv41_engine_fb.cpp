@@ -2080,7 +2080,7 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int start_pos,
         const int n_cr = Config::compress_ratio(l + 1);
         const int n_rope_idx = (n_cr == 0) ? 0 : 1;
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(Config::HEAD_DIM));
-        kern_.mhc_pre_rmsnorm_aq(b_probe_x_, b_probe_h_, 0, b_pre_, 0, nlw.attn_norm, T, D, Config::RMS_EPS);
+        kern_.mhc_pre_rmsnorm_aq(b_probe_x_, b_probe_h_, 0, b_probe_pre_, 0, nlw.attn_norm, T, D, Config::RMS_EPS);
         fp8_gemv_auto(b_qr_, 0, b_probe_x_, 0, nlw.wq_a, T, Config::Q_LORA_RANK, D, true, false);
         kern_.rmsnorm_aq(b_qr_, b_qr_, nlw.q_norm, T, Config::Q_LORA_RANK, Config::RMS_EPS);
         fp8_gemv_auto(b_q_, 0, b_qr_, 0, nlw.wq_b, T, Config::NUM_HEADS * Config::HEAD_DIM, Config::Q_LORA_RANK, true, false);

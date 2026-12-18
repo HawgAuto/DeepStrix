@@ -372,35 +372,39 @@ FbBuf ModelWeightsFB::alloc_and_load_f32_as_bf16(const CheckpointIndex& ckpt, co
   return b;
 }
 
-// Wave 56A (Brief #7 §1 / Lane 1): Exact 8/8 LPDDR5X Channel Phase Table for 384 B BPE2-b96 Chunks!
-static inline int bpe2_chunk_phase_host(int row, int full_chunks, uint8_t lanes_per_row) {
-  if (lanes_per_row == 16) return 0;                   // sh_w2 (ch=9), wq_b (ch=5) -> 8/8 exact!
-  if (full_chunks == 16)   return (row & 7) << 1;      // wo_b (K=8192) -> 768B step = 8/8 exact!
-  if (full_chunks == 8)    return (row >> 1) & 7;      // wo_a (K=4096) -> 8/8 exact!
-  if (full_chunks == 12)   return (row ^ (row >> 3)) & 7; // eng_wkv (K=6144) -> 8/8 exact!
-  return 0;                                            // wq_a/wkv/sh13 (ch=10), dspark (ch=30) -> 8/8!
+// Wave 57C (Brief #8 §0.1 W8-L2): Exact 8/8 LPDDR5X Channel Phase Table for 896 B ZipFP8-7-Reg3b Chunks!
+static inline int zip7_chunk_phase_host(int wave_row, int n_chunks, uint8_t lpr) {
+  if (lpr == 8)        return 0;                       // wq_b (nc=5), sh_w2 (nc=9) -> 8/8 exact!
+  if (n_chunks == 8) {
+    const int q = (wave_row >> 1) & 3;
+    return (q == 0) ? 0 : ((q == 1) ? 6 : ((q == 2) ? 4 : 1));
+  }
+  if (n_chunks == 4)   return (wave_row >> 2) & 3;     // wo_a (K=4096) -> 8/8 exact!
+  return 0;                                            // sh13/wqa/wkv/eng/dspark -> 8/8 exact!
 }
 
-// Wave 56A: 100% Bit-Exact Zero-LDS ZipFP8-BPE2-RegFIFO Compressor (6.80-6.86 bpw, 0 B LDS!)
-//   - Top-6 normal E4M3FN exponents (e4 in 1..15) packed into 4 SGPRs {sh0, sh1, sl0, sl1} + 2 raw {e4_lo, e4_hi}
-//   - Fixed plane (out.sm4): 12 B/lane = {sm_lo, sm_hi, base2} -> ONE coalesced global_load_b96 slc dlc!
-//   - Ext plane (out.stream): 128 B-aligned Wave32 RegFIFO-64 u16 stream (if nb < 12 per weight pair) + 256 B guard pad
+// Wave 57C: 100% Bit-Exact Zero-bperm / Zero-saveexec / Zero-K-LDS ZipFP8-7-Reg3b Codec (~7.25 bpw!)
+//   - Fixed plane (out.sm4): 896 B/wave-chunk = 512 B sm4 (b128) + 384 B e3 (b96) = 0.875 * N * K bytes
+//   - Aux plane (out.stream): [w_esc_reg (256B-padded) | w_csr_ent (u32: col16 | raw_fp8<<16)]
+//   - Row offsets (out.tile_off): w_row_off[N + 1]
+//   - SGPR palette (out.dec_lut, 64 B): {s_lo, s_hi, r_lo, r_hi, csr_base_u32, reg64_flag, e4_lo, e4_hi, re4_lo, re4_hi}
 Fp8Huff8FB ModelWeightsFB::compress_fp8_huff8(
     const uint8_t* raw, int N, int K,
     uint8_t lanes_per_row, uint8_t rows_per_tile, uint8_t phase_mode) {
-  (void)phase_mode;
   auto t0 = std::chrono::steady_clock::now();
   Fp8Huff8FB out;
   out.lanes_per_row = lanes_per_row;
   out.rows_per_tile = rows_per_tile;
   out.phase_mode = phase_mode;
 
+  const bool use_reg64 = (phase_mode != 0);
+  const int max_slots = use_reg64 ? 21 : 10;
   const int n_tiles = N / rows_per_tile;
-  const int full_chunks = (lanes_per_row == 32) ? (K >> 9) : (K >> 8);
-  const int n_hblk = K >> 4;
+  const int n_chunks = (lanes_per_row == 32) ? (K >> 10) : (K >> 8);
+  const int n_wg_rows = (lanes_per_row == 32) ? N : (N >> 2);
   constexpr int NT = 16;
 
-  // 1. Parallel 16-thread exp4 histogram -> select Top-6 normal exponents (e4 in 1..15, NEVER 0!)
+  // 1. Parallel 16-thread exp4 histogram -> Top-7 normal pal7[0..6] + next-7 normal r_pal[1..7] (NEVER e4==0!)
   uint64_t hist_t[NT][16] = {};
   {
     std::vector<std::thread> ths;
@@ -426,37 +430,58 @@ Fp8Huff8FB ModelWeightsFB::compress_fp8_huff8(
   std::sort(norm_ord, norm_ord + 15, [&](int a, int b) {
     return (hist[a] != hist[b]) ? (hist[a] > hist[b]) : (a < b);
   });
-  uint8_t top6[6];
-  uint8_t exp_to_code[16];
-  for (int s = 0; s < 16; ++s) exp_to_code[s] = 6; // rare (including e4==0 subnormals/zeros!)
-  for (int k = 0; k < 6; ++k) {
-    top6[k] = static_cast<uint8_t>(norm_ord[k]);
-    exp_to_code[top6[k]] = static_cast<uint8_t>(k);
+
+  uint8_t pal7[7];
+  uint8_t r_pal[8] = {};
+  uint8_t exp_to_pal7[16];
+  uint8_t exp_to_rpal[16];
+  for (int s = 0; s < 16; ++s) {
+    exp_to_pal7[s] = 7u;
+    exp_to_rpal[s] = 0u;
+  }
+  for (int k = 0; k < 7; ++k) {
+    pal7[k] = static_cast<uint8_t>(norm_ord[k]);
+    exp_to_pal7[pal7[k]] = static_cast<uint8_t>(k);
+  }
+  for (int k = 1; k <= 7; ++k) {
+    r_pal[k] = static_cast<uint8_t>(norm_ord[6 + k]);
+    exp_to_rpal[r_pal[k]] = static_cast<uint8_t>(k);
   }
 
-  // Pack 6-word SGPR palette (24 B, 0 B LDS!): {sh0, sh1, sl0, sl1, e4_lo, e4_hi}
-  uint32_t pal6[6] = {};
-  for (int k = 0; k < 6; ++k) {
-    uint32_t E = static_cast<uint32_t>(top6[k]) + 120u;
-    uint32_t sh_b = (E >> 1) & 0x7fu;
-    uint32_t sl_b = (E & 1u) << 7;
+  // Pack 10-word SGPR palette (40 B inside 64 B dec_lut, 0 B LDS!)
+  uint32_t w_pal[10] = {};
+  for (int k = 0; k < 7; ++k) {
+    uint32_t E = static_cast<uint32_t>(pal7[k]) + 120u;
+    uint32_t e4 = static_cast<uint32_t>(pal7[k]);
     if (k < 4) {
-      pal6[0] |= (sh_b << (8 * k));
-      pal6[2] |= (sl_b << (8 * k));
-      pal6[4] |= (static_cast<uint32_t>(top6[k]) << (8 * k));
+      w_pal[0] |= (E << (8 * k));
+      w_pal[6] |= (e4 << (8 * k));
     } else {
-      pal6[1] |= (sh_b << (8 * (k - 4)));
-      pal6[3] |= (sl_b << (8 * (k - 4)));
-      pal6[5] |= (static_cast<uint32_t>(top6[k]) << (8 * (k - 4)));
+      w_pal[1] |= (E << (8 * (k - 4)));
+      w_pal[7] |= (e4 << (8 * (k - 4)));
+    }
+  }
+  // r_pal[0] stays 0x00 (CSR zero placeholder!)
+  for (int k = 1; k <= 7; ++k) {
+    uint32_t E = static_cast<uint32_t>(r_pal[k]) + 120u;
+    uint32_t e4 = static_cast<uint32_t>(r_pal[k]);
+    if (k < 4) {
+      w_pal[2] |= (E << (8 * k));
+      w_pal[8] |= (e4 << (8 * k));
+    } else {
+      w_pal[3] |= (E << (8 * (k - 4)));
+      w_pal[9] |= (e4 << (8 * (k - 4)));
     }
   }
 
-  // 2. Allocate fixed plane out.sm4 [N, K/16, 3] u32 = 12 B/lane (0.75 * N * K bytes)
-  const size_t fixed_bytes = static_cast<size_t>(N) * static_cast<size_t>(n_hblk) * 12ULL;
+  // 2. Allocate fixed 896 B chunk plane out.sm4 = 0.875 * N * K bytes
+  const size_t fixed_bytes = static_cast<size_t>(n_wg_rows) * static_cast<size_t>(n_chunks) * 224ULL * sizeof(uint32_t);
   out.sm4 = fb_->alloc_gpu_host(fixed_bytes, 256);
-  uint32_t* fixed_dst = static_cast<uint32_t*>(out.sm4.host_ptr);
+  uint32_t* chunks_dst = static_cast<uint32_t*>(out.sm4.host_ptr);
 
-  std::vector<std::vector<uint32_t>> tile_streams(n_tiles);
+  std::vector<uint64_t> tile_esc(static_cast<size_t>(n_tiles) * 32ULL, 0ULL);
+  std::vector<std::vector<uint32_t>> row_csr(N);
+
   {
     std::vector<std::thread> ths;
     const int n_threads = std::min(NT, std::max(1, n_tiles));
@@ -464,177 +489,137 @@ Fp8Huff8FB ModelWeightsFB::compress_fp8_huff8(
       ths.emplace_back([&, ti]() {
         int t0_i = (n_tiles * ti) / n_threads;
         int t1_i = (n_tiles * (ti + 1)) / n_threads;
-        const int r_iters = (lanes_per_row == 32) ? rows_per_tile : (rows_per_tile >> 1);
-        const int total_quads = r_iters * full_chunks * 4;
-        std::vector<uint32_t> lane_u32[32];
-        std::vector<uint8_t> quad_bits[32];
-        for (int l = 0; l < 32; ++l) {
-          lane_u32[l].reserve(static_cast<size_t>(total_quads));
-          quad_bits[l].reserve(static_cast<size_t>(total_quads));
-        }
 
         for (int tidx = t0_i; tidx < t1_i; ++tidx) {
-          for (int l = 0; l < 32; ++l) {
-            lane_u32[l].clear();
-            quad_bits[l].clear();
-          }
-          uint64_t lbuf[32] = {};
-          int lnb[32] = {};
-
+          uint64_t esc_reg[32] = {};
+          int esc_cnt[32] = {};
           const int tile_row0 = tidx * rows_per_tile;
-          for (int ri = 0; ri < r_iters; ++ri) {
-            if (lanes_per_row == 32) {
+
+          auto encode_32w = [&](int r, int h0, int h1, int l, uint32_t* cp) {
+            const uint8_t* src_r = raw + static_cast<size_t>(r) * K;
+            auto& csr = row_csr[r];
+            uint32_t sm4_v[4] = {};
+            uint32_t g[8] = {};
+            for (int q = 0; q < 8; ++q) {
+              const int col_q = (q < 4) ? ((h0 << 4) + (q << 2)) : ((h1 << 4) + ((q - 4) << 2));
+              uint8_t bs[4];
+              uint32_t p7[4];
+              int n_non7 = 0;
+              int single_i = -1;
+              uint32_t single_ridx = 0;
+              for (int i = 0; i < 4; ++i) {
+                bs[i] = src_r[col_q + i];
+                uint32_t e4 = (bs[i] >> 3) & 0x0fu;
+                p7[i] = exp_to_pal7[e4];
+                if (p7[i] == 7u) {
+                  n_non7++;
+                  single_i = i;
+                  single_ridx = exp_to_rpal[e4];
+                }
+              }
+              uint32_t sm_q[4];
+              uint32_t e3_q[4];
+              if (n_non7 == 0) {
+                for (int i = 0; i < 4; ++i) {
+                  e3_q[i] = p7[i];
+                  sm_q[i] = ((bs[i] >> 4) & 8u) | (bs[i] & 7u);
+                }
+              } else if (n_non7 == 1 && single_ridx != 0u && esc_cnt[l] < max_slots) {
+                for (int i = 0; i < 4; ++i) {
+                  e3_q[i] = (i == single_i) ? 7u : p7[i];
+                  sm_q[i] = ((bs[i] >> 4) & 8u) | (bs[i] & 7u);
+                }
+                esc_reg[l] |= (static_cast<uint64_t>(single_ridx) << (esc_cnt[l] * 3));
+                esc_cnt[l]++;
+              } else {
+                // CSR fallback (subnormal/zero e4==0, rank 14, >=2 non-pal7 in quad, or esc_reg full)
+                for (int i = 0; i < 4; ++i) {
+                  if (p7[i] < 7u) {
+                    e3_q[i] = p7[i];
+                    sm_q[i] = ((bs[i] >> 4) & 8u) | (bs[i] & 7u);
+                  } else {
+                    e3_q[i] = 7u;
+                    sm_q[i] = 0u;
+                    if (bs[i] != 0x00u) {
+                      csr.push_back(static_cast<uint32_t>(col_q + i) | (static_cast<uint32_t>(bs[i]) << 16));
+                    }
+                  }
+                }
+                if (esc_cnt[l] < max_slots) {
+                  // Push 0 slot (r_pal[0]==0x00) to keep esc_reg synced with branchless rsh = has7 ? 3 : 0!
+                  esc_cnt[l]++;
+                }
+              }
+              const int widx = q >> 1;
+              const int nib_sh = (q & 1) ? 4 : 0;
+              uint32_t gq = 0u;
+              for (int i = 0; i < 4; ++i) {
+                sm4_v[widx] |= (sm_q[i] << (8 * i + nib_sh));
+                gq |= (e3_q[i] << (8 * i));
+              }
+              g[q] = gq;
+            }
+            uint32_t* sm_dst = cp + l * 4;
+            sm_dst[0] = sm4_v[0];
+            sm_dst[1] = sm4_v[1];
+            sm_dst[2] = sm4_v[2];
+            sm_dst[3] = sm4_v[3];
+            uint32_t* e3_dst = cp + 128 + l * 3;
+            e3_dst[0] = g[0] | (g[1] << 3) | ((g[6] & 0x03030303u) << 6);
+            e3_dst[1] = g[2] | (g[3] << 3) | ((g[7] & 0x03030303u) << 6);
+            e3_dst[2] = g[4] | (g[5] << 3) | (((g[6] >> 2) & 0x01010101u) << 6) | (((g[7] >> 2) & 0x01010101u) << 7);
+          };
+
+          if (lanes_per_row == 32) {
+            for (int ri = 0; ri < rows_per_tile; ++ri) {
               const int r = tile_row0 + ri;
-              const uint8_t* src_r = raw + static_cast<size_t>(r) * K;
-              uint32_t* dst_r = fixed_dst + static_cast<size_t>(r) * n_hblk * 3;
-              const int ph = bpe2_chunk_phase_host(r, full_chunks, 32);
-              for (int c = 0; c < full_chunks; ++c) {
+              uint32_t* row_c = chunks_dst + static_cast<size_t>(r) * n_chunks * 224ULL;
+              const int ph = zip7_chunk_phase_host(r, n_chunks, 32);
+              for (int c = 0; c < n_chunks; ++c) {
                 int cidx = c + ph;
-                if (cidx >= full_chunks) cidx -= full_chunks;
+                if (cidx >= n_chunks) cidx -= n_chunks;
+                uint32_t* cp = row_c + static_cast<size_t>(cidx) * 224ULL;
                 for (int l = 0; l < 32; ++l) {
-                  const int hblk = (cidx << 5) + l;
-                  const int col0 = hblk << 4;
-                  uint32_t sm_lo = 0, sm_hi = 0, base2 = 0;
-                  for (int q = 0; q < 4; ++q) {
-                    uint8_t qb = 0;
-                    for (int kp = 0; kp < 2; ++kp) {
-                      const int p = 2 * q + kp;
-                      uint8_t b0 = src_r[col0 + 2 * p];
-                      uint8_t b1 = src_r[col0 + 2 * p + 1];
-                      uint32_t s0 = ((b0 >> 4) & 8u) | (b0 & 7u);
-                      uint32_t s1 = ((b1 >> 4) & 8u) | (b1 & 7u);
-                      uint32_t byte_sm = s0 | (s1 << 4);
-                      if (p < 4) sm_lo |= (byte_sm << (8 * p));
-                      else       sm_hi |= (byte_sm << (8 * (p - 4)));
-
-                      uint8_t bs[2] = {b0, b1};
-                      for (int k2 = 0; k2 < 2; ++k2) {
-                        uint32_t e4 = (bs[k2] >> 3) & 0x0fu;
-                        uint32_t code = exp_to_code[e4];
-                        uint32_t b2 = (code < 3u) ? code : 3u;
-                        base2 |= (b2 << (4 * p + 2 * k2));
-                        if (code >= 3u) {
-                          if (code < 6u) {
-                            lbuf[l] |= (static_cast<uint64_t>(code - 3u) << lnb[l]);
-                            lnb[l] += 2;
-                            qb = static_cast<uint8_t>(qb + 2);
-                          } else {
-                            lbuf[l] |= (static_cast<uint64_t>(3u | (e4 << 2)) << lnb[l]);
-                            lnb[l] += 6;
-                            qb = static_cast<uint8_t>(qb + 6);
-                          }
-                        }
-                      }
-                    }
-                    while (lnb[l] >= 32) {
-                      lane_u32[l].push_back(static_cast<uint32_t>(lbuf[l] & 0xffffffffULL));
-                      lbuf[l] >>= 32;
-                      lnb[l] -= 32;
-                    }
-                    quad_bits[l].push_back(qb);
-                  }
-                  dst_r[hblk * 3 + 0] = sm_lo;
-                  dst_r[hblk * 3 + 1] = sm_hi;
-                  dst_r[hblk * 3 + 2] = base2;
+                  const int h0 = (cidx << 6) + l;
+                  encode_32w(r, h0, h0 + 32, l, cp);
                 }
               }
-            } else {
-              // hw16: 2 rows per wave (half = lane>>4, hlane = lane&15), phase = 0
-              const int r_even = tile_row0 + ri * 2;
-              for (int c = 0; c < full_chunks; ++c) {
+            }
+          } else {
+            // 8 lanes/row -> 4 rows/wave (sub = lane>>3, lane8 = lane&7), phase = 0
+            const int r_groups = rows_per_tile >> 2;
+            for (int rg = 0; rg < r_groups; ++rg) {
+              const int wg_row = (tile_row0 >> 2) + rg;
+              uint32_t* grp_c = chunks_dst + static_cast<size_t>(wg_row) * n_chunks * 224ULL;
+              for (int c = 0; c < n_chunks; ++c) {
+                uint32_t* cp = grp_c + static_cast<size_t>(c) * 224ULL;
                 for (int l = 0; l < 32; ++l) {
-                  const int r = r_even + (l >> 4);
-                  const int hl = l & 15;
-                  const int hblk = (c << 4) + hl;
-                  const int col0 = hblk << 4;
-                  const uint8_t* src_r = raw + static_cast<size_t>(r) * K;
-                  uint32_t* dst_r = fixed_dst + static_cast<size_t>(r) * n_hblk * 3;
-                  uint32_t sm_lo = 0, sm_hi = 0, base2 = 0;
-                  for (int q = 0; q < 4; ++q) {
-                    uint8_t qb = 0;
-                    for (int kp = 0; kp < 2; ++kp) {
-                      const int p = 2 * q + kp;
-                      uint8_t b0 = src_r[col0 + 2 * p];
-                      uint8_t b1 = src_r[col0 + 2 * p + 1];
-                      uint32_t s0 = ((b0 >> 4) & 8u) | (b0 & 7u);
-                      uint32_t s1 = ((b1 >> 4) & 8u) | (b1 & 7u);
-                      uint32_t byte_sm = s0 | (s1 << 4);
-                      if (p < 4) sm_lo |= (byte_sm << (8 * p));
-                      else       sm_hi |= (byte_sm << (8 * (p - 4)));
-
-                      uint8_t bs[2] = {b0, b1};
-                      for (int k2 = 0; k2 < 2; ++k2) {
-                        uint32_t e4 = (bs[k2] >> 3) & 0x0fu;
-                        uint32_t code = exp_to_code[e4];
-                        uint32_t b2 = (code < 3u) ? code : 3u;
-                        base2 |= (b2 << (4 * p + 2 * k2));
-                        if (code >= 3u) {
-                          if (code < 6u) {
-                            lbuf[l] |= (static_cast<uint64_t>(code - 3u) << lnb[l]);
-                            lnb[l] += 2;
-                            qb = static_cast<uint8_t>(qb + 2);
-                          } else {
-                            lbuf[l] |= (static_cast<uint64_t>(3u | (e4 << 2)) << lnb[l]);
-                            lnb[l] += 6;
-                            qb = static_cast<uint8_t>(qb + 6);
-                          }
-                        }
-                      }
-                    }
-                    while (lnb[l] >= 32) {
-                      lane_u32[l].push_back(static_cast<uint32_t>(lbuf[l] & 0xffffffffULL));
-                      lbuf[l] >>= 32;
-                      lnb[l] -= 32;
-                    }
-                    quad_bits[l].push_back(qb);
-                  }
-                  dst_r[hblk * 3 + 0] = sm_lo;
-                  dst_r[hblk * 3 + 1] = sm_hi;
-                  dst_r[hblk * 3 + 2] = base2;
+                  const int r = (wg_row << 2) + (l >> 3);
+                  const int lane8 = l & 7;
+                  const int h0 = (c << 4) + lane8;
+                  encode_32w(r, h0, h0 + 8, l, cp);
                 }
               }
             }
           }
-          // Flush tail bits for each lane
-          for (int l = 0; l < 32; ++l) {
-            if (lnb[l] > 0 || lane_u32[l].empty()) {
-              lane_u32[l].push_back(static_cast<uint32_t>(lbuf[l] & 0xffffffffULL));
-            }
-          }
 
-          // Emit exact Wave32 RegFIFO-32 u32 stream matching GPU if(nb < 24) per quad!
-          auto& ts = tile_streams[tidx];
-          ts.reserve(static_cast<size_t>(total_quads) * 4 + 96);
-          size_t lptr[32];
-          int nb[32];
           for (int l = 0; l < 32; ++l) {
-            ts.push_back(lane_u32[l][0]);
-            lptr[l] = 1;
-            nb[l] = 32;
+            tile_esc[static_cast<size_t>(tidx) * 32ULL + l] = esc_reg[l];
           }
-          for (int q = 0; q < total_quads; ++q) {
-            for (int l = 0; l < 32; ++l) {
-              if (nb[l] < 24) {
-                uint32_t w = (lptr[l] < lane_u32[l].size()) ? lane_u32[l][lptr[l]++] : 0u;
-                ts.push_back(w);
-                nb[l] += 32;
-              }
-              nb[l] -= quad_bits[l][q];
-            }
-          }
-          // Pad to 32 u32s = 128 B alignment for 100% coalesced RegFIFO-32 slc dlc fetches!
-          while ((ts.size() & 31u) != 0u) ts.push_back(0u);
         }
       });
     }
     for (auto& t : ths) t.join();
   }
 
-  // 3. Build contiguous 128 B-aligned GPU stream (+96 zero u32 guard pad for RegFIFO-32 lookahead!) + tile_off + 24 B pal6
-  size_t total_u32 = 0;
-  for (int t = 0; t < n_tiles; ++t) total_u32 += tile_streams[t].size();
-  const size_t stream_bytes = (total_u32 + 96ULL) * sizeof(uint32_t);
-  const size_t off_bytes = static_cast<size_t>(n_tiles + 1) * sizeof(uint32_t);
+  // 3. Build contiguous out.stream = [w_esc_reg (256B-padded) | w_csr_ent], out.tile_off = w_row_off[N+1], out.dec_lut = w_pal
+  const size_t esc_u32_raw = static_cast<size_t>(n_tiles) * 32ULL * (use_reg64 ? 2ULL : 1ULL);
+  const size_t csr_base_u32 = (esc_u32_raw + 63ULL) & ~63ULL;
+  size_t total_csr = 0;
+  for (int r = 0; r < N; ++r) total_csr += row_csr[r].size();
+
+  const size_t stream_bytes = (csr_base_u32 + total_csr + 32ULL) * sizeof(uint32_t);
+  const size_t off_bytes = static_cast<size_t>(N + 1) * sizeof(uint32_t);
   const size_t raw_bytes = static_cast<size_t>(N) * static_cast<size_t>(K);
   const size_t cmp_bytes = fixed_bytes + stream_bytes + off_bytes + 64ULL;
 
@@ -643,6 +628,9 @@ Fp8Huff8FB ModelWeightsFB::compress_fp8_huff8(
     fb_->free_buf(out.sm4);
     return Fp8Huff8FB{};
   }
+
+  w_pal[4] = static_cast<uint32_t>(csr_base_u32);
+  w_pal[5] = use_reg64 ? 1u : 0u;
 
   out.stream = fb_->alloc_gpu_host(stream_bytes, 256);
   out.tile_off = fb_->alloc_gpu_host(off_bytes, 64);
@@ -656,97 +644,128 @@ Fp8Huff8FB ModelWeightsFB::compress_fp8_huff8(
   huff8_cmp_bytes_ += cmp_bytes;
 
   std::memset(out.dec_lut.host_ptr, 0, 64);
-  std::memcpy(out.dec_lut.host_ptr, pal6, sizeof(pal6));
-  uint32_t* h_off = static_cast<uint32_t*>(out.tile_off.host_ptr);
-  uint32_t* h_str = static_cast<uint32_t*>(out.stream.host_ptr);
-  uint32_t cur = 0;
-  for (int t = 0; t < n_tiles; ++t) {
-    h_off[t] = cur;
-    std::memcpy(h_str + cur, tile_streams[t].data(), tile_streams[t].size() * sizeof(uint32_t));
-    cur += static_cast<uint32_t>(tile_streams[t].size());
-  }
-  h_off[n_tiles] = cur;
-  std::memset(h_str + cur, 0, 96ULL * sizeof(uint32_t));
+  std::memcpy(out.dec_lut.host_ptr, w_pal, sizeof(w_pal));
 
-  // One-time exact bit-level Wave32 RegFIFO-32 + BPE2 roundtrip self-test on tile 0!
+  uint32_t* h_str = static_cast<uint32_t*>(out.stream.host_ptr);
+  std::memset(h_str, 0, csr_base_u32 * sizeof(uint32_t));
+  if (use_reg64) {
+    uint64_t* h_esc64 = reinterpret_cast<uint64_t*>(h_str);
+    std::memcpy(h_esc64, tile_esc.data(), tile_esc.size() * sizeof(uint64_t));
+  } else {
+    for (size_t i = 0; i < tile_esc.size(); ++i) {
+      h_str[i] = static_cast<uint32_t>(tile_esc[i]);
+    }
+  }
+  uint32_t* h_csr = h_str + csr_base_u32;
+  uint32_t* h_off = static_cast<uint32_t*>(out.tile_off.host_ptr);
+  uint32_t cur_csr = 0;
+  for (int r = 0; r < N; ++r) {
+    h_off[r] = cur_csr;
+    if (!row_csr[r].empty()) {
+      std::memcpy(h_csr + cur_csr, row_csr[r].data(), row_csr[r].size() * sizeof(uint32_t));
+      cur_csr += static_cast<uint32_t>(row_csr[r].size());
+    }
+  }
+  h_off[N] = cur_csr;
+  std::memset(h_csr + cur_csr, 0, 32ULL * sizeof(uint32_t));
+
+  // One-time exact bit-level ZipFP8-7-Reg3b round-trip self-test on tile 0!
   if (!huff8_self_tested_) {
     huff8_self_tested_ = true;
-    const uint32_t* s0 = h_str;
-    uint32_t fifo_cur[32], fifo_nxt[32], nbits[32];
-    uint64_t bb[32];
-    for (int l = 0; l < 32; ++l) {
-      bb[l] = s0[l];
-      nbits[l] = 32u;
-      fifo_cur[l] = s0[32 + l];
-      fifo_nxt[l] = s0[64 + l];
-    }
-    uint32_t ptr32 = 96u, avail = 32u;
-    auto refill_sim = [&]() {
-      uint32_t mask = 0;
-      for (int l = 0; l < 32; ++l) if (nbits[l] < 24u) mask |= (1u << l);
-      if (mask == 0u) return;
-      uint32_t k = static_cast<uint32_t>(__builtin_popcount(mask));
-      for (int l = 0; l < 32; ++l) {
-        if (nbits[l] < 24u) {
-          uint32_t rank = static_cast<uint32_t>(__builtin_popcount(mask & ((1u << l) - 1u)));
-          bool from_cur = (rank < avail);
-          uint32_t slot = from_cur ? ((32u - avail) + rank) : (rank - avail);
-          uint32_t w32 = from_cur ? fifo_cur[slot] : fifo_nxt[slot];
-          bb[l] |= (static_cast<uint64_t>(w32) << nbits[l]);
-          nbits[l] += 32u;
-        }
+    auto sim_perm = [](uint32_t src0, uint32_t src1, uint32_t sel) -> uint32_t {
+      uint32_t res = 0u;
+      for (int b = 0; b < 4; ++b) {
+        uint32_t s = (sel >> (8 * b)) & 0xffu;
+        uint32_t v = (s < 4u) ? ((src1 >> (8 * s)) & 0xffu)
+                              : (s < 8u ? ((src0 >> (8 * (s - 4u))) & 0xffu) : 0u);
+        res |= (v << (8 * b));
       }
-      if (k <= avail) {
-        avail -= k;
-      } else {
-        avail = 32u - (k - avail);
-        for (int l = 0; l < 32; ++l) {
-          fifo_cur[l] = fifo_nxt[l];
-          fifo_nxt[l] = s0[ptr32 + l];
-        }
-        ptr32 += 32u;
-      }
+      return res;
     };
-    const int r_iters = (lanes_per_row == 32) ? rows_per_tile : (rows_per_tile >> 1);
-    for (int ri = 0; ri < r_iters; ++ri) {
-      const int ph = (lanes_per_row == 32) ? bpe2_chunk_phase_host(ri, full_chunks, 32) : 0;
-      for (int c = 0; c < full_chunks; ++c) {
-        int cidx = (lanes_per_row == 32) ? ((c + ph) % full_chunks) : c;
-        for (int q = 0; q < 4; ++q) {
-          refill_sim();
-          for (int l = 0; l < 32; ++l) {
-            const int r = (lanes_per_row == 32) ? ri : (ri * 2 + (l >> 4));
-            const int hblk = (lanes_per_row == 32) ? ((cidx << 5) + l) : ((c << 4) + (l & 15));
-            const uint32_t* w3 = fixed_dst + (static_cast<size_t>(r) * n_hblk + hblk) * 3;
-            for (int kp = 0; kp < 2; ++kp) {
-              const int p = 2 * q + kp;
-              uint32_t sm_byte = (p < 4) ? ((w3[0] >> (8 * p)) & 0xffu) : ((w3[1] >> (8 * (p - 4))) & 0xffu);
-              uint32_t b2_pair = (w3[2] >> (4 * p)) & 0xfu;
-              for (int k2 = 0; k2 < 2; ++k2) {
-                uint32_t b2 = (b2_pair >> (2 * k2)) & 3u;
-                uint32_t e4;
-                if (b2 < 3u) {
-                  e4 = top6[b2];
-                } else {
-                  uint32_t e2 = static_cast<uint32_t>(bb[l] & 3u);
-                  if (e2 < 3u) {
-                    e4 = top6[3u + e2];
-                    bb[l] >>= 2; nbits[l] -= 2;
-                  } else {
-                    e4 = static_cast<uint32_t>((bb[l] >> 2) & 0xfu);
-                    bb[l] >>= 6; nbits[l] -= 6;
-                  }
-                }
-                uint32_t sm = (k2 == 0) ? (sm_byte & 0xfu) : ((sm_byte >> 4) & 0xfu);
-                uint8_t recon = static_cast<uint8_t>(((sm & 8u) << 4) | (e4 << 3) | (sm & 7u));
-                uint8_t orig = raw[static_cast<size_t>(r) * K + (hblk << 4) + 2 * p + k2];
-                if (recon != orig) {
-                  throw std::runtime_error("ZipFP8-BPE2-RegFIFO32 Wave32 self-test MISMATCH!");
-                }
-              }
-            }
-          }
+    auto sim_unpack4 = [&](uint32_t sm_byte, uint32_t e3_4b, uint32_t& rlo, uint32_t& rhi) -> uint32_t {
+      uint32_t e0 = sim_perm(w_pal[7], w_pal[6], e3_4b);
+      uint32_t m7 = (e3_4b + 0x01010101u) & 0x08080808u;
+      uint32_t ee = sim_perm(w_pal[9], w_pal[8], rlo & 7u) & 0xffu;
+      uint32_t pos = m7 ? static_cast<uint32_t>(__builtin_ctz(m7)) : 32u;
+      uint32_t sh_b = pos & 24u;
+      bool has7 = (m7 != 0u);
+      uint32_t e4 = has7 ? (e0 | (ee << sh_b)) : e0;
+      uint32_t rsh = has7 ? 3u : 0u;
+      if (use_reg64) {
+        uint64_t comb = (static_cast<uint64_t>(rhi) << 32) | rlo;
+        comb >>= rsh;
+        rlo = static_cast<uint32_t>(comb);
+        rhi = static_cast<uint32_t>(comb >> 32);
+      } else {
+        rlo >>= rsh;
+      }
+      return (sm_byte & 0x80808080u) | ((e4 & 0x0f0f0f0fu) << 3) | ((sm_byte >> 4) & 0x07070707u);
+    };
+    uint32_t rlo[32], rhi[32];
+    for (int l = 0; l < 32; ++l) {
+      if (use_reg64) {
+        uint64_t rv = reinterpret_cast<const uint64_t*>(h_str)[l];
+        rlo[l] = static_cast<uint32_t>(rv);
+        rhi[l] = static_cast<uint32_t>(rv >> 32);
+      } else {
+        rlo[l] = h_str[l];
+        rhi[l] = 0u;
+      }
+    }
+    std::vector<uint8_t> recon(static_cast<size_t>(rows_per_tile) * K, 0);
+    auto sim_chunk = [&](int r, int h0, int h1, int l, const uint32_t* cp) {
+      const uint32_t* sm_v = cp + l * 4;
+      const uint32_t* e3_v = cp + 128 + l * 3;
+      uint32_t w0 = e3_v[0], w1 = e3_v[1], w2 = e3_v[2];
+      uint32_t g[8];
+      g[0] =  w0       & 0x07070707u;
+      g[1] = (w0 >> 3) & 0x07070707u;
+      g[2] =  w1       & 0x07070707u;
+      g[3] = (w1 >> 3) & 0x07070707u;
+      g[4] =  w2       & 0x07070707u;
+      g[5] = (w2 >> 3) & 0x07070707u;
+      uint32_t t0 = (w0 >> 6) & 0x03030303u;
+      uint32_t t1 = (w1 >> 6) & 0x03030303u;
+      uint32_t t2 = (w2 >> 6) & 0x03030303u;
+      g[6] = t0 | ((t2 & 0x01010101u) << 2);
+      g[7] = t1 | ((t2 & 0x02020202u) << 1);
+      uint32_t* row_u32 = reinterpret_cast<uint32_t*>(recon.data() + static_cast<size_t>(r) * K);
+      row_u32[h0 * 4 + 0] = sim_unpack4((sm_v[0] << 4) & 0xf0f0f0f0u, g[0], rlo[l], rhi[l]);
+      row_u32[h0 * 4 + 1] = sim_unpack4( sm_v[0]       & 0xf0f0f0f0u, g[1], rlo[l], rhi[l]);
+      row_u32[h0 * 4 + 2] = sim_unpack4((sm_v[1] << 4) & 0xf0f0f0f0u, g[2], rlo[l], rhi[l]);
+      row_u32[h0 * 4 + 3] = sim_unpack4( sm_v[1]       & 0xf0f0f0f0u, g[3], rlo[l], rhi[l]);
+      row_u32[h1 * 4 + 0] = sim_unpack4((sm_v[2] << 4) & 0xf0f0f0f0u, g[4], rlo[l], rhi[l]);
+      row_u32[h1 * 4 + 1] = sim_unpack4( sm_v[2]       & 0xf0f0f0f0u, g[5], rlo[l], rhi[l]);
+      row_u32[h1 * 4 + 2] = sim_unpack4((sm_v[3] << 4) & 0xf0f0f0f0u, g[6], rlo[l], rhi[l]);
+      row_u32[h1 * 4 + 3] = sim_unpack4( sm_v[3]       & 0xf0f0f0f0u, g[7], rlo[l], rhi[l]);
+    };
+    if (lanes_per_row == 32) {
+      for (int ri = 0; ri < rows_per_tile; ++ri) {
+        const uint32_t* row_c = chunks_dst + static_cast<size_t>(ri) * n_chunks * 224ULL;
+        const int ph = zip7_chunk_phase_host(ri, n_chunks, 32);
+        for (int c = 0; c < n_chunks; ++c) {
+          int cidx = (c + ph) % n_chunks;
+          const uint32_t* cp = row_c + static_cast<size_t>(cidx) * 224ULL;
+          for (int l = 0; l < 32; ++l) sim_chunk(ri, (cidx << 6) + l, (cidx << 6) + l + 32, l, cp);
         }
+      }
+    } else {
+      const int r_groups = rows_per_tile >> 2;
+      for (int rg = 0; rg < r_groups; ++rg) {
+        const uint32_t* grp_c = chunks_dst + static_cast<size_t>(rg) * n_chunks * 224ULL;
+        for (int c = 0; c < n_chunks; ++c) {
+          const uint32_t* cp = grp_c + static_cast<size_t>(c) * 224ULL;
+          for (int l = 0; l < 32; ++l) sim_chunk((rg << 2) + (l >> 3), (c << 4) + (l & 7), (c << 4) + (l & 7) + 8, l, cp);
+        }
+      }
+    }
+    for (int r = 0; r < rows_per_tile; ++r) {
+      for (uint32_t ei = h_off[r]; ei < h_off[r + 1]; ++ei) {
+        uint32_t ent = h_csr[ei];
+        recon[static_cast<size_t>(r) * K + (ent & 0xffffu)] = static_cast<uint8_t>(ent >> 16);
+      }
+      if (std::memcmp(recon.data() + static_cast<size_t>(r) * K, raw + static_cast<size_t>(r) * K, K) != 0) {
+        throw std::runtime_error("ZipFP8-7-Reg3b Wave32 self-test MISMATCH!");
       }
     }
   }
@@ -761,10 +780,29 @@ Fp8LinearFB ModelWeightsFB::load_fp8(const CheckpointIndex& ckpt, const std::str
   Fp8LinearFB out;
   out.N = N;
   out.K = K;
-  static const bool enable_bpe2 =
-      (std::getenv("DSV41_ENABLE_FP8_BPE2") != nullptr || std::getenv("DSV41_ENABLE_HUFF8") != nullptr);
-  const int align_k = (lanes_per_row == 32) ? 512 : 256;
-  const bool can_cmp = allow_huff8 && enable_bpe2 && ((K % align_k) == 0) && ((N % rows_per_tile) == 0);
+  // Wave 57C (Brief #8 §0.1 W8-L2): Hybrid ZipFP8-7-Reg3b DEFAULT ON for wq_a+wkv + sh_w1+w3 + sh_w2 (0xc3):
+  // beats RAW SWAR on BOTH T=1 speed (17.56 vs 17.36 tok/s, -0.65 ms/p) AND UMA (-139.6 MiB in ~430 ms)!
+  // Opt-out: DSV41_NO_ZIPFP8=1 (pure RAW SWAR). Max UMA (-550+ MiB): DSV41_ZIPFP8_ALL=1. Debug: DSV41_ZIPFP8_MASK=0x..
+  static const bool disable_zip7 = (std::getenv("DSV41_NO_ZIPFP8") != nullptr);
+  static const bool all_zip7     = (std::getenv("DSV41_ZIPFP8_ALL") != nullptr);
+  static const uint32_t zip7_mask = []() -> uint32_t {
+    if (const char* m = std::getenv("DSV41_ZIPFP8_MASK")) {
+      return static_cast<uint32_t>(std::strtoul(m, nullptr, 0));
+    }
+    return all_zip7 ? 0xffffffffu : 0x000000c3u;
+  }();
+  uint32_t bit = 1u << 8; // main_proj / other (enabled under DSV41_ZIPFP8_ALL=1)
+  if (prefix.find("wq_a") != std::string::npos)          bit = 1u << 0;
+  else if (prefix.find("wkv") != std::string::npos)      bit = 1u << 1;
+  else if (prefix.find("idx_wq_b") != std::string::npos || prefix.find("indexer.wq_b") != std::string::npos) bit = 1u << 2;
+  else if (prefix.find("wq_b") != std::string::npos)     bit = 1u << 3;
+  else if (prefix.find("wo_a") != std::string::npos)     bit = 1u << 4;
+  else if (prefix.find("wo_b") != std::string::npos)     bit = 1u << 5;
+  else if (prefix.find("shared_experts.w1") != std::string::npos) bit = 1u << 6;
+  else if (prefix.find("shared_experts.w3") != std::string::npos) bit = 1u << 6;
+  else if (prefix.find("shared_experts.w2") != std::string::npos) bit = 1u << 7;
+  const int align_k = (lanes_per_row == 32) ? 1024 : 256;
+  const bool can_cmp = allow_huff8 && !disable_zip7 && ((zip7_mask & bit) != 0u) && ((K % align_k) == 0) && ((N % rows_per_tile) == 0);
   if (can_cmp) {
     const TensorLoc* tl = ckpt.find(prefix + ".weight");
     if (!tl) {
@@ -805,12 +843,12 @@ void ModelWeightsFB::load_layer(const CheckpointIndex& ckpt, LayerWeightsFB& lw,
   lw.q_norm    = alloc_and_load(ckpt, p + "attn.q_norm.weight");
   lw.kv_norm   = alloc_and_load(ckpt, p + "attn.kv_norm.weight");
 
-  lw.wq_a = load_fp8(ckpt, p + "attn.wq_a", Config::Q_LORA_RANK, Config::HIDDEN_SIZE, false, 32, 1, 7, true);
-  lw.wq_b = load_fp8(ckpt, p + "attn.wq_b", Config::NUM_HEADS * Config::HEAD_DIM, Config::Q_LORA_RANK, false, 16, 8, 0, true);
-  lw.wkv  = load_fp8(ckpt, p + "attn.wkv", Config::HEAD_DIM, Config::HIDDEN_SIZE, false, 32, 1, 7, true);
+  lw.wq_a = load_fp8(ckpt, p + "attn.wq_a", Config::Q_LORA_RANK, Config::HIDDEN_SIZE, false, 32, 1, 0, true);
+  lw.wq_b = load_fp8(ckpt, p + "attn.wq_b", Config::NUM_HEADS * Config::HEAD_DIM, Config::Q_LORA_RANK, false, 8, 4, 0, true);
+  lw.wkv  = load_fp8(ckpt, p + "attn.wkv", Config::HEAD_DIM, Config::HIDDEN_SIZE, false, 32, 1, 0, true);
   lw.wo_a = load_fp8(ckpt, p + "attn.wo_a", Config::O_GROUPS * Config::O_LORA_RANK,
-                     Config::HEADS_PER_GROUP * Config::HEAD_DIM, false, 32, 4, 7, true);
-  lw.wo_b = load_fp8(ckpt, p + "attn.wo_b", Config::HIDDEN_SIZE, Config::O_GROUPS * Config::O_LORA_RANK, false, 32, 2, 7, true);
+                     Config::HEADS_PER_GROUP * Config::HEAD_DIM, false, 32, 1, 0, true);
+  lw.wo_b = load_fp8(ckpt, p + "attn.wo_b", Config::HIDDEN_SIZE, Config::O_GROUPS * Config::O_LORA_RANK, false, 32, 1, 0, true);
   lw.attn_sink = alloc_and_load(ckpt, p + "attn.attn_sink");
 
   if (!is_draft && Config::is_kv_source(layer_id)) {
@@ -824,7 +862,7 @@ void ModelWeightsFB::load_layer(const CheckpointIndex& ckpt, LayerWeightsFB& lw,
   if (!is_draft && Config::is_index_source(layer_id)) {
     lw.has_indexer = true;
     lw.idx_wq_b = load_fp8(ckpt, p + "attn.indexer.wq_b",
-                           Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM, Config::Q_LORA_RANK, false, 16, 8, 0, true);
+                           Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM, Config::Q_LORA_RANK, false, 8, 4, 0, true);
     lw.idx_weights_proj = alloc_and_load(ckpt, p + "attn.indexer.weights_proj.weight");
     lw.idx_wk = alloc_and_load(ckpt, p + "attn.indexer.wk.weight", true);
     lw.idx_k_norm = alloc_and_load(ckpt, p + "attn.indexer.k_norm.weight", true);
@@ -855,9 +893,9 @@ void ModelWeightsFB::load_layer(const CheckpointIndex& ckpt, LayerWeightsFB& lw,
   lw.gate_w       = alloc_and_load(ckpt, p + "ffn.gate.weight");
   lw.gate_bias    = alloc_and_load(ckpt, p + "ffn.gate.bias");
   lw.gate_bias_vl = alloc_and_load(ckpt, p + "ffn.gate.bias_vl", /*optional=*/true);
-  lw.sh_w1 = load_fp8(ckpt, p + "ffn.shared_experts.w1", Config::MOE_INTER_SIZE, Config::HIDDEN_SIZE, false, 32, 1, 7, true);
-  lw.sh_w2 = load_fp8(ckpt, p + "ffn.shared_experts.w2", Config::HIDDEN_SIZE, Config::MOE_INTER_SIZE, false, 16, 4, 0, true);
-  lw.sh_w3 = load_fp8(ckpt, p + "ffn.shared_experts.w3", Config::MOE_INTER_SIZE, Config::HIDDEN_SIZE, false, 32, 1, 7, true);
+  lw.sh_w1 = load_fp8(ckpt, p + "ffn.shared_experts.w1", Config::MOE_INTER_SIZE, Config::HIDDEN_SIZE, false, 32, 1, 0, true);
+  lw.sh_w2 = load_fp8(ckpt, p + "ffn.shared_experts.w2", Config::HIDDEN_SIZE, Config::MOE_INTER_SIZE, false, 8, 4, 0, true);
+  lw.sh_w3 = load_fp8(ckpt, p + "ffn.shared_experts.w3", Config::MOE_INTER_SIZE, Config::HIDDEN_SIZE, false, 32, 1, 0, true);
   lw.loaded = true;
 }
 
@@ -969,7 +1007,7 @@ void ModelWeightsFB::load(IreeFullBox& fb, const CheckpointIndex& ckpt, int laye
   }
 
   if (load_dspark && ckpt.find("mtp.0.main_proj.weight")) {
-    dspark_.main_proj = load_fp8(ckpt, "mtp.0.main_proj", Config::HIDDEN_SIZE, Config::HIDDEN_SIZE * 3, false, 32, 2, 7, true);
+    dspark_.main_proj = load_fp8(ckpt, "mtp.0.main_proj", Config::HIDDEN_SIZE, Config::HIDDEN_SIZE * 3, false, 32, 1, 0, true);
     dspark_.main_norm = alloc_and_load(ckpt, "mtp.0.main_norm.weight");
     for (int dl = 0; dl < Config::NUM_DRAFT_LAYERS; ++dl) {
       char pref[32];
@@ -1024,7 +1062,7 @@ void ModelWeightsFB::load(IreeFullBox& fb, const CheckpointIndex& ckpt, int laye
   if (huff8_raw_bytes_ > 0) {
     double save_pct = 100.0 * (1.0 - static_cast<double>(huff8_cmp_bytes_) / static_cast<double>(huff8_raw_bytes_));
     double bpw = 8.0 * static_cast<double>(huff8_cmp_bytes_) / static_cast<double>(huff8_raw_bytes_);
-    std::fprintf(stderr, "[ZipFP8-BPE2-RegFIFO] compressed %.1f -> %.1f MiB FP8 (%.3f bpw, -%.2f%%, -%.1f MiB UMA, 0 B LDS, 0-bit-diff self-test OK) in %.1f ms\n",
+    std::fprintf(stderr, "[ZipFP8-7-Reg3b] compressed %.1f -> %.1f MiB FP8 (%.3f bpw, -%.2f%%, -%.1f MiB UMA, 0 B K-LDS, 0-bit-diff self-test OK) in %.1f ms\n",
                  huff8_raw_bytes_ / (1024.0 * 1024.0), huff8_cmp_bytes_ / (1024.0 * 1024.0),
                  bpw, save_pct, (huff8_raw_bytes_ - huff8_cmp_bytes_) / (1024.0 * 1024.0), huff8_enc_ms_);
   }

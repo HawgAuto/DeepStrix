@@ -1795,7 +1795,7 @@ void FullBoxKernels::fp8_huff8_gemv(
   };
   const int ti = std::max(1, std::min(8, T)) - 1;
   const int n_tiles = N / rows_per_tile;
-  if (lanes_per_row == 16) {
+  if (lanes_per_row == 8 || lanes_per_row == 16) {
     int32_t c[3] = {N, K, rows_per_tile};
     fb_->dispatch_gpu(k_fp8_h8_hw16_[ti][out_bf16 ? 1 : 0], (n_tiles + 7) / 8, 1, 1, 256, 1, 1, refs, 8, c, sizeof(c));
   } else {

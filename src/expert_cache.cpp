@@ -794,6 +794,9 @@ void ExpertCache::dev_meta_clear_locked(int expert_id) {
 
 void ExpertCache::dev_meta_landed_locked(int slot_id, int expert_id, uint64_t gen) {
   if (!dev_meta_ || expert_id < 0 || expert_id >= Config::TOTAL_ROUTED_EXPERTS) return;
+  // Wave 57C P0 fix: Enforce golden invariant dev_meta_ == expert_to_slot_!
+  // Borrowed prefill ring slots are NOT in expert_to_slot_ and MUST NEVER publish into dev_meta_!
+  if (slot_id < 0 || slot_id >= num_slots_ || find_slot_locked(expert_id) != slot_id) return;
   const auto& ep = slots_[slot_id].ptrs;
   auto& m = dev_meta_[expert_id];
   m.w1_code_off  = static_cast<uint64_t>(ep.w1_code  - base_);
@@ -1901,6 +1904,8 @@ void ExpertCache::release_prefill_ring() {
         sl.ptrs = make_ptrs(sid, sl.expert_id);
         slot_ready_flags_[sid].store(3u, std::memory_order_release);
         set_slot_locked(sl.expert_id, sid);
+        uint64_t g_ret = cache_write_gen_.fetch_add(1, std::memory_order_acq_rel) + 1ULL;
+        dev_meta_landed_locked(sid, sl.expert_id, g_ret);
       } else {
         sl.expert_id = -1;
         sl.state = SlotState::Free;
@@ -2489,7 +2494,9 @@ void ExpertCache::io_thread_main() {
           auto& sl = slots_[pc.slot_id];
           sl.state = SlotState::Landed;
           slot_ready_flags_[pc.slot_id].store(3u, std::memory_order_release);
-          dev_meta_landed_locked(pc.slot_id, sl.expert_id, g_land);
+          if (find_slot_locked(sl.expert_id) == pc.slot_id) {
+            dev_meta_landed_locked(pc.slot_id, sl.expert_id, g_land);
+          }
           sl.job.reset();
           notify_waiters = true;
         }

@@ -3338,177 +3338,239 @@ void launch_act_quant_fp8_inplace(uint16_t* x_bf16, int rows, int K, hipStream_t
 //   - Top-6 normal exponents pre-biased in 4 SGPRs {sh0, sh1, sl0, sl1} -> 2x v_perm_b32 (1 cyc each!)
 //   - Exact 8/8 LPDDR5X channel stagger on ALL 7 DeepSeek-V4.1 shapes + WarmSuperGraph40L bail support!
 // ===========================================================================
+// Wave 57C (Brief #8 §0.1 W8-L2): ZipFP8-7-Reg3b — Zero-bperm, Zero-saveexec,
+// Zero-vmcnt0, Zero-K-LDS Lossless FP8 Codec (7.248 bpw, ~285 ISA lines, <=52 VGPRs!)
+//   - Fixed-stride 896 B wave chunks: 512 B sm4 (b128) + 384 B e3 (b96) = 1,024w/wave
+//   - Exact 1.000x 8/8 LPDDR5X channel balance across ALL 7 DeepSeek-V4.1 shapes
+//   - In-register 3-bit escape queue (Reg64-21 / Reg32-10) loaded ONCE before K-loop
+//   - Flat coalesced u32 CSR epilogue (~0.32% weights: subnormals + overflow + multi-esc)
+// ===========================================================================
 namespace {
 
-__device__ __forceinline__ int bpe2_chunk_phase_dev(int row, int full_chunks, int lpr) {
-  if (lpr == 16)         return 0;                       // sh_w2 (ch=9), wq_b (ch=5) -> 8/8 exact!
-  if (full_chunks == 16) return (row & 7) << 1;          // wo_b (K=8192) -> 768B step = 8/8 exact!
-  if (full_chunks == 8)  return (row >> 1) & 7;          // wo_a (K=4096) -> 8/8 exact!
-  if (full_chunks == 12) return (row ^ (row >> 3)) & 7;  // eng_wkv (K=6144) -> 8/8 exact!
-  return 0;                                              // wq_a/wkv/sh13 (ch=10), dspark (ch=30) -> 8/8!
-}
-
-__device__ __forceinline__ u32x3_a4 load_bpe2_b96_nt(const uint32_t* p) {
-  return __builtin_nontemporal_load(reinterpret_cast<const u32x3_a4*>(p));
-}
-
-struct RegFifo32Reader {
-  const uint32_t* stream_u32;
-  uint32_t fifo_cur;  // 32 u32 slots across 32 lanes (1 u32/lane!)
-  uint32_t fifo_nxt;  // Prefetched next 128 B (32 u32 slots) via slc dlc!
-  uint32_t ptr32;     // SGPR-uniform stream cursor (in u32s)
-  uint32_t avail;     // SGPR-uniform slots remaining in fifo_cur [0..32]
-  uint32_t lo;
-  uint32_t hi;
-  uint32_t nb;
-
-  __device__ __forceinline__ void init(const uint32_t* tile_stream, int lane) {
-    stream_u32 = tile_stream;
-    lo       = __builtin_nontemporal_load(tile_stream + lane);
-    fifo_cur = __builtin_nontemporal_load(tile_stream + 32 + lane);
-    fifo_nxt = __builtin_nontemporal_load(tile_stream + 64 + lane);
-    hi = 0u;
-    nb = 32u;
-    ptr32 = 96u;
-    avail = 32u;
+__device__ __forceinline__ int zip7_chunk_phase_dev(int wave_row, int n_chunks, int lpr) {
+  if (lpr == 8)        return 0;                       // wq_b (nc=5), sh_w2 (nc=9) -> 8/8 exact!
+  if (n_chunks == 8) {
+    // wo_b (K=8192, stride 7168B = 28*256B): {0, 6, 4, 1}[(row>>1)&3] -> exact 8/8 channels {0,4,5,1,6,2,3,7}!
+    const int q = (wave_row >> 1) & 3;
+    return (q == 0) ? 0 : ((q == 1) ? 6 : ((q == 2) ? 4 : 1));
   }
-
-  // Exact Wave32 RegFIFO-32 refill (called ONLY 4x/chunk instead of 8x; max 4*6=24b <= 24b!)
-  __device__ __forceinline__ void refill_nb24(int lane) {
-    const bool need = (nb < 24u);
-    const uint32_t mask = static_cast<uint32_t>(__ballot(need));
-    if (mask == 0u) return;
-    const uint32_t k = static_cast<uint32_t>(__popc(mask));
-    const uint32_t rank = __builtin_amdgcn_mbcnt_lo(mask, 0u);
-    const bool from_cur = (rank < avail);
-    const uint32_t slot = from_cur ? ((32u - avail) + rank) : (rank - avail);
-    const uint32_t w32_c = (avail > 0u) ? __builtin_amdgcn_ds_bpermute(slot << 2, fifo_cur) : 0u;
-    const uint32_t w32_n = (k > avail)  ? __builtin_amdgcn_ds_bpermute(slot << 2, fifo_nxt) : 0u;
-    if (need) {
-      const uint32_t w32 = from_cur ? w32_c : w32_n;
-      const uint64_t sh = static_cast<uint64_t>(w32) << nb;
-      lo |= static_cast<uint32_t>(sh);
-      hi = static_cast<uint32_t>(sh >> 32);
-      nb += 32u;
-    }
-    if (k <= avail) {
-      avail -= k;
-    } else {
-      avail = 32u - (k - avail);
-      fifo_cur = fifo_nxt;
-      fifo_nxt = __builtin_nontemporal_load(stream_u32 + ptr32 + lane);
-      ptr32 += 32u;
-    }
-  }
-};
-
-__device__ __forceinline__ uint32_t bpe2_step_1(
-    uint32_t b2, RegFifo32Reader& rf, uint32_t& rare_e4, uint32_t& is_rare) {
-  const bool is_ext = (b2 == 3u);
-  const uint32_t e2 = rf.lo & 3u;
-  is_rare = (is_ext && (e2 == 3u)) ? 1u : 0u;
-  rare_e4 = (rf.lo >> 2) & 0xfu;
-  const uint32_t shift = is_ext ? (2u + (is_rare << 2)) : 0u;
-  rf.lo = __builtin_amdgcn_alignbit(rf.hi, rf.lo, shift);
-  rf.hi >>= shift;
-  rf.nb -= shift;
-  return is_ext ? (3u + e2) : b2;
+  if (n_chunks == 4)   return (wave_row >> 2) & 3;     // wo_a (K=4096) -> 8/8 exact!
+  return 0;                                            // sh13/wqa/wkv/eng/dspark -> 8/8 exact!
 }
 
-// 100% BRANCHLESS rare-exponent assembly -> Tier-0 Zero-LDS SWAR E4M3FN -> BF16x2 (0 s_and_saveexec on 99.8%!)
-__device__ __forceinline__ uint32_t bpe2_decode_raw4(
-    uint32_t sm_4b, uint32_t base_8b, RegFifo32Reader& rf, int lane,
-    uint32_t e4_lo, uint32_t e4_hi) {
-  uint32_t re0, re1, re2, re3, r0, r1, r2, r3;
-  rf.refill_nb24(lane);
-  const uint32_t i0 = bpe2_step_1( base_8b       & 3u, rf, re0, r0);
-  const uint32_t i1 = bpe2_step_1((base_8b >> 2) & 3u, rf, re1, r1);
-  const uint32_t i2 = bpe2_step_1((base_8b >> 4) & 3u, rf, re2, r2);
-  const uint32_t i3 = bpe2_step_1((base_8b >> 6) & 3u, rf, re3, r3);
-  const uint32_t idx4 = i0 | (i1 << 8) | (i2 << 16) | (i3 << 24);
-  const uint32_t e4_p = __builtin_amdgcn_perm(e4_hi, e4_lo, idx4);
-  const uint32_t e0 = r0 ? re0 : ( e4_p        & 0xfu);
-  const uint32_t e1 = r1 ? re1 : ((e4_p >>  8) & 0xfu);
-  const uint32_t e2 = r2 ? re2 : ((e4_p >> 16) & 0xfu);
-  const uint32_t e3 = r3 ? re3 : ((e4_p >> 24) & 0xfu);
-  const uint32_t e4_final = e0 | (e1 << 8) | (e2 << 16) | (e3 << 24);
-  return ((sm_4b & 0x08080808u) << 4) | (e4_final << 3) | (sm_4b & 0x07070707u);
+__device__ __forceinline__ float quarterwave8_sum_dpp(float v) {
+  asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:1 row_mask:0xf bank_mask:0xf fi:1" : "+v"(v));
+  asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:2 row_mask:0xf bank_mask:0xf fi:1" : "+v"(v));
+  asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:4 row_mask:0xf bank_mask:0xf fi:1" : "+v"(v));
+  return v;
 }
 
-__device__ __forceinline__ void unpack_bpe2_4(
-    uint32_t sm_4b, uint32_t base_8b, RegFifo32Reader& rf, int lane,
-    uint32_t e4_lo, uint32_t e4_hi, uint32_t& p0, uint32_t& p1) {
-  const uint32_t raw4 = bpe2_decode_raw4(sm_4b, base_8b, rf, lane, e4_lo, e4_hi);
-  unpack_e4m3_4_zero_lds(raw4, p0, p1);
+__device__ __forceinline__ uint32_t e4m3_byte_to_bf16_u16(uint32_t raw_b) {
+  const uint32_t sign = (raw_b & 0x80u) << 8;
+  const uint32_t body = raw_b & 0x7fu;
+  const uint32_t norm = ((body << 4) + 0x3c00u);
+  const uint32_t m  = body & 7u;
+  const uint32_t sh = __builtin_amdgcn_perm(0x3c3c3c3cu, 0x3b3b3b00u, m) & 0xffu;
+  const uint32_t sl = __builtin_amdgcn_perm(0x60402000u, 0xc0800000u, m) & 0xffu;
+  const uint32_t sub = (sh << 8) | sl;
+  return sign | (((body & 0x78u) != 0u) ? norm : sub);
 }
 
-__device__ __forceinline__ void fp8_bpe2_half_block_dot_t1_preloaded(
-    float& acc0, RegFifo32Reader& rf, int lane, u32x3_a4 w3, uint8_t sb,
-    u32x4 x0, u32x4 x1, uint32_t e4_lo, uint32_t e4_hi,
-    const uint32_t* __restrict__ next_bpe_ptr, const uint8_t* __restrict__ next_sb_ptr,
-    u32x3_a4* out_w_n, uint8_t* out_sb_n) {
-  const uint32_t sm_lo = w3[0], sm_hi = w3[1], base2 = w3[2];
-  const uint32_t ev0 = sm_lo & 0x0f0f0f0fu, od0 = (sm_lo >> 4) & 0x0f0f0f0fu;
-  const uint32_t ev1 = sm_hi & 0x0f0f0f0fu, od1 = (sm_hi >> 4) & 0x0f0f0f0fu;
-  const uint32_t s03 = __builtin_amdgcn_perm(od0, ev0, 0x05010400u);
-  const uint32_t s47 = __builtin_amdgcn_perm(od0, ev0, 0x07030602u);
-  const uint32_t s8b = __builtin_amdgcn_perm(od1, ev1, 0x05010400u);
-  const uint32_t scf = __builtin_amdgcn_perm(od1, ev1, 0x07030602u);
-
-  const float s = e8m0_to_f32(sb);
-  float b0 = 0.0f, b1 = 0.0f;
-  uint32_t p0, p1, p2, p3;
-  unpack_bpe2_4(s03,  base2        & 0xffu, rf, lane, e4_lo, e4_hi, p0, p1);
-  unpack_bpe2_4(s47, (base2 >>  8) & 0xffu, rf, lane, e4_lo, e4_hi, p2, p3);
-  dual_dot2_4<0>(b0, b1, p0, p1, p2, p3, x0);
-  unpack_bpe2_4(s8b, (base2 >> 16) & 0xffu, rf, lane, e4_lo, e4_hi, p0, p1);
-  const uint32_t raw4_last = bpe2_decode_raw4(scf, base2 >> 24, rf, lane, e4_lo, e4_hi);
-  // Issue next-chunk b96 prefetch AFTER all 4 RegFIFO refills so no refill merge can vmcnt(0)-stall it!
-  if (next_bpe_ptr) {
-    *out_w_n = load_bpe2_b96_nt(next_bpe_ptr);
-    *out_sb_n = *next_sb_ptr;
-  }
-  unpack_e4m3_4_zero_lds(raw4_last, p2, p3);
-  dual_dot2_4<1>(b0, b1, p0, p1, p2, p3, x1);
-  acc0 = fmaf(b0 + b1, s, acc0);
+// 21-VALU SWAR unpack of 32 x 3-bit exponent indices from ONE b96 load!
+__device__ __forceinline__ void unpack_e3_b96_swar(u32x3_a4 e3_w, uint32_t (&g)[8]) {
+  const uint32_t w0 = e3_w[0], w1 = e3_w[1], w2 = e3_w[2];
+  g[0] =  w0       & 0x07070707u;
+  g[1] = (w0 >> 3) & 0x07070707u;
+  g[2] =  w1       & 0x07070707u;
+  g[3] = (w1 >> 3) & 0x07070707u;
+  g[4] =  w2       & 0x07070707u;
+  g[5] = (w2 >> 3) & 0x07070707u;
+  const uint32_t t0 = (w0 >> 6) & 0x03030303u;
+  const uint32_t t1 = (w1 >> 6) & 0x03030303u;
+  const uint32_t t2 = (w2 >> 6) & 0x03030303u;
+  g[6] = t0 | ((t2 & 0x01010101u) << 2);
+  g[7] = t1 | ((t2 & 0x02020202u) << 1);
 }
 
-template <int NT>
-__device__ __forceinline__ void fp8_bpe2_half_block_dot(
-    float (&acc)[NT], RegFifo32Reader& rf, int lane, u32x3_a4 w3, uint8_t sb,
-    const u32x4* __restrict__ x4_base, int x_stride_u32x4, int hblk,
-    uint32_t e4_lo, uint32_t e4_hi) {
-  const size_t x_off = static_cast<size_t>(hblk) * 2;
-  if constexpr (NT == 1) {
-    const u32x4* xp = x4_base + x_off;
-    fp8_bpe2_half_block_dot_t1_preloaded(acc[0], rf, lane, w3, sb, xp[0], xp[1], e4_lo, e4_hi,
-                                         nullptr, nullptr, nullptr, nullptr);
+// 100% BRANCHLESS 4-weight unpack (ZERO saveexec, ZERO bperm, ZERO subnormal branch!)
+template <bool REG64>
+__device__ __forceinline__ void unpack_zip7_4_reg3b(
+    uint32_t sm_byte, uint32_t e3_4b, uint32_t& reg_lo, uint32_t& reg_hi,
+    uint32_t s_lo, uint32_t s_hi, uint32_t r_lo, uint32_t r_hi,
+    uint32_t& p0, uint32_t& p1) {
+  const uint32_t eb0  = __builtin_amdgcn_perm(s_hi, s_lo, e3_4b);
+  const uint32_t m7   = (e3_4b + 0x01010101u) & 0x08080808u;
+  const uint32_t eb_e = __builtin_amdgcn_perm(r_hi, r_lo, reg_lo & 7u) & 0xffu;
+  uint32_t pos;
+  asm("v_ffbl_b32 %0, %1" : "=v"(pos) : "v"(m7));
+  const uint32_t sh_b = pos & 24u;
+  const bool has7 = (m7 != 0u);
+  const uint32_t eb   = has7 ? (eb0 | (eb_e << sh_b)) : eb0;
+  const uint32_t rsh  = has7 ? 3u : 0u;
+  if constexpr (REG64) {
+    reg_lo = __builtin_amdgcn_alignbit(reg_hi, reg_lo, rsh);
+    reg_hi >>= rsh;
   } else {
-    const uint32_t sm_lo = w3[0], sm_hi = w3[1], base2 = w3[2];
-    const uint32_t ev0 = sm_lo & 0x0f0f0f0fu, od0 = (sm_lo >> 4) & 0x0f0f0f0fu;
-    const uint32_t ev1 = sm_hi & 0x0f0f0f0fu, od1 = (sm_hi >> 4) & 0x0f0f0f0fu;
-    const uint32_t s03 = __builtin_amdgcn_perm(od0, ev0, 0x05010400u);
-    const uint32_t s47 = __builtin_amdgcn_perm(od0, ev0, 0x07030602u);
-    const uint32_t s8b = __builtin_amdgcn_perm(od1, ev1, 0x05010400u);
-    const uint32_t scf = __builtin_amdgcn_perm(od1, ev1, 0x07030602u);
-    const float s = e8m0_to_f32(sb);
+    reg_lo >>= rsh;
+  }
+  const uint32_t hi_b = (sm_byte & 0x80808080u) | ((eb >> 1) & 0x7f7f7f7fu);
+  const uint32_t lo_b = ((eb << 7) & 0x80808080u) | (sm_byte & 0x70707070u);
+  p0 = __builtin_amdgcn_perm(hi_b, lo_b, 0x05010400u);
+  p1 = __builtin_amdgcn_perm(hi_b, lo_b, 0x07030602u);
+}
+
+// 32-weight (2 x 16-weight coalesced half-blocks) T=1 dot using preloaded x0..x3 (vmcnt-clean!)
+template <bool REG64>
+__device__ __forceinline__ void zip7_reg3b_dot32_t1(
+    float& acc0, u32x4 sm4_v, u32x3_a4 e3_v, uint8_t sb0, uint8_t sb1,
+    u32x4 x0, u32x4 x1, u32x4 x2, u32x4 x3,
+    uint32_t& reg_lo, uint32_t& reg_hi,
+    uint32_t s_lo, uint32_t s_hi, uint32_t r_lo, uint32_t r_hi) {
+  uint32_t g[8];
+  unpack_e3_b96_swar(e3_v, g);
+  {
+    const float s0 = e8m0_to_f32(sb0);
+    float b0 = 0.0f, b1 = 0.0f;
+    uint32_t p0, p1, p2, p3;
+    unpack_zip7_4_reg3b<REG64>((sm4_v[0] << 4) & 0xf0f0f0f0u, g[0], reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi, p0, p1);
+    unpack_zip7_4_reg3b<REG64>( sm4_v[0]       & 0xf0f0f0f0u, g[1], reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi, p2, p3);
+    dual_dot2_4<0>(b0, b1, p0, p1, p2, p3, x0);
+    unpack_zip7_4_reg3b<REG64>((sm4_v[1] << 4) & 0xf0f0f0f0u, g[2], reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi, p0, p1);
+    unpack_zip7_4_reg3b<REG64>( sm4_v[1]       & 0xf0f0f0f0u, g[3], reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi, p2, p3);
+    dual_dot2_4<1>(b0, b1, p0, p1, p2, p3, x1);
+    acc0 = fmaf(b0 + b1, s0, acc0);
+  }
+  {
+    const float s1 = e8m0_to_f32(sb1);
+    float b0 = 0.0f, b1 = 0.0f;
+    uint32_t p0, p1, p2, p3;
+    unpack_zip7_4_reg3b<REG64>((sm4_v[2] << 4) & 0xf0f0f0f0u, g[4], reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi, p0, p1);
+    unpack_zip7_4_reg3b<REG64>( sm4_v[2]       & 0xf0f0f0f0u, g[5], reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi, p2, p3);
+    dual_dot2_4<0>(b0, b1, p0, p1, p2, p3, x2);
+    unpack_zip7_4_reg3b<REG64>((sm4_v[3] << 4) & 0xf0f0f0f0u, g[6], reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi, p0, p1);
+    unpack_zip7_4_reg3b<REG64>( sm4_v[3]       & 0xf0f0f0f0u, g[7], reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi, p2, p3);
+    dual_dot2_4<1>(b0, b1, p0, p1, p2, p3, x3);
+    acc0 = fmaf(b0 + b1, s1, acc0);
+  }
+}
+
+// Multi-token T=2..8 32-weight dot (unpacks weights ONCE across all NT tokens -> NTx amortized!)
+template <int NT, bool REG64>
+__device__ __forceinline__ void zip7_reg3b_dot32_mt(
+    float (&acc)[NT], u32x4 sm4_v, u32x3_a4 e3_v, uint8_t sb0, uint8_t sb1,
+    const u32x4* __restrict__ x4_base, int x_stride_u32x4, int h0, int h1,
+    uint32_t& reg_lo, uint32_t& reg_hi,
+    uint32_t s_lo, uint32_t s_hi, uint32_t r_lo, uint32_t r_hi) {
+  uint32_t g[8];
+  unpack_e3_b96_swar(e3_v, g);
+  {
+    const float s0 = e8m0_to_f32(sb0);
     uint32_t w0, w1, w2, w3b, w4, w5, w6, w7;
-    unpack_bpe2_4(s03,  base2        & 0xffu, rf, lane, e4_lo, e4_hi, w0, w1);
-    unpack_bpe2_4(s47, (base2 >>  8) & 0xffu, rf, lane, e4_lo, e4_hi, w2, w3b);
-    unpack_bpe2_4(s8b, (base2 >> 16) & 0xffu, rf, lane, e4_lo, e4_hi, w4, w5);
-    unpack_bpe2_4(scf,  base2 >> 24,          rf, lane, e4_lo, e4_hi, w6, w7);
+    unpack_zip7_4_reg3b<REG64>((sm4_v[0] << 4) & 0xf0f0f0f0u, g[0], reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi, w0, w1);
+    unpack_zip7_4_reg3b<REG64>( sm4_v[0]       & 0xf0f0f0f0u, g[1], reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi, w2, w3b);
+    unpack_zip7_4_reg3b<REG64>((sm4_v[1] << 4) & 0xf0f0f0f0u, g[2], reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi, w4, w5);
+    unpack_zip7_4_reg3b<REG64>( sm4_v[1]       & 0xf0f0f0f0u, g[3], reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi, w6, w7);
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
-      const u32x4* xp = x4_base + (size_t)t * x_stride_u32x4 + x_off;
+      const u32x4* xp = x4_base + (size_t)t * x_stride_u32x4 + (size_t)h0 * 2;
       float b0 = 0.0f, b1 = 0.0f;
       dual_dot2_4<0>(b0, b1, w0, w1, w2, w3b, xp[0]);
       dual_dot2_4<1>(b0, b1, w4, w5, w6, w7, xp[1]);
-      acc[t] = fmaf(b0 + b1, s, acc[t]);
+      acc[t] = fmaf(b0 + b1, s0, acc[t]);
+    }
+  }
+  {
+    const float s1 = e8m0_to_f32(sb1);
+    uint32_t w0, w1, w2, w3b, w4, w5, w6, w7;
+    unpack_zip7_4_reg3b<REG64>((sm4_v[2] << 4) & 0xf0f0f0f0u, g[4], reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi, w0, w1);
+    unpack_zip7_4_reg3b<REG64>( sm4_v[2]       & 0xf0f0f0f0u, g[5], reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi, w2, w3b);
+    unpack_zip7_4_reg3b<REG64>((sm4_v[3] << 4) & 0xf0f0f0f0u, g[6], reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi, w4, w5);
+    unpack_zip7_4_reg3b<REG64>( sm4_v[3]       & 0xf0f0f0f0u, g[7], reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi, w6, w7);
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      const u32x4* xp = x4_base + (size_t)t * x_stride_u32x4 + (size_t)h1 * 2;
+      float b0 = 0.0f, b1 = 0.0f;
+      dual_dot2_4<0>(b0, b1, w0, w1, w2, w3b, xp[0]);
+      dual_dot2_4<1>(b0, b1, w4, w5, w6, w7, xp[1]);
+      acc[t] = fmaf(b0 + b1, s1, acc[t]);
     }
   }
 }
 
-// 1. 32-lane/row Zero-LDS ZipFP8-BPE2-RegFIFO32 GEMV (wo_b, DSpark main_proj, standalone wkv)
+// Single-row 32-lane peeled K-loop + coalesced CSR epilogue (reused by 32l, wo_a, dual_asym, dual_swiglu!)
+template <int NT, bool REG64>
+__device__ __forceinline__ void zip7_row_dot_32l(
+    float (&acc)[NT],
+    const uint32_t* __restrict__ w_chunks,
+    const uint32_t* __restrict__ w_row_off,
+    const uint32_t* __restrict__ w_csr_ent,
+    const uint8_t* __restrict__ sr,
+    const uint16_t* __restrict__ x_bf16,
+    const u32x4* __restrict__ x4,
+    int x_stride_bf16, int x_stride_u32x4,
+    int row, int n_chunks, int lane,
+    uint32_t& reg_lo, uint32_t& reg_hi,
+    uint32_t s_lo, uint32_t s_hi, uint32_t r_lo, uint32_t r_hi) {
+  const uint32_t* row_c = w_chunks + static_cast<size_t>(row) * n_chunks * 224ULL;
+  int cur_c = zip7_chunk_phase_dev(row, n_chunks, 32);
+  const uint32_t* cp = row_c + static_cast<size_t>(cur_c) * 224ULL;
+  u32x4    sm_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(cp) + lane);
+  u32x3_a4 e3_v = __builtin_nontemporal_load(reinterpret_cast<const u32x3_a4*>(cp + 128 + lane * 3));
+  int h0 = (cur_c << 6) + lane;
+  int h1 = h0 + 32;
+  uint8_t sb0 = sr[h0 >> 1], sb1 = sr[h1 >> 1];
+
+#pragma unroll 1
+  for (int c = 0; c + 1 < n_chunks; ++c) {
+    int next_c = cur_c + 1;
+    if (next_c >= n_chunks) next_c = 0;
+    const uint32_t* ncp = row_c + static_cast<size_t>(next_c) * 224ULL;
+    const int nh0 = (next_c << 6) + lane;
+    const int nh1 = nh0 + 32;
+    if constexpr (NT == 1) {
+      const u32x4* xp0 = x4 + static_cast<size_t>(h0) * 2;
+      const u32x4* xp1 = x4 + static_cast<size_t>(h1) * 2;
+      u32x4 x0 = xp0[0], x1 = xp0[1], x2 = xp1[0], x3 = xp1[1];
+      u32x4    sm_n = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(ncp) + lane);
+      u32x3_a4 e3_n = __builtin_nontemporal_load(reinterpret_cast<const u32x3_a4*>(ncp + 128 + lane * 3));
+      uint8_t nsb0 = sr[nh0 >> 1], nsb1 = sr[nh1 >> 1];
+      zip7_reg3b_dot32_t1<REG64>(acc[0], sm_v, e3_v, sb0, sb1, x0, x1, x2, x3,
+                                 reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi);
+      cur_c = next_c; h0 = nh0; h1 = nh1; sm_v = sm_n; e3_v = e3_n; sb0 = nsb0; sb1 = nsb1;
+    } else {
+      u32x4    sm_n = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(ncp) + lane);
+      u32x3_a4 e3_n = __builtin_nontemporal_load(reinterpret_cast<const u32x3_a4*>(ncp + 128 + lane * 3));
+      uint8_t nsb0 = sr[nh0 >> 1], nsb1 = sr[nh1 >> 1];
+      zip7_reg3b_dot32_mt<NT, REG64>(acc, sm_v, e3_v, sb0, sb1, x4, x_stride_u32x4, h0, h1,
+                                     reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi);
+      cur_c = next_c; h0 = nh0; h1 = nh1; sm_v = sm_n; e3_v = e3_n; sb0 = nsb0; sb1 = nsb1;
+    }
+  }
+  const uint32_t e0 = w_row_off[row];
+  const uint32_t e1 = w_row_off[row + 1];
+  if constexpr (NT == 1) {
+    const u32x4* xp0 = x4 + static_cast<size_t>(h0) * 2;
+    const u32x4* xp1 = x4 + static_cast<size_t>(h1) * 2;
+    zip7_reg3b_dot32_t1<REG64>(acc[0], sm_v, e3_v, sb0, sb1, xp0[0], xp0[1], xp1[0], xp1[1],
+                               reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi);
+  } else {
+    zip7_reg3b_dot32_mt<NT, REG64>(acc, sm_v, e3_v, sb0, sb1, x4, x_stride_u32x4, h0, h1,
+                                   reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi);
+  }
+  for (uint32_t ei = e0 + lane; ei < e1; ei += 32u) {
+    const uint32_t ent   = w_csr_ent[ei];
+    const uint32_t col   = ent & 0xffffu;
+    const uint32_t raw_b = ent >> 16;
+    const float wf = __uint_as_float(e4m3_byte_to_bf16_u16(raw_b) << 16) * e8m0_to_f32(sr[col >> 5]);
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      const float xf = __uint_as_float(static_cast<uint32_t>(x_bf16[(size_t)t * x_stride_bf16 + col]) << 16);
+      acc[t] = fmaf(wf, xf, acc[t]);
+    }
+  }
+}
+
+// 1. 32-lane/row ZipFP8-7-Reg3b GEMV (1R/Reg32 pure fast path: wo_b, dspark, wq_a, wkv -> 0 alignbit, 640 WGs!)
 template <int NT, bool OUT_BF16>
 __device__ __forceinline__ void d_fp8_huff8_gemv_32l_impl(
     void* __restrict__ y_out,
@@ -3522,60 +3584,32 @@ __device__ __forceinline__ void d_fp8_huff8_gemv_32l_impl(
     int N, int K, int rows_per_tile, int phase_mode) {
   (void)phase_mode;
   if (supergraph_bailed(bail_failed)) return;
-
-  const int tid = threadIdx.x;
-  const int lane = tid & 31;
-  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int lane = threadIdx.x & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
   const int tile_id = blockIdx.x * 8 + wave;
   const int row0 = tile_id * rows_per_tile;
   if (row0 >= N) return;
 
-  const uint32_t e4_lo = w_lut[4], e4_hi = w_lut[5];
+  const uint32_t s_lo = w_lut[0], s_hi = w_lut[1], r_lo = w_lut[2], r_hi = w_lut[3];
+  const uint32_t* w_csr_ent = w_stream + w_lut[4];
+  const uint32_t* w_chunks = reinterpret_cast<const uint32_t*>(w_sm4);
   const int nblk = K >> 5;
-  const int n_hblk = K >> 4;
-  const int full_chunks = K >> 9;
+  const int n_chunks = K >> 10;
   const int k_u32x4 = K >> 3;
   const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16);
-  const uint32_t* fixed_base = reinterpret_cast<const uint32_t*>(w_sm4);
 
-  RegFifo32Reader rf;
-  rf.init(w_stream + w_toff[tile_id], lane);
+  uint32_t reg_lo = __builtin_nontemporal_load(w_stream + (size_t)tile_id * 32 + lane);
+  uint32_t reg_hi = 0u;
 
 #pragma unroll 1
   for (int ri = 0; ri < rows_per_tile; ++ri) {
     const int row = row0 + ri;
-    const uint32_t* bpe_r = fixed_base + static_cast<size_t>(row) * n_hblk * 3;
     const uint8_t* sr = w_scale + static_cast<size_t>(row >> 5) * nblk;
     float acc[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
-
-    int cur_c = bpe2_chunk_phase_dev(row, full_chunks, 32);
-    int hblk = (cur_c << 5) + lane;
-    u32x3_a4 w_v = load_bpe2_b96_nt(bpe_r + hblk * 3);
-    uint8_t sb_v = sr[hblk >> 1];
-#pragma unroll 1
-    for (int c = 0; c + 1 < full_chunks; ++c) {
-      int next_c = cur_c + 1;
-      if (next_c >= full_chunks) next_c = 0;
-      const int nhblk = (next_c << 5) + lane;
-      if constexpr (NT == 1) {
-        const u32x4* xp = x4 + static_cast<size_t>(hblk) * 2;
-        u32x4 x0 = xp[0], x1 = xp[1];
-        u32x3_a4 w_n;
-        uint8_t sb_n;
-        fp8_bpe2_half_block_dot_t1_preloaded(acc[0], rf, lane, w_v, sb_v, x0, x1, e4_lo, e4_hi,
-                                             bpe_r + nhblk * 3, sr + (nhblk >> 1), &w_n, &sb_n);
-        cur_c = next_c; hblk = nhblk; w_v = w_n; sb_v = sb_n;
-      } else {
-        u32x3_a4 w_n = load_bpe2_b96_nt(bpe_r + nhblk * 3);
-        uint8_t sb_n = sr[nhblk >> 1];
-        fp8_bpe2_half_block_dot<NT>(acc, rf, lane, w_v, sb_v, x4, k_u32x4, hblk, e4_lo, e4_hi);
-        cur_c = next_c; hblk = nhblk; w_v = w_n; sb_v = sb_n;
-      }
-    }
-    fp8_bpe2_half_block_dot<NT>(acc, rf, lane, w_v, sb_v, x4, k_u32x4, hblk, e4_lo, e4_hi);
-
+    zip7_row_dot_32l<NT, false>(acc, w_chunks, w_toff, w_csr_ent, sr, x_bf16, x4, K, k_u32x4,
+                                row, n_chunks, lane, reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi);
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
       float sum = wave32_sum_dpp(acc[t]);
@@ -3588,7 +3622,8 @@ __device__ __forceinline__ void d_fp8_huff8_gemv_32l_impl(
   }
 }
 
-// 2. 16-lane/row Half-Wave Zero-LDS ZipFP8-BPE2-RegFIFO32 GEMV (wq_b K=1280 8R, idx_wq_b 8R, sh_w2 K=2304 4R + PROLOGUE_AQ!)
+// 2. 8-lane/row (4 rows/wave, PURE REG32 + LDS x for T=1 K=1280/2304!) ZipFP8-7-Reg3b GEMV
+//    wq_b (K=1280, 4R/wave, 1024 WGs, 2.5 KiB LDS x), idx_wq_b (K=1280, 4R/wave), sh_w2 (K=2304, 4R/wave + PROLOGUE_AQ)
 template <int NT, bool OUT_BF16, bool PROLOGUE_AQ>
 __device__ __forceinline__ void d_fp8_huff8_gemv_hw16_impl(
     void* __restrict__ y_out,
@@ -3601,8 +3636,8 @@ __device__ __forceinline__ void d_fp8_huff8_gemv_hw16_impl(
     const uint32_t* __restrict__ bail_failed,
     int N, int K, int rows_per_tile) {
   if (supergraph_bailed(bail_failed)) return;
-
-  constexpr int kMaxLdsX = PROLOGUE_AQ ? (NT * (2304 >> 3)) : 1;
+  constexpr bool USE_LDS_X = (PROLOGUE_AQ || NT == 1);
+  constexpr int kMaxLdsX = PROLOGUE_AQ ? (NT * (2304 >> 3)) : (NT == 1 ? (2304 >> 3) : 1);
   __shared__ u32x4 s_x[kMaxLdsX];
   const int tid = threadIdx.x;
   if constexpr (PROLOGUE_AQ) {
@@ -3625,64 +3660,100 @@ __device__ __forceinline__ void d_fp8_huff8_gemv_hw16_impl(
       }
     }
     __syncthreads();
+  } else if constexpr (USE_LDS_X) {
+    const u32x4* gx4 = reinterpret_cast<const u32x4*>(x_bf16);
+    const int k_u32x4 = K >> 3;
+    for (int i = tid; i < k_u32x4; i += 256) s_x[i] = gx4[i];
+    __syncthreads();
   }
 
-  const u32x4* x_src = PROLOGUE_AQ ? s_x : reinterpret_cast<const u32x4*>(x_bf16);
+  const u32x4* x_src = USE_LDS_X ? s_x : reinterpret_cast<const u32x4*>(x_bf16);
+  const uint16_t* x_csr_bf16 = reinterpret_cast<const uint16_t*>(x_src);
   const int lane = tid & 31;
-  const int half = lane >> 4;
-  const int lane16 = lane & 15;
+  const int sub = lane >> 3;
+  const int lane8 = lane & 7;
   const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
   const int tile_id = blockIdx.x * 8 + wave;
   const int row0 = tile_id * rows_per_tile;
   if (row0 >= N) return;
 
-  const uint32_t e4_lo = w_lut[4], e4_hi = w_lut[5];
+  const uint32_t s_lo = w_lut[0], s_hi = w_lut[1], r_lo = w_lut[2], r_hi = w_lut[3];
+  const uint32_t* w_csr_ent = w_stream + w_lut[4];
+  const uint32_t* w_chunks = reinterpret_cast<const uint32_t*>(w_sm4);
   const int nblk = K >> 5;
-  const int n_hblk = K >> 4;
-  const int full_chunks = K >> 8;
+  const int n_chunks = K >> 8; // 256 weights/row/chunk (exact: K=1280 -> 5, K=2304 -> 9!)
   const int k_u32x4 = K >> 3;
-  const int r_pairs = rows_per_tile >> 1;
-  const uint32_t* fixed_base = reinterpret_cast<const uint32_t*>(w_sm4);
+  const int r_groups = rows_per_tile >> 2;
 
-  RegFifo32Reader rf;
-  rf.init(w_stream + w_toff[tile_id], lane);
+  uint32_t reg_lo = __builtin_nontemporal_load(w_stream + (size_t)tile_id * 32 + lane);
+  uint32_t reg_hi = 0u;
 
 #pragma unroll 1
-  for (int rp = 0; rp < r_pairs; ++rp) {
-    const int row = row0 + rp * 2 + half;
-    const uint32_t* bpe_r = fixed_base + static_cast<size_t>(row) * n_hblk * 3;
+  for (int rg = 0; rg < r_groups; ++rg) {
+    const int wg_row = (row0 >> 2) + rg;
+    const int row = (wg_row << 2) + sub;
+    const uint32_t* grp_c = w_chunks + static_cast<size_t>(wg_row) * n_chunks * 224ULL;
     const uint8_t* sr = w_scale + static_cast<size_t>(row >> 5) * nblk;
     float acc[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
 
-    int hblk = lane16;
-    u32x3_a4 w_v = load_bpe2_b96_nt(bpe_r + hblk * 3);
-    uint8_t sb_v = sr[hblk >> 1];
+    u32x4    sm_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(grp_c) + lane);
+    u32x3_a4 e3_v = __builtin_nontemporal_load(reinterpret_cast<const u32x3_a4*>(grp_c + 128 + lane * 3));
+    int h0 = lane8;
+    int h1 = lane8 + 8;
+    uint8_t sb0 = sr[h0 >> 1], sb1 = sr[h1 >> 1];
+
 #pragma unroll 1
-    for (int c = 0; c + 1 < full_chunks; ++c) {
-      const int nhblk = (c + 1) * 16 + lane16;
+    for (int c = 0; c + 1 < n_chunks; ++c) {
+      const uint32_t* ncp = grp_c + static_cast<size_t>(c + 1) * 224ULL;
+      const int nh0 = ((c + 1) << 4) + lane8;
+      const int nh1 = nh0 + 8;
       if constexpr (NT == 1) {
-        const u32x4* xp = x_src + static_cast<size_t>(hblk) * 2;
-        u32x4 x0 = xp[0], x1 = xp[1];
-        u32x3_a4 w_n;
-        uint8_t sb_n;
-        fp8_bpe2_half_block_dot_t1_preloaded(acc[0], rf, lane, w_v, sb_v, x0, x1, e4_lo, e4_hi,
-                                             bpe_r + nhblk * 3, sr + (nhblk >> 1), &w_n, &sb_n);
-        hblk = nhblk; w_v = w_n; sb_v = sb_n;
+        const u32x4* xp0 = x_src + static_cast<size_t>(h0) * 2;
+        const u32x4* xp1 = x_src + static_cast<size_t>(h1) * 2;
+        u32x4 x0 = xp0[0], x1 = xp0[1], x2 = xp1[0], x3 = xp1[1];
+        u32x4    sm_n = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(ncp) + lane);
+        u32x3_a4 e3_n = __builtin_nontemporal_load(reinterpret_cast<const u32x3_a4*>(ncp + 128 + lane * 3));
+        uint8_t nsb0 = sr[nh0 >> 1], nsb1 = sr[nh1 >> 1];
+        zip7_reg3b_dot32_t1<false>(acc[0], sm_v, e3_v, sb0, sb1, x0, x1, x2, x3,
+                                   reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi);
+        h0 = nh0; h1 = nh1; sm_v = sm_n; e3_v = e3_n; sb0 = nsb0; sb1 = nsb1;
       } else {
-        u32x3_a4 w_n = load_bpe2_b96_nt(bpe_r + nhblk * 3);
-        uint8_t sb_n = sr[nhblk >> 1];
-        fp8_bpe2_half_block_dot<NT>(acc, rf, lane, w_v, sb_v, x_src, k_u32x4, hblk, e4_lo, e4_hi);
-        hblk = nhblk; w_v = w_n; sb_v = sb_n;
+        u32x4    sm_n = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(ncp) + lane);
+        u32x3_a4 e3_n = __builtin_nontemporal_load(reinterpret_cast<const u32x3_a4*>(ncp + 128 + lane * 3));
+        uint8_t nsb0 = sr[nh0 >> 1], nsb1 = sr[nh1 >> 1];
+        zip7_reg3b_dot32_mt<NT, false>(acc, sm_v, e3_v, sb0, sb1, x_src, k_u32x4, h0, h1,
+                                       reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi);
+        h0 = nh0; h1 = nh1; sm_v = sm_n; e3_v = e3_n; sb0 = nsb0; sb1 = nsb1;
       }
     }
-    fp8_bpe2_half_block_dot<NT>(acc, rf, lane, w_v, sb_v, x_src, k_u32x4, hblk, e4_lo, e4_hi);
-
+    const uint32_t e0 = w_toff[row];
+    const uint32_t e1 = w_toff[row + 1];
+    if constexpr (NT == 1) {
+      const u32x4* xp0 = x_src + static_cast<size_t>(h0) * 2;
+      const u32x4* xp1 = x_src + static_cast<size_t>(h1) * 2;
+      zip7_reg3b_dot32_t1<false>(acc[0], sm_v, e3_v, sb0, sb1, xp0[0], xp0[1], xp1[0], xp1[1],
+                                 reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi);
+    } else {
+      zip7_reg3b_dot32_mt<NT, false>(acc, sm_v, e3_v, sb0, sb1, x_src, k_u32x4, h0, h1,
+                                     reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi);
+    }
+    for (uint32_t ei = e0 + lane8; ei < e1; ei += 8u) {
+      const uint32_t ent   = w_csr_ent[ei];
+      const uint32_t col   = ent & 0xffffu;
+      const uint32_t raw_b = ent >> 16;
+      const float wf = __uint_as_float(e4m3_byte_to_bf16_u16(raw_b) << 16) * e8m0_to_f32(sr[col >> 5]);
+#pragma unroll
+      for (int t = 0; t < NT; ++t) {
+        const float xf = __uint_as_float(static_cast<uint32_t>(x_csr_bf16[(size_t)t * K + col]) << 16);
+        acc[t] = fmaf(wf, xf, acc[t]);
+      }
+    }
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
-      float sum = halfwave16_sum_dpp(acc[t]);
-      if (lane16 == 0) {
+      float sum = quarterwave8_sum_dpp(acc[t]);
+      if (lane8 == 0) {
         size_t idx = (size_t)t * N + row;
         if constexpr (OUT_BF16) reinterpret_cast<uint16_t*>(y_out)[idx] = f32_to_bf16_rne(sum);
         else reinterpret_cast<float*>(y_out)[idx] = sum;
@@ -3691,7 +3762,7 @@ __device__ __forceinline__ void d_fp8_huff8_gemv_hw16_impl(
   }
 }
 
-// 3. Grouped wo_a + fused Block-32 FP8 ActQuant epilogue (0 B K-loop LDS, rows_per_tile = 4!)
+// 3. Grouped wo_a + fused Block-32 FP8 ActQuant epilogue (4 rows/wave, 1R/Reg32 per row + inter-row prefetch, 0 alignbit!)
 template <int NT>
 __device__ __forceinline__ void d_fp8_huff8_grouped_wo_a_aq_impl(
     uint16_t* __restrict__ y_bf16,
@@ -3714,53 +3785,108 @@ __device__ __forceinline__ void d_fp8_huff8_grouped_wo_a_aq_impl(
   const int lane = tid & 31;
   const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
   const int g_row0 = g * out_per_group + row_base + wave * 4;
-  const int tile_id = g_row0 >> 2;
-  const uint32_t e4_lo = w_lut[4], e4_hi = w_lut[5];
+  const uint32_t s_lo = w_lut[0], s_hi = w_lut[1], r_lo = w_lut[2], r_hi = w_lut[3];
+  const uint32_t* w_csr_ent = w_stream + w_lut[4];
+  const uint32_t* w_chunks = reinterpret_cast<const uint32_t*>(w_sm4);
   const int nblk = in_per_group >> 5;
-  const int n_hblk = in_per_group >> 4;
-  const int full_chunks = in_per_group >> 9;
-  const int x_stride_u32x4 = (groups * in_per_group) >> 3;
-  const u32x4* x4 = reinterpret_cast<const u32x4*>(o_bf16 + (size_t)g * in_per_group);
-  const uint32_t* fixed_base = reinterpret_cast<const uint32_t*>(w_sm4);
+  const int n_chunks = in_per_group >> 10;
+  const int x_stride_bf16 = groups * in_per_group;
+  const int x_stride_u32x4 = x_stride_bf16 >> 3;
+  const uint16_t* xg_bf16 = o_bf16 + (size_t)g * in_per_group;
+  const u32x4* x4 = reinterpret_cast<const u32x4*>(xg_bf16);
 
-  RegFifo32Reader rf;
-  rf.init(w_stream + w_toff[tile_id], lane);
+  // Inter-row prefetched chunk 0 + per-row REG32 esc_reg (ZERO inter-row 180ns DRAM stalls, ZERO v_alignbit_b32!)
+  int cur_row = g_row0;
+  const uint8_t* cur_sr = w_scale + static_cast<size_t>(cur_row >> 5) * nblk;
+  int cur_c = zip7_chunk_phase_dev(cur_row, n_chunks, 32);
+  const uint32_t* cur_cp = w_chunks + (static_cast<size_t>(cur_row) * n_chunks + cur_c) * 224ULL;
+  u32x4    sm_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(cur_cp) + lane);
+  u32x3_a4 e3_v = __builtin_nontemporal_load(reinterpret_cast<const u32x3_a4*>(cur_cp + 128 + lane * 3));
+  uint32_t reg_lo = __builtin_nontemporal_load(w_stream + (size_t)cur_row * 32 + lane);
+  uint32_t reg_hi = 0u;
+  int h0 = (cur_c << 6) + lane;
+  int h1 = h0 + 32;
+  uint8_t sb0 = cur_sr[h0 >> 1], sb1 = cur_sr[h1 >> 1];
 
 #pragma unroll 1
   for (int ri = 0; ri < 4; ++ri) {
     const int local_r = wave * 4 + ri;
     const int grow = g_row0 + ri;
-    const uint32_t* bpe_r = fixed_base + static_cast<size_t>(grow) * n_hblk * 3;
-    const uint8_t* sr = w_scale + static_cast<size_t>(grow >> 5) * nblk;
+    const uint32_t* row_c = w_chunks + static_cast<size_t>(grow) * n_chunks * 224ULL;
     float acc[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
 
-    int cur_c = bpe2_chunk_phase_dev(grow, full_chunks, 32);
-    int hblk = (cur_c << 5) + lane;
-    u32x3_a4 w_v = load_bpe2_b96_nt(bpe_r + hblk * 3);
-    uint8_t sb_v = sr[hblk >> 1];
 #pragma unroll 1
-    for (int c = 0; c + 1 < full_chunks; ++c) {
+    for (int c = 0; c + 1 < n_chunks; ++c) {
       int next_c = cur_c + 1;
-      if (next_c >= full_chunks) next_c = 0;
-      const int nhblk = (next_c << 5) + lane;
+      if (next_c >= n_chunks) next_c = 0;
+      const uint32_t* ncp = row_c + static_cast<size_t>(next_c) * 224ULL;
+      const int nh0 = (next_c << 6) + lane;
+      const int nh1 = nh0 + 32;
       if constexpr (NT == 1) {
-        const u32x4* xp = x4 + static_cast<size_t>(hblk) * 2;
-        u32x4 x0 = xp[0], x1 = xp[1];
-        u32x3_a4 w_n;
-        uint8_t sb_n;
-        fp8_bpe2_half_block_dot_t1_preloaded(acc[0], rf, lane, w_v, sb_v, x0, x1, e4_lo, e4_hi,
-                                             bpe_r + nhblk * 3, sr + (nhblk >> 1), &w_n, &sb_n);
-        cur_c = next_c; hblk = nhblk; w_v = w_n; sb_v = sb_n;
+        const u32x4* xp0 = x4 + static_cast<size_t>(h0) * 2;
+        const u32x4* xp1 = x4 + static_cast<size_t>(h1) * 2;
+        u32x4 x0 = xp0[0], x1 = xp0[1], x2 = xp1[0], x3 = xp1[1];
+        u32x4    sm_n = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(ncp) + lane);
+        u32x3_a4 e3_n = __builtin_nontemporal_load(reinterpret_cast<const u32x3_a4*>(ncp + 128 + lane * 3));
+        uint8_t nsb0 = cur_sr[nh0 >> 1], nsb1 = cur_sr[nh1 >> 1];
+        zip7_reg3b_dot32_t1<false>(acc[0], sm_v, e3_v, sb0, sb1, x0, x1, x2, x3,
+                                   reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi);
+        cur_c = next_c; h0 = nh0; h1 = nh1; sm_v = sm_n; e3_v = e3_n; sb0 = nsb0; sb1 = nsb1;
       } else {
-        u32x3_a4 w_n = load_bpe2_b96_nt(bpe_r + nhblk * 3);
-        uint8_t sb_n = sr[nhblk >> 1];
-        fp8_bpe2_half_block_dot<NT>(acc, rf, lane, w_v, sb_v, x4, x_stride_u32x4, hblk, e4_lo, e4_hi);
-        cur_c = next_c; hblk = nhblk; w_v = w_n; sb_v = sb_n;
+        u32x4    sm_n = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(ncp) + lane);
+        u32x3_a4 e3_n = __builtin_nontemporal_load(reinterpret_cast<const u32x3_a4*>(ncp + 128 + lane * 3));
+        uint8_t nsb0 = cur_sr[nh0 >> 1], nsb1 = cur_sr[nh1 >> 1];
+        zip7_reg3b_dot32_mt<NT, false>(acc, sm_v, e3_v, sb0, sb1, x4, x_stride_u32x4, h0, h1,
+                                       reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi);
+        cur_c = next_c; h0 = nh0; h1 = nh1; sm_v = sm_n; e3_v = e3_n; sb0 = nsb0; sb1 = nsb1;
       }
     }
-    fp8_bpe2_half_block_dot<NT>(acc, rf, lane, w_v, sb_v, x4, x_stride_u32x4, hblk, e4_lo, e4_hi);
+
+    // Inter-row prefetch next row's chunk 0 + reg_lo BEFORE computing current row's last chunk + CSR!
+    u32x4 sm_next{0, 0, 0, 0};
+    u32x3_a4 e3_next{0, 0, 0};
+    uint32_t reg_next = 0u;
+    int nc0 = 0, nh0_r = 0, nh1_r = 0;
+    uint8_t nsb0_r = 0, nsb1_r = 0;
+    const uint8_t* next_sr = cur_sr;
+    if (ri + 1 < 4) {
+      const int nr = grow + 1;
+      next_sr = w_scale + static_cast<size_t>(nr >> 5) * nblk;
+      nc0 = zip7_chunk_phase_dev(nr, n_chunks, 32);
+      const uint32_t* ncp = w_chunks + (static_cast<size_t>(nr) * n_chunks + nc0) * 224ULL;
+      sm_next = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(ncp) + lane);
+      e3_next = __builtin_nontemporal_load(reinterpret_cast<const u32x3_a4*>(ncp + 128 + lane * 3));
+      reg_next = __builtin_nontemporal_load(w_stream + (size_t)nr * 32 + lane);
+      nh0_r = (nc0 << 6) + lane;
+      nh1_r = nh0_r + 32;
+      nsb0_r = next_sr[nh0_r >> 1];
+      nsb1_r = next_sr[nh1_r >> 1];
+    }
+
+    const uint32_t e0 = w_toff[grow];
+    const uint32_t e1 = w_toff[grow + 1];
+    if constexpr (NT == 1) {
+      const u32x4* xp0 = x4 + static_cast<size_t>(h0) * 2;
+      const u32x4* xp1 = x4 + static_cast<size_t>(h1) * 2;
+      zip7_reg3b_dot32_t1<false>(acc[0], sm_v, e3_v, sb0, sb1, xp0[0], xp0[1], xp1[0], xp1[1],
+                                 reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi);
+    } else {
+      zip7_reg3b_dot32_mt<NT, false>(acc, sm_v, e3_v, sb0, sb1, x4, x_stride_u32x4, h0, h1,
+                                     reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi);
+    }
+    for (uint32_t ei = e0 + lane; ei < e1; ei += 32u) {
+      const uint32_t ent   = w_csr_ent[ei];
+      const uint32_t col   = ent & 0xffffu;
+      const uint32_t raw_b = ent >> 16;
+      const float wf = __uint_as_float(e4m3_byte_to_bf16_u16(raw_b) << 16) * e8m0_to_f32(cur_sr[col >> 5]);
+#pragma unroll
+      for (int t = 0; t < NT; ++t) {
+        const float xf = __uint_as_float(static_cast<uint32_t>(xg_bf16[(size_t)t * x_stride_bf16 + col]) << 16);
+        acc[t] = fmaf(wf, xf, acc[t]);
+      }
+    }
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
       float sum = wave32_sum_dpp(acc[t]);
@@ -3768,6 +3894,10 @@ __device__ __forceinline__ void d_fp8_huff8_grouped_wo_a_aq_impl(
         uint16_t vb = f32_to_bf16_rne(sum);
         s_y[t][local_r] = __uint_as_float(static_cast<uint32_t>(vb) << 16);
       }
+    }
+    if (ri + 1 < 4) {
+      cur_sr = next_sr; cur_c = nc0; h0 = nh0_r; h1 = nh1_r;
+      sm_v = sm_next; e3_v = e3_next; reg_lo = reg_next; sb0 = nsb0_r; sb1 = nsb1_r;
     }
   }
   __syncthreads();
@@ -3783,7 +3913,7 @@ __device__ __forceinline__ void d_fp8_huff8_grouped_wo_a_aq_impl(
   }
 }
 
-// 4. Dual Asymmetric Zero-LDS ZipFP8-BPE2-RegFIFO32 GEMV (wq_a [N1, K] 1R + wkv [N2, K] 1R; 0 B LDS!)
+// 4. Dual Asymmetric ZipFP8-7-Reg3b GEMV (wq_a [N1, K] 1R/Reg32 + wkv [N2, K] 1R/Reg32; 0 B LDS!)
 template <int NT>
 __device__ __forceinline__ void d_fp8_huff8_dual_asym_impl(
     uint16_t* __restrict__ y1, uint16_t* __restrict__ y2,
@@ -3805,53 +3935,27 @@ __device__ __forceinline__ void d_fp8_huff8_dual_asym_impl(
   if (row >= N_cur) return;
 
   const uint32_t* lsrc    = is_b ? lut_2  : lut_1;
-  const uint32_t e4_lo = lsrc[4], e4_hi = lsrc[5];
-  const uint32_t* fixed_c = reinterpret_cast<const uint32_t*>(is_b ? sm4_2 : sm4_1);
+  const uint32_t s_lo = lsrc[0], s_hi = lsrc[1], r_lo = lsrc[2], r_hi = lsrc[3];
+  const uint32_t* w_chunks = reinterpret_cast<const uint32_t*>(is_b ? sm4_2 : sm4_1);
   const uint32_t* str_cur = is_b ? str_2  : str_1;
+  const uint32_t* w_csr   = str_cur + lsrc[4];
   const uint32_t* off_cur = is_b ? toff_2 : toff_1;
   const uint8_t* sc_cur   = is_b ? sc_2   : sc_1;
   uint16_t* y_cur         = is_b ? y2     : y1;
 
   const int nblk = K >> 5;
-  const int n_hblk = K >> 4;
-  const int full_chunks = K >> 9;
+  const int n_chunks = K >> 10;
   const int k_u32x4 = K >> 3;
   const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16);
-  const uint32_t* bpe_r = fixed_c + static_cast<size_t>(row) * n_hblk * 3;
   const uint8_t* sr = sc_cur + static_cast<size_t>(row >> 5) * nblk;
 
-  RegFifo32Reader rf;
-  rf.init(str_cur + off_cur[row], lane);
-
+  uint32_t reg_lo = __builtin_nontemporal_load(str_cur + (size_t)row * 32 + lane);
+  uint32_t reg_hi = 0u;
   float acc[NT];
 #pragma unroll
   for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
-
-  int cur_c = bpe2_chunk_phase_dev(row, full_chunks, 32);
-  int hblk = (cur_c << 5) + lane;
-  u32x3_a4 w_v = load_bpe2_b96_nt(bpe_r + hblk * 3);
-  uint8_t sb_v = sr[hblk >> 1];
-#pragma unroll 1
-  for (int c = 0; c + 1 < full_chunks; ++c) {
-    int next_c = cur_c + 1;
-    if (next_c >= full_chunks) next_c = 0;
-    const int nhblk = (next_c << 5) + lane;
-    if constexpr (NT == 1) {
-      const u32x4* xp = x4 + static_cast<size_t>(hblk) * 2;
-      u32x4 x0 = xp[0], x1 = xp[1];
-      u32x3_a4 w_n;
-      uint8_t sb_n;
-      fp8_bpe2_half_block_dot_t1_preloaded(acc[0], rf, lane, w_v, sb_v, x0, x1, e4_lo, e4_hi,
-                                           bpe_r + nhblk * 3, sr + (nhblk >> 1), &w_n, &sb_n);
-      cur_c = next_c; hblk = nhblk; w_v = w_n; sb_v = sb_n;
-    } else {
-      u32x3_a4 w_n = load_bpe2_b96_nt(bpe_r + nhblk * 3);
-      uint8_t sb_n = sr[nhblk >> 1];
-      fp8_bpe2_half_block_dot<NT>(acc, rf, lane, w_v, sb_v, x4, k_u32x4, hblk, e4_lo, e4_hi);
-      cur_c = next_c; hblk = nhblk; w_v = w_n; sb_v = sb_n;
-    }
-  }
-  fp8_bpe2_half_block_dot<NT>(acc, rf, lane, w_v, sb_v, x4, k_u32x4, hblk, e4_lo, e4_hi);
+  zip7_row_dot_32l<NT, false>(acc, w_chunks, off_cur, w_csr, sr, x_bf16, x4, K, k_u32x4,
+                              row, n_chunks, lane, reg_lo, reg_hi, s_lo, s_hi, r_lo, r_hi);
 #pragma unroll
   for (int t = 0; t < NT; ++t) {
     float sum = wave32_sum_dpp(acc[t]);
@@ -3859,46 +3963,7 @@ __device__ __forceinline__ void d_fp8_huff8_dual_asym_impl(
   }
 }
 
-// Helper: single-reader BPE2 row dot (shared by dual_swiglu_noaq_1 & dual_swiglu_aq -> cuts live VGPRs in half!)
-template <int NT>
-__device__ __forceinline__ void bpe2_row_dot_32l(
-    float (&acc)[NT], const uint32_t* __restrict__ fixed_base,
-    const uint32_t* __restrict__ str, const uint32_t* __restrict__ toff,
-    const uint32_t* __restrict__ lut, const uint8_t* __restrict__ sc,
-    const u32x4* __restrict__ x4, int row, int nblk, int n_hblk, int full_chunks, int k_u32x4, int lane) {
-  const uint32_t e4_lo = lut[4], e4_hi = lut[5];
-  const uint32_t* bpe_r = fixed_base + static_cast<size_t>(row) * n_hblk * 3;
-  const uint8_t* sr = sc + static_cast<size_t>(row >> 5) * nblk;
-  RegFifo32Reader rf;
-  rf.init(str + toff[row], lane);
-  int cur_c = bpe2_chunk_phase_dev(row, full_chunks, 32);
-  int hblk = (cur_c << 5) + lane;
-  u32x3_a4 w_v = load_bpe2_b96_nt(bpe_r + hblk * 3);
-  uint8_t sb_v = sr[hblk >> 1];
-#pragma unroll 1
-  for (int c = 0; c + 1 < full_chunks; ++c) {
-    int next_c = cur_c + 1;
-    if (next_c >= full_chunks) next_c = 0;
-    const int nhblk = (next_c << 5) + lane;
-    if constexpr (NT == 1) {
-      const u32x4* xp = x4 + static_cast<size_t>(hblk) * 2;
-      u32x4 x0 = xp[0], x1 = xp[1];
-      u32x3_a4 w_n;
-      uint8_t sb_n;
-      fp8_bpe2_half_block_dot_t1_preloaded(acc[0], rf, lane, w_v, sb_v, x0, x1, e4_lo, e4_hi,
-                                           bpe_r + nhblk * 3, sr + (nhblk >> 1), &w_n, &sb_n);
-      cur_c = next_c; hblk = nhblk; w_v = w_n; sb_v = sb_n;
-    } else {
-      u32x3_a4 w_n = load_bpe2_b96_nt(bpe_r + nhblk * 3);
-      uint8_t sb_n = sr[nhblk >> 1];
-      fp8_bpe2_half_block_dot<NT>(acc, rf, lane, w_v, sb_v, x4, k_u32x4, hblk, e4_lo, e4_hi);
-      cur_c = next_c; hblk = nhblk; w_v = w_n; sb_v = sb_n;
-    }
-  }
-  fp8_bpe2_half_block_dot<NT>(acc, rf, lane, w_v, sb_v, x4, k_u32x4, hblk, e4_lo, e4_hi);
-}
-
-// 5. Dual SwiGLU + Block-32 FP8 ActQuant (sh_w1 + sh_w3, 1R tiles, 0 B K-loop LDS, single-reader VGPR budget!)
+// 5. Dual SwiGLU + Block-32 FP8 ActQuant (sh_w1 + sh_w3, 1R/Reg32 tiles, 0 B K-loop LDS!)
 template <int NT>
 __device__ __forceinline__ void d_fp8_huff8_dual_swiglu_aq_impl(
     uint16_t* __restrict__ mid_bf16,
@@ -3918,12 +3983,13 @@ __device__ __forceinline__ void d_fp8_huff8_dual_swiglu_aq_impl(
   const int lane = tid & 31;
   const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
   const int nblk = K >> 5;
-  const int n_hblk = K >> 4;
-  const int full_chunks = K >> 9;
+  const int n_chunks = K >> 10;
   const int k_u32x4 = K >> 3;
   const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16);
-  const uint32_t* f1 = reinterpret_cast<const uint32_t*>(sm4_1);
-  const uint32_t* f3 = reinterpret_cast<const uint32_t*>(sm4_3);
+  const uint32_t* c1 = reinterpret_cast<const uint32_t*>(sm4_1);
+  const uint32_t* c3 = reinterpret_cast<const uint32_t*>(sm4_3);
+  const uint32_t* csr1 = str_1 + lut_1[4];
+  const uint32_t* csr3 = str_3 + lut_3[4];
 
 #pragma unroll 1
   for (int ri = 0; ri < 4; ++ri) {
@@ -3935,8 +4001,18 @@ __device__ __forceinline__ void d_fp8_huff8_dual_swiglu_aq_impl(
 #pragma unroll
     for (int t = 0; t < NT; ++t) { acc_g[t] = 0.0f; acc_u[t] = 0.0f; }
 
-    bpe2_row_dot_32l<NT>(acc_g, f1, str_1, toff_1, lut_1, sc_1, x4, row, nblk, n_hblk, full_chunks, k_u32x4, lane);
-    bpe2_row_dot_32l<NT>(acc_u, f3, str_3, toff_3, lut_3, sc_3, x4, row, nblk, n_hblk, full_chunks, k_u32x4, lane);
+    {
+      uint32_t rl = __builtin_nontemporal_load(str_1 + (size_t)row * 32 + lane), rh = 0u;
+      zip7_row_dot_32l<NT, false>(acc_g, c1, toff_1, csr1, sc_1 + static_cast<size_t>(row >> 5) * nblk,
+                                  x_bf16, x4, K, k_u32x4, row, n_chunks, lane, rl, rh,
+                                  lut_1[0], lut_1[1], lut_1[2], lut_1[3]);
+    }
+    {
+      uint32_t rl = __builtin_nontemporal_load(str_3 + (size_t)row * 32 + lane), rh = 0u;
+      zip7_row_dot_32l<NT, false>(acc_u, c3, toff_3, csr3, sc_3 + static_cast<size_t>(row >> 5) * nblk,
+                                  x_bf16, x4, K, k_u32x4, row, n_chunks, lane, rl, rh,
+                                  lut_3[0], lut_3[1], lut_3[2], lut_3[3]);
+    }
 
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
@@ -3962,6 +4038,29 @@ __device__ __forceinline__ void d_fp8_huff8_dual_swiglu_aq_impl(
     float q = round_e4m3_f32_woa(vf * inv_s) * s;
     mid_bf16[(size_t)wave * N + row_base + lane] = f32_to_bf16_rne(q);
   }
+}
+
+// Reconstruct 4 raw E4M3FN bytes from sm_byte + e3_4b + esc_reg (for k_decompress prefill WMMA!)
+template <bool REG64>
+__device__ __forceinline__ uint32_t unpack_zip7_4_raw_e4m3(
+    uint32_t sm_byte, uint32_t e3_4b, uint32_t& reg_lo, uint32_t& reg_hi,
+    uint32_t e4_lo, uint32_t e4_hi, uint32_t re4_lo, uint32_t re4_hi) {
+  const uint32_t e0   = __builtin_amdgcn_perm(e4_hi, e4_lo, e3_4b);
+  const uint32_t m7   = (e3_4b + 0x01010101u) & 0x08080808u;
+  const uint32_t ee   = __builtin_amdgcn_perm(re4_hi, re4_lo, reg_lo & 7u) & 0xffu;
+  uint32_t pos;
+  asm("v_ffbl_b32 %0, %1" : "=v"(pos) : "v"(m7));
+  const uint32_t sh_b = pos & 24u;
+  const bool has7 = (m7 != 0u);
+  const uint32_t e4   = has7 ? (e0 | (ee << sh_b)) : e0;
+  const uint32_t rsh  = has7 ? 3u : 0u;
+  if constexpr (REG64) {
+    reg_lo = __builtin_amdgcn_alignbit(reg_hi, reg_lo, rsh);
+    reg_hi >>= rsh;
+  } else {
+    reg_lo >>= rsh;
+  }
+  return (sm_byte & 0x80808080u) | ((e4 & 0x0f0f0f0fu) << 3) | ((sm_byte >> 4) & 0x07070707u);
 }
 
 }  // namespace
@@ -4097,17 +4196,26 @@ void k_fp8_huff8_dual_swiglu_noaq_1(
   if (row >= N) return;
 
   const int nblk = K >> 5;
-  const int n_hblk = K >> 4;
-  const int full_chunks = K >> 9;
+  const int n_chunks = K >> 10;
   const int k_u32x4 = K >> 3;
   const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16);
-  const uint32_t* f1 = reinterpret_cast<const uint32_t*>(sm4_1);
-  const uint32_t* f3 = reinterpret_cast<const uint32_t*>(sm4_3);
+  const uint32_t* c1 = reinterpret_cast<const uint32_t*>(sm4_1);
+  const uint32_t* c3 = reinterpret_cast<const uint32_t*>(sm4_3);
 
   float acc_g[1] = {0.0f};
   float acc_u[1] = {0.0f};
-  bpe2_row_dot_32l<1>(acc_g, f1, str_1, toff_1, lut_1, sc_1, x4, row, nblk, n_hblk, full_chunks, k_u32x4, lane);
-  bpe2_row_dot_32l<1>(acc_u, f3, str_3, toff_3, lut_3, sc_3, x4, row, nblk, n_hblk, full_chunks, k_u32x4, lane);
+  {
+    uint32_t rl = __builtin_nontemporal_load(str_1 + (size_t)row * 32 + lane), rh = 0u;
+    zip7_row_dot_32l<1, false>(acc_g, c1, toff_1, str_1 + lut_1[4], sc_1 + static_cast<size_t>(row >> 5) * nblk,
+                               x_bf16, x4, K, k_u32x4, row, n_chunks, lane, rl, rh,
+                               lut_1[0], lut_1[1], lut_1[2], lut_1[3]);
+  }
+  {
+    uint32_t rl = __builtin_nontemporal_load(str_3 + (size_t)row * 32 + lane), rh = 0u;
+    zip7_row_dot_32l<1, false>(acc_u, c3, toff_3, str_3 + lut_3[4], sc_3 + static_cast<size_t>(row >> 5) * nblk,
+                               x_bf16, x4, K, k_u32x4, row, n_chunks, lane, rl, rh,
+                               lut_3[0], lut_3[1], lut_3[2], lut_3[3]);
+  }
 
   float g = wave32_sum_dpp(acc_g[0]);
   float u = wave32_sum_dpp(acc_u[0]);
@@ -4142,7 +4250,7 @@ DEF_FP8_HUFF8_SWIGLU_AQ(7)
 DEF_FP8_HUFF8_SWIGLU_AQ(8)
 #undef DEF_FP8_HUFF8_SWIGLU_AQ
 
-// 6. Zero-LDS On-the-Fly GPU Scratch Decompressor for Prefill WMMA (~45 ms across all 40L!)
+// 6. Zero-LDS Bit-Exact On-the-Fly GPU Scratch Decompressor for Prefill WMMA (~35 ms across all 40L!)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_decompress_fp8_huff8_u16b(
     uint8_t* __restrict__ out_raw,
@@ -4151,7 +4259,6 @@ void k_decompress_fp8_huff8_u16b(
     const uint32_t* __restrict__ w_toff,
     const uint32_t* __restrict__ w_lut,
     int N, int K, int lanes_per_row, int rows_per_tile, int phase_mode) {
-  (void)phase_mode;
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
@@ -4159,44 +4266,95 @@ void k_decompress_fp8_huff8_u16b(
   const int row0 = tile_id * rows_per_tile;
   if (row0 >= N) return;
 
-  const uint32_t e4_lo = w_lut[4], e4_hi = w_lut[5];
-  const int n_hblk = K >> 4;
-  const int full_chunks = (lanes_per_row == 32) ? (K >> 9) : (K >> 8);
-  const int r_iters = (lanes_per_row == 32) ? rows_per_tile : (rows_per_tile >> 1);
-  const int half = lane >> 4;
-  const int lane16 = lane & 15;
-  const uint32_t* fixed_base = reinterpret_cast<const uint32_t*>(w_sm4);
+  const uint32_t e4_lo = w_lut[6], e4_hi = w_lut[7], re4_lo = w_lut[8], re4_hi = w_lut[9];
+  const uint32_t* w_csr_ent = w_stream + w_lut[4];
+  const uint32_t* w_chunks = reinterpret_cast<const uint32_t*>(w_sm4);
+  const bool use_reg64 = (phase_mode != 0);
 
-  RegFifo32Reader rf;
-  rf.init(w_stream + w_toff[tile_id], lane);
+  uint32_t reg_lo, reg_hi = 0u;
+  if (use_reg64) {
+    uint64_t rv = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(w_stream) + (size_t)tile_id * 32 + lane);
+    reg_lo = static_cast<uint32_t>(rv);
+    reg_hi = static_cast<uint32_t>(rv >> 32);
+  } else {
+    reg_lo = __builtin_nontemporal_load(w_stream + (size_t)tile_id * 32 + lane);
+  }
 
+  auto unpack_and_write = [&](uint8_t* row_out, u32x4 sm_v, u32x3_a4 e3_v, int h0, int h1) {
+    uint32_t g[8];
+    unpack_e3_b96_swar(e3_v, g);
+    u32x4 out0, out1;
+    if (use_reg64) {
+      out0[0] = unpack_zip7_4_raw_e4m3<true>((sm_v[0] << 4) & 0xf0f0f0f0u, g[0], reg_lo, reg_hi, e4_lo, e4_hi, re4_lo, re4_hi);
+      out0[1] = unpack_zip7_4_raw_e4m3<true>( sm_v[0]       & 0xf0f0f0f0u, g[1], reg_lo, reg_hi, e4_lo, e4_hi, re4_lo, re4_hi);
+      out0[2] = unpack_zip7_4_raw_e4m3<true>((sm_v[1] << 4) & 0xf0f0f0f0u, g[2], reg_lo, reg_hi, e4_lo, e4_hi, re4_lo, re4_hi);
+      out0[3] = unpack_zip7_4_raw_e4m3<true>( sm_v[1]       & 0xf0f0f0f0u, g[3], reg_lo, reg_hi, e4_lo, e4_hi, re4_lo, re4_hi);
+      out1[0] = unpack_zip7_4_raw_e4m3<true>((sm_v[2] << 4) & 0xf0f0f0f0u, g[4], reg_lo, reg_hi, e4_lo, e4_hi, re4_lo, re4_hi);
+      out1[1] = unpack_zip7_4_raw_e4m3<true>( sm_v[2]       & 0xf0f0f0f0u, g[5], reg_lo, reg_hi, e4_lo, e4_hi, re4_lo, re4_hi);
+      out1[2] = unpack_zip7_4_raw_e4m3<true>((sm_v[3] << 4) & 0xf0f0f0f0u, g[6], reg_lo, reg_hi, e4_lo, e4_hi, re4_lo, re4_hi);
+      out1[3] = unpack_zip7_4_raw_e4m3<true>( sm_v[3]       & 0xf0f0f0f0u, g[7], reg_lo, reg_hi, e4_lo, e4_hi, re4_lo, re4_hi);
+    } else {
+      out0[0] = unpack_zip7_4_raw_e4m3<false>((sm_v[0] << 4) & 0xf0f0f0f0u, g[0], reg_lo, reg_hi, e4_lo, e4_hi, re4_lo, re4_hi);
+      out0[1] = unpack_zip7_4_raw_e4m3<false>( sm_v[0]       & 0xf0f0f0f0u, g[1], reg_lo, reg_hi, e4_lo, e4_hi, re4_lo, re4_hi);
+      out0[2] = unpack_zip7_4_raw_e4m3<false>((sm_v[1] << 4) & 0xf0f0f0f0u, g[2], reg_lo, reg_hi, e4_lo, e4_hi, re4_lo, re4_hi);
+      out0[3] = unpack_zip7_4_raw_e4m3<false>( sm_v[1]       & 0xf0f0f0f0u, g[3], reg_lo, reg_hi, e4_lo, e4_hi, re4_lo, re4_hi);
+      out1[0] = unpack_zip7_4_raw_e4m3<false>((sm_v[2] << 4) & 0xf0f0f0f0u, g[4], reg_lo, reg_hi, e4_lo, e4_hi, re4_lo, re4_hi);
+      out1[1] = unpack_zip7_4_raw_e4m3<false>( sm_v[2]       & 0xf0f0f0f0u, g[5], reg_lo, reg_hi, e4_lo, e4_hi, re4_lo, re4_hi);
+      out1[2] = unpack_zip7_4_raw_e4m3<false>((sm_v[3] << 4) & 0xf0f0f0f0u, g[6], reg_lo, reg_hi, e4_lo, e4_hi, re4_lo, re4_hi);
+      out1[3] = unpack_zip7_4_raw_e4m3<false>( sm_v[3]       & 0xf0f0f0f0u, g[7], reg_lo, reg_hi, e4_lo, e4_hi, re4_lo, re4_hi);
+    }
+    u32x4* dst4 = reinterpret_cast<u32x4*>(row_out);
+    dst4[h0] = out0;
+    dst4[h1] = out1;
+  };
+
+  if (lanes_per_row == 32) {
+    const int n_chunks = K >> 10;
 #pragma unroll 1
-  for (int ri = 0; ri < r_iters; ++ri) {
-    const int row = (lanes_per_row == 32) ? (row0 + ri) : (row0 + ri * 2 + half);
-    const uint32_t* bpe_r = fixed_base + static_cast<size_t>(row) * n_hblk * 3;
-    u32x4* dst4 = reinterpret_cast<u32x4*>(out_raw + static_cast<size_t>(row) * K);
-    int cur_c = (lanes_per_row == 32) ? bpe2_chunk_phase_dev(row, full_chunks, 32) : 0;
+    for (int ri = 0; ri < rows_per_tile; ++ri) {
+      const int row = row0 + ri;
+      const uint32_t* row_c = w_chunks + static_cast<size_t>(row) * n_chunks * 224ULL;
+      uint8_t* row_out = out_raw + static_cast<size_t>(row) * K;
+      int cur_c = zip7_chunk_phase_dev(row, n_chunks, 32);
 #pragma unroll 1
-    for (int c = 0; c < full_chunks; ++c) {
-      const int hblk = (lanes_per_row == 32) ? ((cur_c << 5) + lane) : (c * 16 + lane16);
-      const u32x3_a4 w3 = load_bpe2_b96_nt(bpe_r + hblk * 3);
-      const uint32_t sm_lo = w3[0], sm_hi = w3[1], base2 = w3[2];
-      const uint32_t ev0 = sm_lo & 0x0f0f0f0fu, od0 = (sm_lo >> 4) & 0x0f0f0f0fu;
-      const uint32_t ev1 = sm_hi & 0x0f0f0f0fu, od1 = (sm_hi >> 4) & 0x0f0f0f0fu;
-      const uint32_t s03 = __builtin_amdgcn_perm(od0, ev0, 0x05010400u);
-      const uint32_t s47 = __builtin_amdgcn_perm(od0, ev0, 0x07030602u);
-      const uint32_t s8b = __builtin_amdgcn_perm(od1, ev1, 0x05010400u);
-      const uint32_t scf = __builtin_amdgcn_perm(od1, ev1, 0x07030602u);
-      u32x4 out4{
-        bpe2_decode_raw4(s03,  base2        & 0xffu, rf, lane, e4_lo, e4_hi),
-        bpe2_decode_raw4(s47, (base2 >>  8) & 0xffu, rf, lane, e4_lo, e4_hi),
-        bpe2_decode_raw4(s8b, (base2 >> 16) & 0xffu, rf, lane, e4_lo, e4_hi),
-        bpe2_decode_raw4(scf,  base2 >> 24,          rf, lane, e4_lo, e4_hi)
-      };
-      __builtin_nontemporal_store(out4, dst4 + hblk);
-      if (lanes_per_row == 32) {
+      for (int c = 0; c < n_chunks; ++c) {
+        const uint32_t* cp = row_c + static_cast<size_t>(cur_c) * 224ULL;
+        u32x4    sm_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(cp) + lane);
+        u32x3_a4 e3_v = __builtin_nontemporal_load(reinterpret_cast<const u32x3_a4*>(cp + 128 + lane * 3));
+        const int h0 = (cur_c << 6) + lane;
+        unpack_and_write(row_out, sm_v, e3_v, h0, h0 + 32);
         cur_c++;
-        if (cur_c >= full_chunks) cur_c = 0;
+        if (cur_c >= n_chunks) cur_c = 0;
+      }
+      const uint32_t e0 = w_toff[row], e1 = w_toff[row + 1];
+      for (uint32_t ei = e0 + lane; ei < e1; ei += 32u) {
+        const uint32_t ent = w_csr_ent[ei];
+        row_out[ent & 0xffffu] = static_cast<uint8_t>(ent >> 16);
+      }
+    }
+  } else {
+    const int sub = lane >> 3;
+    const int lane8 = lane & 7;
+    const int n_chunks = K >> 8;
+    const int r_groups = rows_per_tile >> 2;
+#pragma unroll 1
+    for (int rg = 0; rg < r_groups; ++rg) {
+      const int wg_row = (row0 >> 2) + rg;
+      const int row = (wg_row << 2) + sub;
+      const uint32_t* grp_c = w_chunks + static_cast<size_t>(wg_row) * n_chunks * 224ULL;
+      uint8_t* row_out = out_raw + static_cast<size_t>(row) * K;
+#pragma unroll 1
+      for (int c = 0; c < n_chunks; ++c) {
+        const uint32_t* cp = grp_c + static_cast<size_t>(c) * 224ULL;
+        u32x4    sm_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(cp) + lane);
+        u32x3_a4 e3_v = __builtin_nontemporal_load(reinterpret_cast<const u32x3_a4*>(cp + 128 + lane * 3));
+        const int h0 = (c << 4) + lane8;
+        unpack_and_write(row_out, sm_v, e3_v, h0, h0 + 8);
+      }
+      const uint32_t e0 = w_toff[row], e1 = w_toff[row + 1];
+      for (uint32_t ei = e0 + lane8; ei < e1; ei += 8u) {
+        const uint32_t ent = w_csr_ent[ei];
+        row_out[ent & 0xffffu] = static_cast<uint8_t>(ent >> 16);
       }
     }
   }

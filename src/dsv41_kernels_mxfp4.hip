@@ -41,6 +41,9 @@ __device__ __forceinline__ uint8_t coh_load_u8(const uint8_t* ptr) {
 __device__ __forceinline__ uint16_t coh_load_u16(const uint16_t* ptr) {
   return __hip_atomic_load(ptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
+__device__ __forceinline__ uint32_t coh_load_u32(const uint32_t* ptr) {
+  return __hip_atomic_load(ptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
 __device__ __forceinline__ uint64_t nt_load_u64(const uint64_t* ptr) {
   return __hip_atomic_load(ptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
@@ -1349,20 +1352,26 @@ void k_mxfp4_batch_pf8_w1w3_swiglu_aq_off(
   const int e = blockIdx.y;
   if (e >= count || row_base >= N) return;
 
-  const Pf8ExpertDesc td = desc[e];
-  const int nt = static_cast<int>(td.nt);
-  const int mid_base = static_cast<int>(td.mid_base);
-  const uint32_t pal32 = td.pal32;
+  // Wave 57C fix: System-coherent descriptor, index & scale loads (run_pf3_batch / run_lf_pf8_batch
+  // dispatch directly without acquire_host GL2 flush, so plain cached loads hit stale K$/GL2 across layers!).
+  const uint64_t w1_code_off  = nt_load_u64(&desc[e].w1_code_off);
+  const uint64_t w1_scale_off = nt_load_u64(&desc[e].w1_scale_off);
+  const uint64_t w3_code_off  = nt_load_u64(&desc[e].w3_code_off);
+  const uint64_t w3_scale_off = nt_load_u64(&desc[e].w3_scale_off);
+  const uint32_t row_idx_off  = coh_load_u32(&desc[e].row_idx_off);
+  const int mid_base = static_cast<int>(coh_load_u32(&desc[e].mid_base));
+  const int nt = static_cast<int>(coh_load_u32(&desc[e].nt));
+  const uint32_t pal32 = coh_load_u32(&desc[e].pal32);
   int tids[8];
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    tids[i] = (i < nt) ? row_idxs[td.row_idx_off + static_cast<uint32_t>(i)] : 0;
+    tids[i] = (i < nt) ? static_cast<int>(coh_load_u32(reinterpret_cast<const uint32_t*>(&row_idxs[row_idx_off + static_cast<uint32_t>(i)]))) : 0;
   }
 
-  const uint8_t* w1_code  = cache_base + td.w1_code_off;
-  const uint8_t* w1_scale = cache_base + td.w1_scale_off;
-  const uint8_t* w3_code  = cache_base + td.w3_code_off;
-  const uint8_t* w3_scale = cache_base + td.w3_scale_off;
+  const uint8_t* w1_code  = cache_base + w1_code_off;
+  const uint8_t* w1_scale = cache_base + w1_scale_off;
+  const uint8_t* w3_code  = cache_base + w3_code_off;
+  const uint8_t* w3_scale = cache_base + w3_scale_off;
 
   const int nblk = K >> 5;
   const int s_stride = pal32 ? (nblk >> 2) : nblk;
@@ -1395,15 +1404,15 @@ void k_mxfp4_batch_pf8_w1w3_swiglu_aq_off(
       int blk = lane;
       u32x4 wc1 = nt_load_b128(w1r + (size_t)blk * 16);
       u32x4 wc3 = nt_load_b128(w3r + (size_t)blk * 16);
-      uint8_t sb1 = read_scale_e8m0(s1r, blk, pal32);
-      uint8_t sb3 = read_scale_e8m0(s3r, blk, pal32);
+      uint8_t sb1 = read_scale_e8m0_coh(s1r, blk, pal32);
+      uint8_t sb3 = read_scale_e8m0_coh(s3r, blk, pal32);
 #pragma unroll 1
       for (int c = 0; c < full_chunks - 1; ++c) {
         int nblk_i = ((c + 1) << 5) + lane;
         u32x4 wc1_n = nt_load_b128(w1r + (size_t)nblk_i * 16);
         u32x4 wc3_n = nt_load_b128(w3r + (size_t)nblk_i * 16);
-        uint8_t sb1_n = read_scale_e8m0(s1r, nblk_i, pal32);
-        uint8_t sb3_n = read_scale_e8m0(s3r, nblk_i, pal32);
+        uint8_t sb1_n = read_scale_e8m0_coh(s1r, nblk_i, pal32);
+        uint8_t sb3_n = read_scale_e8m0_coh(s3r, nblk_i, pal32);
         mxfp4_dual_block_dot_vopd<8>(acc_g, acc_u, wc1, sb1, wc3, sb3, x4, k_u32x4, blk, nt, tids);
         wc1 = wc1_n; sb1 = sb1_n;
         wc3 = wc3_n; sb3 = sb3_n;
@@ -1414,9 +1423,9 @@ void k_mxfp4_batch_pf8_w1w3_swiglu_aq_off(
     if ((nblk & 31) != 0 && has_tail) {
       int blk = tail_start + lane;
       u32x4 wc1 = nt_load_b128(w1r + (size_t)blk * 16);
-      uint8_t sb1 = read_scale_e8m0(s1r, blk, pal32);
+      uint8_t sb1 = read_scale_e8m0_coh(s1r, blk, pal32);
       u32x4 wc3 = nt_load_b128(w3r + (size_t)blk * 16);
-      uint8_t sb3 = read_scale_e8m0(s3r, blk, pal32);
+      uint8_t sb3 = read_scale_e8m0_coh(s3r, blk, pal32);
       mxfp4_dual_block_dot_vopd<8>(acc_g, acc_u, wc1, sb1, wc3, sb3, x4, k_u32x4, blk, nt, tids);
     }
 #pragma unroll
@@ -1466,16 +1475,18 @@ void k_mxfp4_batch_pf8_w2_accum_off(
   const int e = blockIdx.y;
   if (row >= N || e >= count) return;
 
-  const Pf8ExpertDesc td = desc[e];
-  const int nt = static_cast<int>(td.nt);
-  const int mid_base = static_cast<int>(td.mid_base);
-  const uint32_t pal32 = td.pal32;
+  const uint64_t w2_code_off  = nt_load_u64(&desc[e].w2_code_off);
+  const uint64_t w2_scale_off = nt_load_u64(&desc[e].w2_scale_off);
+  const uint32_t row_idx_off  = coh_load_u32(&desc[e].row_idx_off);
+  const int mid_base = static_cast<int>(coh_load_u32(&desc[e].mid_base));
+  const int nt = static_cast<int>(coh_load_u32(&desc[e].nt));
+  const uint32_t pal32 = coh_load_u32(&desc[e].pal32);
   int tids[8];
   float rws[8];
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
-    tids[i] = (i < nt) ? row_idxs[td.row_idx_off + static_cast<uint32_t>(i)] : 0;
-    rws[i]  = (i < nt) ? route_wts[td.row_idx_off + static_cast<uint32_t>(i)] : 0.0f;
+    tids[i] = (i < nt) ? static_cast<int>(coh_load_u32(reinterpret_cast<const uint32_t*>(&row_idxs[row_idx_off + static_cast<uint32_t>(i)]))) : 0;
+    rws[i]  = (i < nt) ? __uint_as_float(coh_load_u32(reinterpret_cast<const uint32_t*>(&route_wts[row_idx_off + static_cast<uint32_t>(i)]))) : 0.0f;
   }
 
   const int nblk = K >> 5;
@@ -1485,8 +1496,8 @@ void k_mxfp4_batch_pf8_w2_accum_off(
   const int tail_start = full_chunks << 5;
   const bool has_tail = (tail_start + lane) < nblk;
   const int s_stride = pal32 ? (nblk >> 2) : nblk;
-  const uint8_t* wr = cache_base + td.w2_code_off + (size_t)row * k_half;
-  const uint8_t* sr = cache_base + td.w2_scale_off + (size_t)row * s_stride;
+  const uint8_t* wr = cache_base + w2_code_off + (size_t)row * k_half;
+  const uint8_t* sr = cache_base + w2_scale_off + (size_t)row * s_stride;
   const u32x4* x4 = reinterpret_cast<const u32x4*>(mid_batch_bf16 + (size_t)mid_base * K);
   const int mids[8] = {0, 1, 2, 3, 4, 5, 6, 7};
 
@@ -1494,12 +1505,12 @@ void k_mxfp4_batch_pf8_w2_accum_off(
   if (full_chunks > 0) {
     int blk = lane;
     u32x4 wc = nt_load_b128(wr + (size_t)blk * 16);
-    uint8_t sb = read_scale_e8m0(sr, blk, pal32);
+    uint8_t sb = read_scale_e8m0_coh(sr, blk, pal32);
 #pragma unroll 1
     for (int c = 0; c < full_chunks - 1; ++c) {
       int nblk_i = ((c + 1) << 5) + lane;
       u32x4 wc_n = nt_load_b128(wr + (size_t)nblk_i * 16);
-      uint8_t sb_n = read_scale_e8m0(sr, nblk_i, pal32);
+      uint8_t sb_n = read_scale_e8m0_coh(sr, nblk_i, pal32);
       mxfp4_block_dot_vopd<8>(acc, wc, sb, x4, k_u32x4, blk, nt, mids);
       blk = nblk_i;
       wc = wc_n;
@@ -1510,7 +1521,7 @@ void k_mxfp4_batch_pf8_w2_accum_off(
     if (has_tail) {
       int tblk = tail_start + lane;
       wc_t = nt_load_b128(wr + (size_t)tblk * 16);
-      sb_t = read_scale_e8m0(sr, tblk, pal32);
+      sb_t = read_scale_e8m0_coh(sr, tblk, pal32);
     }
     mxfp4_block_dot_vopd<8>(acc, wc, sb, x4, k_u32x4, blk, nt, mids);
     if (has_tail) {
@@ -1519,7 +1530,7 @@ void k_mxfp4_batch_pf8_w2_accum_off(
   } else if (has_tail) {
     int blk = tail_start + lane;
     u32x4 wc = nt_load_b128(wr + (size_t)blk * 16);
-    uint8_t sb = read_scale_e8m0(sr, blk, pal32);
+    uint8_t sb = read_scale_e8m0_coh(sr, blk, pal32);
     mxfp4_block_dot_vopd<8>(acc, wc, sb, x4, k_u32x4, blk, nt, mids);
   }
 #pragma unroll
