@@ -1191,8 +1191,15 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
 
   auto emit_shared = [&]() {
     static const bool no_dual_swi = (std::getenv("DSV41_NO_DUAL_SWIGLU") != nullptr);
-    // Wave 18D: b_x_aq_ was already FP8-quantized inside emit_post's fused mhc_sinkhorn_pre_rmsnorm_dual!
-    if (!no_dual_swi && T >= 1 && T <= 6) {
+    static const bool no_prolaq   = (std::getenv("DSV41_NO_SH_PROLAQ") != nullptr);
+    // Wave 42: Prologue-AQ Decoupling for T=1 -> 576 WGs (14.4/CU vs 72!) + exact AQ inside sh_w2 LDS load (0 extra barriers!)
+    if (!no_dual_swi && !no_prolaq && T == 1 && INTER == 2304) {
+      kern_.fp8_dual_swiglu_noaq_t1(b_mid_, b_x_aq_, lw.sh_w1.w, lw.sh_w1.s, lw.sh_w3.w, lw.sh_w3.s, INTER, D, Config::SWIGLU_LIMIT);
+      kern_.fp8_gemv_k2304_prolaq_t1(b_ffn_acc_, b_mid_, lw.sh_w2.w, lw.sh_w2.s, D);
+      return;
+    }
+    // Wave 18D + 41/42: Unified fused sh_w13 + sh_w2 for T=1..8!
+    if (!no_dual_swi && T >= 1 && T <= 8) {
       kern_.fp8_dual_swiglu_aq(b_mid_, b_x_aq_, lw.sh_w1.w, lw.sh_w1.s, lw.sh_w3.w, lw.sh_w3.s, T, INTER, D, Config::SWIGLU_LIMIT);
     } else {
       kern_.fp8_dual_gemv(b_gate_, b_up_, b_x_aq_, lw.sh_w1.w, lw.sh_w1.s, lw.sh_w3.w, lw.sh_w3.s, T, INTER, D);
@@ -1469,7 +1476,8 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
       if (!cmd) {
         cmd = fb_.begin_record(/*acquire_host=*/(need_acq != 0));
         kern_.mxfp4_batch_w1w3_swiglu_aq_off(b_mid_batch_, b_x_aq_, cache_buf_, b_batch_desc_, Config::TOP_K, INTER, D, Config::SWIGLU_LIMIT, db_base_bytes);
-        kern_.mxfp4_batch_w2_accum_t1_off(b_ffn_acc_, b_mid_batch_, cache_buf_, b_batch_desc_, Config::TOP_K, D, INTER, db_base_bytes);
+        // Wave 42: cmd already acquired any new cache writes via acquire_host=(need_acq!=0) -> cached uint16 scales safe!
+        kern_.mxfp4_batch_w2_accum_t1_off(b_ffn_acc_, b_mid_batch_, cache_buf_, b_batch_desc_, Config::TOP_K, D, INTER, db_base_bytes, /*coh_scales=*/false);
         emit_ffn_tail_body();
         fb_.end_record(cmd, /*release_host=*/false);
       }

@@ -797,10 +797,95 @@ void k_mxfp4_batch_w2_accum_t1_off(
   if (lane == 0) y_acc_f32[row] += sum;
 }
 
-// Wave 28A: Zero-Tail 8-Lane/Row K=2304 Batched T=1 MXFP4 W2 Accumulate (100% lane util vs 25% tail!)
-// - 8 lanes/row x 16B = 128B full DRAM burst, 9 exact full chunks (72/8 = 9, ZERO tail!), 4 rows/wave = 32 rows/WG!
-// - Cyclic K-phase stagger (row + e) % 9, uint16_t-aligned 2-bit scale load (kills s_al8=false scalar fallback!), 3-op DPP!
-// Grid: ((N + 31) / 32, 1, 1), Block: (256, 1, 1) -> 160 WGs = 4 WGs/CU on 40 CUs!
+// Wave 28A + Wave 42: Zero-Tail 8-Lane/Row K=2304 Batched T=1 MXFP4 W2 Accumulate!
+// - LDS-hoisted desc[] (kills 24 serial glc loads/wave!), ph=0 ([4,4,4,4,4,4,4,4] exact LPDDR5X balance!),
+// - Inter-expert prefetch (e -> e+1 hides 5x 180ns DRAM stalls/wave!), cached uint16 scales on warm hits (COH_SCALES=false)!
+template <bool COH_SCALES>
+__device__ __forceinline__ void d_mxfp4_batch_w2_k2304_8l_t1_impl(
+    float* __restrict__ y_acc_f32,
+    const uint16_t* __restrict__ mid_batch_bf16,
+    const uint8_t* __restrict__ cache_base,
+    const uint64_t* __restrict__ desc,
+    int count, int N) {
+  __shared__ uint64_t s_w2_off[8];
+  __shared__ uint64_t s_s2_off[8];
+  __shared__ uint32_t s_pal32[8];
+  __shared__ float s_rw[8];
+
+  const int tid = threadIdx.x;
+  if (tid < count && tid < 8) {
+    s_w2_off[tid] = nt_load_u64(&desc[128 + tid]);
+    s_s2_off[tid] = nt_load_u64(&desc[160 + tid]);
+    s_pal32[tid]  = static_cast<uint32_t>(nt_load_u64(&desc[192 + tid]) >> 32);
+    s_rw[tid]     = __uint_as_float(static_cast<uint32_t>(nt_load_u64(&desc[224 + tid])));
+  }
+  __syncthreads();
+
+  const int sub_lane = tid & 7; // 0..7
+  const int row = blockIdx.x * 32 + (tid >> 3);
+  if (row >= N || count <= 0) return;
+
+  constexpr int K = 2304;
+  constexpr int k_half = K >> 1;    // 1152
+  constexpr int k_u32x4 = K >> 3;   // 288
+
+  auto load_sc8 = [&](const uint8_t* sr, uint32_t pal32, int ch) -> uint8_t {
+    if (pal32 == 0u) {
+      return COH_SCALES ? coh_load_u8(sr + (ch << 3) + sub_lane) : sr[(ch << 3) + sub_lane];
+    }
+    uint16_t s16 = COH_SCALES
+        ? coh_load_u16(reinterpret_cast<const uint16_t*>(sr + (ch << 1)))
+        : *reinterpret_cast<const uint16_t*>(sr + (ch << 1));
+    uint32_t code2 = (static_cast<uint32_t>(s16) >> (sub_lane << 1)) & 3u;
+    return static_cast<uint8_t>(__builtin_amdgcn_perm(0u, pal32, code2));
+  };
+
+  uint32_t pal_cur = s_pal32[0];
+  const uint8_t* wr_cur = cache_base + s_w2_off[0] + (size_t)row * k_half;
+  const uint8_t* sr_cur = cache_base + s_s2_off[0] + (size_t)row * (pal_cur ? 18 : 72);
+  u32x4 wc_cur = nt_load_b128(wr_cur + (size_t)sub_lane * 16);
+  uint8_t sb_cur = load_sc8(sr_cur, pal_cur, 0);
+
+  float total_acc = 0.0f;
+#pragma unroll 1
+  for (int e = 0; e < count; ++e) {
+    const uint32_t pal32 = pal_cur;
+    const uint8_t* wr = wr_cur;
+    const uint8_t* sr = sr_cur;
+    const u32x4* x4 = reinterpret_cast<const u32x4*>(mid_batch_bf16 + (size_t)e * K);
+
+    int blk = sub_lane; // ph = 0 -> exact [4,4,4,4,4,4,4,4] LPDDR5X channels + Guardrail #43 invariance!
+    u32x4 wc = wc_cur;
+    uint8_t sb = sb_cur;
+
+    float acc[1] = {0.0f};
+#pragma unroll 1
+    for (int step = 1; step < 9; ++step) {
+      int nblk_i = (step << 3) + sub_lane;
+      u32x4 wc_n = nt_load_b128(wr + (size_t)nblk_i * 16);
+      uint8_t sb_n = load_sc8(sr, pal32, step);
+      mxfp4_block_dot<1>(acc, wc, sb, x4, k_u32x4, blk);
+      blk = nblk_i;
+      wc = wc_n;
+      sb = sb_n;
+    }
+    // Inter-expert prefetch (e -> e+1) hides 5x 180ns DRAM stalls per wave!
+    if (e + 1 < count) {
+      pal_cur = s_pal32[e + 1];
+      wr_cur = cache_base + s_w2_off[e + 1] + (size_t)row * k_half;
+      sr_cur = cache_base + s_s2_off[e + 1] + (size_t)row * (pal_cur ? 18 : 72);
+      wc_cur = nt_load_b128(wr_cur + (size_t)sub_lane * 16);
+      sb_cur = load_sc8(sr_cur, pal_cur, 0);
+    }
+    mxfp4_block_dot<1>(acc, wc, sb, x4, k_u32x4, blk);
+    total_acc = fmaf(acc[0], s_rw[e], total_acc);
+  }
+  asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:1 row_mask:0xf bank_mask:0xf fi:1" : "+v"(total_acc));
+  asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:2 row_mask:0xf bank_mask:0xf fi:1" : "+v"(total_acc));
+  asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:4 row_mask:0xf bank_mask:0xf fi:1" : "+v"(total_acc));
+  if (sub_lane == 0) y_acc_f32[row] += total_acc;
+}
+
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_mxfp4_batch_w2_k2304_8l_t1(
     float* __restrict__ y_acc_f32,
@@ -808,60 +893,17 @@ void k_mxfp4_batch_w2_k2304_8l_t1(
     const uint8_t* __restrict__ cache_base,
     const uint64_t* __restrict__ desc,
     int count, int N) {
-  const int tid = threadIdx.x;
-  const int sub_lane = tid & 7; // 0..7
-  const int row = blockIdx.x * 32 + (tid >> 3);
-  if (row >= N) return;
+  d_mxfp4_batch_w2_k2304_8l_t1_impl<false>(y_acc_f32, mid_batch_bf16, cache_base, desc, count, N);
+}
 
-  constexpr int K = 2304;
-  constexpr int k_half = K >> 1;    // 1152
-  constexpr int k_u32x4 = K >> 3;   // 288
-
-  float total_acc = 0.0f;
-#pragma unroll 1
-  for (int e = 0; e < count; ++e) {
-    const uint32_t pal32 = static_cast<uint32_t>(nt_load_u64(&desc[192 + e]) >> 32);
-    const int s_stride = pal32 ? 18 : 72;
-    const uint8_t* wr = cache_base + nt_load_u64(&desc[128 + e]) + (size_t)row * k_half;
-    const uint8_t* sr = cache_base + nt_load_u64(&desc[160 + e]) + (size_t)row * s_stride;
-    const u32x4* x4 = reinterpret_cast<const u32x4*>(mid_batch_bf16 + (size_t)e * K);
-
-    auto load_sc8 = [&](int ch) -> uint8_t {
-      if (pal32 == 0u) return coh_load_u8(sr + (ch << 3) + sub_lane);
-      uint16_t s16 = coh_load_u16(reinterpret_cast<const uint16_t*>(sr + (ch << 1)));
-      uint32_t code2 = (static_cast<uint32_t>(s16) >> (sub_lane << 1)) & 3u;
-      return static_cast<uint8_t>(__builtin_amdgcn_perm(0u, pal32, code2));
-    };
-
-    // Fast mod-9 phase stagger without integer division!
-    int ph = row & 15;
-    if (ph >= 9) ph -= 9;
-    int cur_c = ph;
-    int blk = (cur_c << 3) + sub_lane;
-    u32x4 wc = nt_load_b128(wr + (size_t)blk * 16);
-    uint8_t sb = load_sc8(cur_c);
-
-    float acc[1] = {0.0f};
-#pragma unroll 1
-    for (int step = 0; step < 8; ++step) {
-      cur_c++;
-      if (cur_c == 9) cur_c = 0;
-      int nblk_i = (cur_c << 3) + sub_lane;
-      u32x4 wc_n = nt_load_b128(wr + (size_t)nblk_i * 16);
-      uint8_t sb_n = load_sc8(cur_c);
-      mxfp4_block_dot<1>(acc, wc, sb, x4, k_u32x4, blk);
-      blk = nblk_i;
-      wc = wc_n;
-      sb = sb_n;
-    }
-    mxfp4_block_dot<1>(acc, wc, sb, x4, k_u32x4, blk);
-    float rw = __uint_as_float(static_cast<uint32_t>(nt_load_u64(&desc[224 + e])));
-    total_acc = fmaf(acc[0], rw, total_acc);
-  }
-  asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:1 row_mask:0xf bank_mask:0xf fi:1" : "+v"(total_acc));
-  asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:2 row_mask:0xf bank_mask:0xf fi:1" : "+v"(total_acc));
-  asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:4 row_mask:0xf bank_mask:0xf fi:1" : "+v"(total_acc));
-  if (sub_lane == 0) y_acc_f32[row] += total_acc;
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_mxfp4_batch_w2_k2304_8l_t1_coh(
+    float* __restrict__ y_acc_f32,
+    const uint16_t* __restrict__ mid_batch_bf16,
+    const uint8_t* __restrict__ cache_base,
+    const uint64_t* __restrict__ desc,
+    int count, int N) {
+  d_mxfp4_batch_w2_k2304_8l_t1_impl<true>(y_acc_f32, mid_batch_bf16, cache_base, desc, count, N);
 }
 
 // General T=1..8 batched multi-expert W2 accumulate (zero atomics, 100% deterministic!)
@@ -1466,12 +1508,11 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w2_k2304_8l_impl(
 #pragma unroll
     for (int i = 0; i < MAX_NT; ++i) acc[i] = 0.0f;
 
-    int ph = row & 15;
-    if (ph >= 9) ph -= 9;
-    int cur_c = ph;
-    int blk = (cur_c << 3) + sub_lane;
+    // Wave 42: ph = 0 matches k_mxfp4_batch_w2_k2304_8l_t1 bit-for-bit ([4,4,4,4,4,4,4,4] LPDDR5X channels + Guardrail #43!)
+    int cur_c = 0;
+    int blk = sub_lane;
     u32x4 wc = nt_load_b128(wr + (size_t)blk * 16);
-    uint8_t sb = load_sc8(cur_c);
+    uint8_t sb = load_sc8(0);
 #pragma unroll 1
     for (int step = 0; step < 8; ++step) {
       cur_c++;

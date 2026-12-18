@@ -2286,7 +2286,8 @@ void k_head_screen_6bit_multi(
     const int full_chunks = nblk >> 5;
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-    int cur_c = (full_chunks >= 4) ? (row & 3) : 0;
+    // Wave 42: phase=0 fixes 4/8 LPDDR5X channel collapse on stride=2560B ([8,8,0,0,8,8,0,0] -> [4,4,4,4,4,4,4,4])!
+    int cur_c = 0;
     int blk = (cur_c << 5) + lane;
     u32x4 hi4_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(hi4_r + (size_t)blk * 16));
     uint64_t lo2_v = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(lo2_r + (size_t)blk * 8));
@@ -2420,7 +2421,8 @@ __device__ __forceinline__ void d_head_logits_4bit_impl(
 #pragma unroll
   for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
 
-  int cur_c = (full_chunks >= 4) ? (row & 3) : 0;
+  // Wave 42: phase=0 fixes 4/8 LPDDR5X channel collapse on stride=2560B!
+  int cur_c = 0;
   int blk = (cur_c << 5) + lane;
   u32x4 hi4_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(hi4_r + (size_t)blk * 16));
   float sf4 = 4.0f * bf16_to_f32(__builtin_nontemporal_load(sc_r + blk));
@@ -2531,7 +2533,8 @@ void k_head_screen_4bit_t1(
     const int full_chunks = nblk >> 5;
     float acc = 0.0f;
 
-    int cur_c = (full_chunks >= 4) ? (row & 3) : 0;
+    // Wave 42: phase=0 fixes 4/8 LPDDR5X channel collapse on stride=2560B!
+    int cur_c = 0;
     int blk = (cur_c << 5) + lane;
     u32x4 hi4_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(hi4_r + (size_t)blk * 16));
     float sf4 = 4.0f * bf16_to_f32(__builtin_nontemporal_load(sc_r + blk));
@@ -2622,7 +2625,8 @@ void k_head_screen_4bit_multi(
     const int full_chunks = nblk >> 5;
     float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-    int cur_c = (full_chunks >= 4) ? (row & 3) : 0;
+    // Wave 42: phase=0 fixes 4/8 LPDDR5X channel collapse on stride=2560B!
+    int cur_c = 0;
     int blk = (cur_c << 5) + lane;
     u32x4 hi4_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(hi4_r + (size_t)blk * 16));
     float sf4 = 4.0f * bf16_to_f32(__builtin_nontemporal_load(sc_r + blk));
@@ -5918,10 +5922,11 @@ void k_mhc_post_proj_nt(
     uint16_t b2 = f32_to_bf16_rne(y2);
     uint16_t b3 = f32_to_bf16_rne(y3);
 
-    __builtin_nontemporal_store(b0, out_t + 0 * D + ld);
-    __builtin_nontemporal_store(b1, out_t + 1 * D + ld);
-    __builtin_nontemporal_store(b2, out_t + 2 * D + ld);
-    __builtin_nontemporal_store(b3, out_t + 3 * D + ld);
+    // Wave 42: Cached stores keep hot 40 KiB b_h_/b_h_next_ pinned in 32 MiB MALL (zero 80x/pass evictions)!
+    out_t[0 * D + ld] = b0;
+    out_t[1 * D + ld] = b1;
+    out_t[2 * D + ld] = b2;
+    out_t[3 * D + ld] = b3;
 
     s_h[0 * chunk + ld] = b0;
     s_h[1 * chunk + ld] = b1;
@@ -5941,21 +5946,34 @@ void k_mhc_post_proj_nt(
     partial_ss[(size_t)t * kSplits + sk] = tot;
   }
 
-  // Wave 18B: 8 waves x 3 rows = all 24 BF16 hc_fn rows with hardware dot2_bf16 (2x less DRAM, 2x fewer VALU!)
+  // Wave 42: b128 (u32x4) coalesced hc_fn loads (4x fewer VMEM ops!) + inter-row prefetch across ri=0..2!
   const int n4 = 4 * D;
+  const int l16 = lane & 15;
+  const int hi_c = lane >> 4; // 0 for lanes 0..15, 1 for lanes 16..31
+  const u32x4* sx0 = reinterpret_cast<const u32x4*>(s_h + hi_c * chunk);
+  const u32x4* sx1 = reinterpret_cast<const u32x4*>(s_h + (2 + hi_c) * chunk);
+  const u32x4 xv0 = sx0[l16];
+  const u32x4 xv1 = sx1[l16];
+
+  const uint16_t* w_cur = hc_fn + (size_t)wave * n4 + d0;
+  u32x4 w0 = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(w_cur + (size_t)hi_c * D) + l16);
 #pragma unroll
   for (int ri = 0; ri < 3; ++ri) {
     const int r = ri * 8 + wave;
-    const uint16_t* w_row = hc_fn + (size_t)r * n4 + d0;
+    u32x4 w1 = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(w_cur + (size_t)(2 + hi_c) * D) + l16);
     float a0 = 0.0f, a1 = 0.0f;
-    for (int c = 0; c < 4; ++c) {
-      const uint32_t* sp = reinterpret_cast<const uint32_t*>(s_h + c * chunk);
-      const uint32_t* wp = reinterpret_cast<const uint32_t*>(w_row + (size_t)c * D);
-      uint32_t wa = __builtin_nontemporal_load(wp + lane);
-      uint32_t wb = __builtin_nontemporal_load(wp + lane + 32);
-      a0 = dot2_bf16(sp[lane], wa, a0);
-      a1 = dot2_bf16(sp[lane + 32], wb, a1);
+    a0 = dot2_bf16(xv0[0], w0[0], a0);
+    a1 = dot2_bf16(xv0[1], w0[1], a1);
+    a0 = dot2_bf16(xv0[2], w0[2], a0);
+    a1 = dot2_bf16(xv0[3], w0[3], a1);
+    if (ri < 2) {
+      w_cur = hc_fn + (size_t)((ri + 1) * 8 + wave) * n4 + d0;
+      w0 = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(w_cur + (size_t)hi_c * D) + l16);
     }
+    a0 = dot2_bf16(xv1[0], w1[0], a0);
+    a1 = dot2_bf16(xv1[1], w1[1], a1);
+    a0 = dot2_bf16(xv1[2], w1[2], a0);
+    a1 = dot2_bf16(xv1[3], w1[3], a1);
     float sum = wave32_sum_dpp(a0 + a1);
     if (lane == 0) {
       partial_mix[((size_t)t * 24 + r) * kSplits + sk] = sum;
@@ -5963,7 +5981,7 @@ void k_mhc_post_proj_nt(
   }
 }
 
-// Wave 10C + 18B: Fused FP32-Input mHC Post + BF16 Next Mix Projection (2x less DRAM, dot2_bf16!)
+// Wave 10C + 18B + 42: Fused FP32-Input mHC Post (cached MALL out_h!) + b128 Prefetched BF16 Next Mix Projection!
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_mhc_post_proj_nt_f32(
     uint16_t* __restrict__ out_h_bf16,
@@ -6017,10 +6035,10 @@ void k_mhc_post_proj_nt_f32(
     uint16_t b2 = f32_to_bf16_rne(y2);
     uint16_t b3 = f32_to_bf16_rne(y3);
 
-    __builtin_nontemporal_store(b0, out_t + 0 * D + ld);
-    __builtin_nontemporal_store(b1, out_t + 1 * D + ld);
-    __builtin_nontemporal_store(b2, out_t + 2 * D + ld);
-    __builtin_nontemporal_store(b3, out_t + 3 * D + ld);
+    out_t[0 * D + ld] = b0;
+    out_t[1 * D + ld] = b1;
+    out_t[2 * D + ld] = b2;
+    out_t[3 * D + ld] = b3;
 
     s_h[0 * chunk + ld] = b0;
     s_h[1 * chunk + ld] = b1;
@@ -6041,19 +6059,32 @@ void k_mhc_post_proj_nt_f32(
   }
 
   const int n4 = 4 * D;
+  const int l16 = lane & 15;
+  const int hi_c = lane >> 4;
+  const u32x4* sx0 = reinterpret_cast<const u32x4*>(s_h + hi_c * chunk);
+  const u32x4* sx1 = reinterpret_cast<const u32x4*>(s_h + (2 + hi_c) * chunk);
+  const u32x4 xv0 = sx0[l16];
+  const u32x4 xv1 = sx1[l16];
+
+  const uint16_t* w_cur = hc_fn + (size_t)wave * n4 + d0;
+  u32x4 w0 = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(w_cur + (size_t)hi_c * D) + l16);
 #pragma unroll
   for (int ri = 0; ri < 3; ++ri) {
     const int r = ri * 8 + wave;
-    const uint16_t* w_row = hc_fn + (size_t)r * n4 + d0;
+    u32x4 w1 = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(w_cur + (size_t)(2 + hi_c) * D) + l16);
     float a0 = 0.0f, a1 = 0.0f;
-    for (int c = 0; c < 4; ++c) {
-      const uint32_t* sp = reinterpret_cast<const uint32_t*>(s_h + c * chunk);
-      const uint32_t* wp = reinterpret_cast<const uint32_t*>(w_row + (size_t)c * D);
-      uint32_t wa = __builtin_nontemporal_load(wp + lane);
-      uint32_t wb = __builtin_nontemporal_load(wp + lane + 32);
-      a0 = dot2_bf16(sp[lane], wa, a0);
-      a1 = dot2_bf16(sp[lane + 32], wb, a1);
+    a0 = dot2_bf16(xv0[0], w0[0], a0);
+    a1 = dot2_bf16(xv0[1], w0[1], a1);
+    a0 = dot2_bf16(xv0[2], w0[2], a0);
+    a1 = dot2_bf16(xv0[3], w0[3], a1);
+    if (ri < 2) {
+      w_cur = hc_fn + (size_t)((ri + 1) * 8 + wave) * n4 + d0;
+      w0 = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(w_cur + (size_t)hi_c * D) + l16);
     }
+    a0 = dot2_bf16(xv1[0], w1[0], a0);
+    a1 = dot2_bf16(xv1[1], w1[1], a1);
+    a0 = dot2_bf16(xv1[2], w1[2], a0);
+    a1 = dot2_bf16(xv1[3], w1[3], a1);
     float sum = wave32_sum_dpp(a0 + a1);
     if (lane == 0) {
       partial_mix[((size_t)t * 24 + r) * kSplits + sk] = sum;
@@ -6115,10 +6146,10 @@ __device__ __forceinline__ void d_mhc_post_proj_nt_mt_impl(
       uint16_t b2 = f32_to_bf16_rne(p2 * sv + c02 * r0 + c12 * r1 + c22 * r2 + c32 * r3);
       uint16_t b3 = f32_to_bf16_rne(p3 * sv + c03 * r0 + c13 * r1 + c23 * r2 + c33 * r3);
 
-      __builtin_nontemporal_store(b0, out_t + 0 * D + tid);
-      __builtin_nontemporal_store(b1, out_t + 1 * D + tid);
-      __builtin_nontemporal_store(b2, out_t + 2 * D + tid);
-      __builtin_nontemporal_store(b3, out_t + 3 * D + tid);
+      out_t[0 * D + tid] = b0;
+      out_t[1 * D + tid] = b1;
+      out_t[2 * D + tid] = b2;
+      out_t[3 * D + tid] = b3;
 
       s_h[t][0 * chunk + tid] = b0;
       s_h[t][1 * chunk + tid] = b1;
@@ -6138,25 +6169,38 @@ __device__ __forceinline__ void d_mhc_post_proj_nt_mt_impl(
     __syncthreads();
   }
 
-  // Read BF16 hc_fn ONCE across ALL NT tokens with hardware dot2_bf16 (2x less DRAM, 2x fewer VALU!)
+  // Wave 42: Match k_mhc_post_proj_nt[_f32] b128 prefetched hc_fn loop bit-for-bit across T=1..6 (Guardrail #43!)
   const int n4 = 4 * D;
+  const int l16 = lane & 15;
+  const int hi_c = lane >> 4;
+  const uint16_t* w_cur = hc_fn + (size_t)wave * n4 + d0;
+  u32x4 w0 = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(w_cur + (size_t)hi_c * D) + l16);
 #pragma unroll 1
   for (int ri = 0; ri < 3; ++ri) {
     const int r = ri * 8 + wave;
-    const uint16_t* w_row = hc_fn + (size_t)r * n4 + d0;
+    u32x4 w1 = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(w_cur + (size_t)(2 + hi_c) * D) + l16);
     float a0[NT], a1[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) { a0[t] = 0.0f; a1[t] = 0.0f; }
-    for (int c = 0; c < 4; ++c) {
-      const uint32_t* wp = reinterpret_cast<const uint32_t*>(w_row + (size_t)c * D);
-      uint32_t wa = __builtin_nontemporal_load(wp + lane);
-      uint32_t wb = __builtin_nontemporal_load(wp + lane + 32);
 #pragma unroll
-      for (int t = 0; t < NT; ++t) {
-        const uint32_t* sp = reinterpret_cast<const uint32_t*>(s_h[t] + c * chunk);
-        a0[t] = dot2_bf16(sp[lane], wa, a0[t]);
-        a1[t] = dot2_bf16(sp[lane + 32], wb, a1[t]);
-      }
+    for (int t = 0; t < NT; ++t) {
+      const u32x4 xv0 = reinterpret_cast<const u32x4*>(s_h[t] + hi_c * chunk)[l16];
+      a0[t] = dot2_bf16(xv0[0], w0[0], a0[t]);
+      a1[t] = dot2_bf16(xv0[1], w0[1], a1[t]);
+      a0[t] = dot2_bf16(xv0[2], w0[2], a0[t]);
+      a1[t] = dot2_bf16(xv0[3], w0[3], a1[t]);
+    }
+    if (ri < 2) {
+      w_cur = hc_fn + (size_t)((ri + 1) * 8 + wave) * n4 + d0;
+      w0 = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(w_cur + (size_t)hi_c * D) + l16);
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      const u32x4 xv1 = reinterpret_cast<const u32x4*>(s_h[t] + (2 + hi_c) * chunk)[l16];
+      a0[t] = dot2_bf16(xv1[0], w1[0], a0[t]);
+      a1[t] = dot2_bf16(xv1[1], w1[1], a1[t]);
+      a0[t] = dot2_bf16(xv1[2], w1[2], a0[t]);
+      a1[t] = dot2_bf16(xv1[3], w1[3], a1[t]);
     }
 #pragma unroll
     for (int t = 0; t < NT; ++t) {

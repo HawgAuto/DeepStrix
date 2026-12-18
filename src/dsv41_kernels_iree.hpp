@@ -47,7 +47,7 @@ class FullBoxKernels {
                                       int count, int N, int K, float limit, size_t desc_off = 0);
   void mxfp4_batch_w2_accum_t1_off(const FbBuf& y_acc, const FbBuf& mid_batch,
                                    const FbBuf& cache_buf, const FbBuf& desc_buf,
-                                   int count, int N, int K, size_t desc_off = 0);
+                                   int count, int N, int K, size_t desc_off = 0, bool coh_scales = true);
   void mxfp4_batch_w2_accum_multi_off(const FbBuf& y_acc, const FbBuf& mid_batch,
                                       const FbBuf& cache_buf, const FbBuf& desc_buf,
                                       int T, int count, int N, int K, size_t desc_off = 0);
@@ -109,6 +109,11 @@ class FullBoxKernels {
   void fp8_dual_swiglu_aq(const FbBuf& mid, const FbBuf& x,
                           const FbBuf& w1_c, const FbBuf& w1_s, const FbBuf& w3_c, const FbBuf& w3_s,
                           int T, int N, int K, float limit);
+  void fp8_dual_swiglu_noaq_t1(const FbBuf& mid, const FbBuf& x,
+                               const FbBuf& w1_c, const FbBuf& w1_s, const FbBuf& w3_c, const FbBuf& w3_s,
+                               int N, int K, float limit);
+  void fp8_gemv_k2304_prolaq_t1(const FbBuf& y, const FbBuf& x,
+                                const FbBuf& w_code, const FbBuf& w_scale, int N);
   void fp8_dual_asym_gemv(const FbBuf& y0, const FbBuf& y1, const FbBuf& x,
                           const FbBuf& w0_c, const FbBuf& w0_s, const FbBuf& w1_c, const FbBuf& w1_s,
                           int T, int N0, int N1, int K);
@@ -311,6 +316,7 @@ class FullBoxKernels {
   FbKernel k_mx_batch_w1w3_swiglu_aq_;
   FbKernel k_mx_batch_w2_t1_;
   FbKernel k_mx_batch_w2_k2304_8l_t1_;
+  FbKernel k_mx_batch_w2_k2304_8l_t1_coh_;
   FbKernel k_mx_batch_w2_multi_;
   FbKernel k_mx_batch_dedup3_w1w3_;
   FbKernel k_mx_batch_dedup3_w2_;
@@ -339,10 +345,12 @@ class FullBoxKernels {
   // FP8 kernels
   FbKernel k_fp8_gemv_[8][2][2];
   FbKernel k_fp8_gemv_4r_[6][2]; // [T-1][out_bf16] (Wave 10B: 4-row/wave dual-simultaneous!)
-  FbKernel k_fp8_k1280_hw16_[6];
+  FbKernel k_fp8_k1280_hw16_[8];
   FbKernel k_fp8_k2304_hw16_f32_[8]; // Wave 18C-1 + 41: unified 16-lane sh_w2 for T=1..8
+  FbKernel k_fp8_k2304_hw16_f32_prolaq_1_; // Wave 42: Prologue-AQ sh_w2 (T=1)
   FbKernel k_fp8_dual_[8];
   FbKernel k_fp8_dual_swi_aq_[8];
+  FbKernel k_fp8_dual_swi_noaq_1_; // Wave 42: 576-WG sh_w1w3 (T=1)
   FbKernel k_fp8_dual_asym_[8];
   FbKernel k_fp8_woa_[8];
   FbKernel k_fp8_woa_aq_[8];

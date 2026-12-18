@@ -408,10 +408,22 @@ void ModelWeightsFB::load(IreeFullBox& fb, const CheckpointIndex& ckpt, int laye
 
 void ModelWeightsFB::read_embed_rows(const int32_t* tokens, int n, uint16_t* dst_host_bf16) const {
   if (embed_fd_ < 0) throw std::runtime_error("embed.weight not mapped on disk");
-  constexpr size_t kRowBytes = Config::HIDDEN_SIZE * sizeof(uint16_t);
+  constexpr size_t kRowElems = Config::HIDDEN_SIZE;
+  constexpr size_t kRowBytes = kRowElems * sizeof(uint16_t);
+  if (embed_cache_tok_.empty()) {
+    embed_cache_tok_.assign(kEmbedCacheSlots, -1);
+    embed_cache_data_.resize(kEmbedCacheSlots * kRowElems);
+  }
   for (int i = 0; i < n; ++i) {
-    uint64_t off = embed_off_ + static_cast<uint64_t>(tokens[i]) * kRowBytes;
-    uint8_t* dst = reinterpret_cast<uint8_t*>(dst_host_bf16 + static_cast<size_t>(i) * Config::HIDDEN_SIZE);
+    const int32_t tok = tokens[i];
+    uint16_t* dst16 = dst_host_bf16 + static_cast<size_t>(i) * kRowElems;
+    const size_t slot = (static_cast<uint32_t>(tok) * 2654435761u) % kEmbedCacheSlots;
+    if (embed_cache_tok_[slot] == tok) {
+      std::memcpy(dst16, embed_cache_data_.data() + slot * kRowElems, kRowBytes);
+      continue;
+    }
+    uint64_t off = embed_off_ + static_cast<uint64_t>(tok) * kRowBytes;
+    uint8_t* dst = reinterpret_cast<uint8_t*>(dst16);
     size_t done = 0;
     while (done < kRowBytes) {
       ssize_t r = ::pread(embed_fd_, dst + done, kRowBytes - done, static_cast<off_t>(off + done));
@@ -419,6 +431,11 @@ void ModelWeightsFB::read_embed_rows(const int32_t* tokens, int n, uint16_t* dst
       done += static_cast<size_t>(r);
     }
     ::posix_fadvise(embed_fd_, static_cast<off_t>(off), static_cast<off_t>(kRowBytes), POSIX_FADV_DONTNEED);
+    if (n <= 16) {
+      // Cache decode / short-prompt tokens (avoid polluting 16 MiB hot table with 16K prefill scans!)
+      embed_cache_tok_[slot] = tok;
+      std::memcpy(embed_cache_data_.data() + slot * kRowElems, dst16, kRowBytes);
+    }
   }
 }
 

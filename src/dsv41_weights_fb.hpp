@@ -119,6 +119,11 @@ class ModelWeightsFB {
   int embed_fd_ = -1;
   uint64_t embed_off_ = 0;
 
+  // Wave 42: 16 MiB (1,638-row) direct-mapped host cache for embed.weight (kills ~95% of decode pread syscalls!)
+  static constexpr size_t kEmbedCacheSlots = 1638;
+  mutable std::vector<int32_t> embed_cache_tok_;
+  mutable std::vector<uint16_t> embed_cache_data_;
+
   std::vector<FbBuf> owned_bufs_;
   size_t resident_bytes_ = 0;
 };

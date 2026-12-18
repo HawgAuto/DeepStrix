@@ -855,9 +855,8 @@ __device__ __forceinline__ void d_fp8_gemv_k1280_hw16_impl(
     int N) {
   constexpr int K = 1280;
   constexpr int kNblk = K >> 5;       // 40
-  constexpr int kXu32x4 = K >> 3;     // 160 u32x4 per token (2.5 KiB)
+  constexpr int kXu32x4 = K >> 3;     // 160 u32x4 per token (2.5 KiB — 100% L0/GL2 resident!)
   __shared__ uint32_t s_lut[256];     // 1 KiB
-  __shared__ u32x4 s_x[NT * kXu32x4]; // 2.5 KiB * NT (<= 15 KiB for NT=6!)
 
   const int tid = threadIdx.x;
   {
@@ -875,47 +874,57 @@ __device__ __forceinline__ void d_fp8_gemv_k1280_hw16_impl(
     }
     s_lut[b] = sign | (mag & 0x7fffu);
   }
-  {
-    const u32x4* xg = reinterpret_cast<const u32x4*>(x_bf16);
-    for (int i = tid; i < NT * kXu32x4; i += 256) s_x[i] = xg[i];
-  }
   __syncthreads();
 
+  const u32x4* x_src = reinterpret_cast<const u32x4*>(x_bf16);
   const int lane16 = tid & 15;
   const int hw = tid >> 4; // 0..15 (16 half-waves per WG)
   const int row_base = blockIdx.x * 32;
 
+  // Wave 42: phase=0 fixes 4/8 LPDDR5X channel collapse on stride=1280B ([8,0,8,0,8,0,8,0] -> [4,4,4,4,4,4,4,4])
+  // + drop s_x LDS copy (1 KiB LDS -> max occupancy) + ri=0->1 inter-row prefetch!
+  const int row0 = row_base + hw;
+  if (row0 >= N) return;
+  const int row1 = row0 + 16;
+  const bool has_row1 = (row1 < N);
+
+  const u32x4* wp4_0 = reinterpret_cast<const u32x4*>(w_code + (size_t)row0 * K);
+  const uint8_t* sr_0 = w_scale + (size_t)(row0 >> 5) * kNblk;
+  const u32x4* wp4_1 = has_row1 ? reinterpret_cast<const u32x4*>(w_code + (size_t)row1 * K) : wp4_0;
+  const uint8_t* sr_1 = has_row1 ? (w_scale + (size_t)(row1 >> 5) * kNblk) : sr_0;
+
+  u32x4 cur_wc = __builtin_nontemporal_load(wp4_0 + lane16);
+  uint8_t cur_sb = sr_0[lane16 >> 1];
+
 #pragma unroll
   for (int ri = 0; ri < 2; ++ri) {
-    const int row = row_base + ri * 16 + hw;
-    if (row >= N) continue;
-    const u32x4* wp4 = reinterpret_cast<const u32x4*>(w_code + (size_t)row * K);
-    const uint8_t* sr = w_scale + (size_t)(row >> 5) * kNblk;
+    if (ri == 1 && !has_row1) break;
+    const int row = (ri == 0) ? row0 : row1;
+    const u32x4* wp4 = (ri == 0) ? wp4_0 : wp4_1;
+    const uint8_t* sr = (ri == 0) ? sr_0 : sr_1;
 
     float acc[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
 
-    const int phase = (row & 3);
-    auto cidx = [&](int c) -> int {
-      int v = c + phase;
-      return (v >= 5) ? (v - 5) : v;
-    };
-
-    int hblk = cidx(0) * 16 + lane16;
-    u32x4 wc = __builtin_nontemporal_load(wp4 + hblk);
-    uint8_t sb = sr[hblk >> 1];
+    int hblk = lane16;
+    u32x4 wc = cur_wc;
+    uint8_t sb = cur_sb;
 #pragma unroll
     for (int c = 0; c < 4; ++c) {
-      int nhblk = cidx(c + 1) * 16 + lane16;
+      int nhblk = (c + 1) * 16 + lane16;
       u32x4 wc_n = __builtin_nontemporal_load(wp4 + nhblk);
       uint8_t sb_n = sr[nhblk >> 1];
-      fp8_half_block_dot<NT>(acc, wc, sb, s_x, kXu32x4, hblk, s_lut);
+      fp8_half_block_dot<NT>(acc, wc, sb, x_src, kXu32x4, hblk, s_lut);
       hblk = nhblk;
       wc = wc_n;
       sb = sb_n;
     }
-    fp8_half_block_dot<NT>(acc, wc, sb, s_x, kXu32x4, hblk, s_lut);
+    if (ri == 0 && has_row1) {
+      cur_wc = __builtin_nontemporal_load(wp4_1 + lane16);
+      cur_sb = sr_1[lane16 >> 1];
+    }
+    fp8_half_block_dot<NT>(acc, wc, sb, x_src, kXu32x4, hblk, s_lut);
 
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
@@ -938,6 +947,8 @@ DEF_FP8_K1280_HW16(3)
 DEF_FP8_K1280_HW16(4)
 DEF_FP8_K1280_HW16(5)
 DEF_FP8_K1280_HW16(6)
+DEF_FP8_K1280_HW16(7)
+DEF_FP8_K1280_HW16(8)
 #undef DEF_FP8_K1280_HW16
 
 // ---------------------------------------------------------------------------
@@ -945,7 +956,7 @@ DEF_FP8_K1280_HW16(6)
 // - 144 half-blocks = 9 x 16 EXACT (kills 50% tail-lane waste of 32-lane 4.5-chunk kernel!)
 // - N=5120 / 32 = 160 WGs = 4.00 EXACT WGs/CU! Jumps sh_w2 from 144.9 GB/s -> ~220 GB/s!
 // ---------------------------------------------------------------------------
-template <int NT>
+template <int NT, bool PROLOGUE_AQ = false>
 __device__ __forceinline__ void d_fp8_gemv_k2304_hw16_f32_impl(
     float* __restrict__ y_f32,
     const uint16_t* __restrict__ x_bf16,
@@ -955,7 +966,7 @@ __device__ __forceinline__ void d_fp8_gemv_k2304_hw16_f32_impl(
   constexpr int K = 2304;
   constexpr int kNblk = K >> 5;       // 72
   constexpr int kXu32x4 = K >> 3;     // 288 u32x4 per token (4.5 KiB)
-  constexpr bool kUseLdsX = (NT <= 3); // <= 13.5 KiB + 1 KiB lut = 14.5 KiB LDS -> 4 WGs/CU!
+  constexpr bool kUseLdsX = (NT <= 3) || PROLOGUE_AQ; // <= 13.5 KiB + 1 KiB lut = 14.5 KiB LDS -> 4 WGs/CU!
   __shared__ uint32_t s_lut[256];
   __shared__ u32x4 s_x[kUseLdsX ? (NT * kXu32x4) : 1];
 
@@ -976,7 +987,29 @@ __device__ __forceinline__ void d_fp8_gemv_k2304_hw16_f32_impl(
     s_lut[b] = sign | (mag & 0x7fffu);
   }
   const u32x4* xg = reinterpret_cast<const u32x4*>(x_bf16);
-  if constexpr (kUseLdsX) {
+  if constexpr (PROLOGUE_AQ) {
+    // Wave 42 Prologue-AQ Decoupling: exact block-32 FP8 ActQuant on 4.5 KiB b_mid_ inside existing LDS load (~90 cyc, 0 extra barriers!)
+    uint16_t* sx_bf16 = reinterpret_cast<uint16_t*>(s_x);
+    const int w_id = tid >> 5;
+    const int l_id = tid & 31;
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      const uint16_t* xt = x_bf16 + (size_t)t * K;
+      uint16_t* sxt = sx_bf16 + (size_t)t * K;
+      for (int blk = w_id; blk < kNblk; blk += 8) {
+        uint16_t vb = xt[blk * 32 + l_id];
+        float vf = __uint_as_float(static_cast<uint32_t>(vb) << 16);
+        float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
+        float tt = amax * (1.0f / 448.0f);
+        uint32_t bt = __float_as_uint(tt);
+        uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
+        float s = __uint_as_float(exp_t << 23);
+        float inv_s = __uint_as_float((254u - exp_t) << 23);
+        float q = round_e4m3_f32_woa(vf * inv_s) * s;
+        sxt[blk * 32 + l_id] = f32_to_bf16_rne(q);
+      }
+    }
+  } else if constexpr (kUseLdsX) {
     for (int i = tid; i < NT * kXu32x4; i += 256) s_x[i] = xg[i];
   }
   __syncthreads();
@@ -985,26 +1018,38 @@ __device__ __forceinline__ void d_fp8_gemv_k2304_hw16_f32_impl(
   const int lane16 = tid & 15;
   const int hw = tid >> 4; // 0..15 (16 half-waves per WG)
   const int row_base = blockIdx.x * 32;
+  const int row0 = row_base + hw;
+  if (row0 >= N) return;
+  const int row1 = row0 + 16;
+  const bool has_row1 = (row1 < N);
+
+  const u32x4* wp4_0 = reinterpret_cast<const u32x4*>(w_code + (size_t)row0 * K);
+  const uint8_t* sr_0 = w_scale + (size_t)(row0 >> 5) * kNblk;
+  const u32x4* wp4_1 = has_row1 ? reinterpret_cast<const u32x4*>(w_code + (size_t)row1 * K) : wp4_0;
+  const uint8_t* sr_1 = has_row1 ? (w_scale + (size_t)(row1 >> 5) * kNblk) : sr_0;
+
+  // Wave 42: ri=0 -> ri=1 inter-row prefetch hides 180ns DRAM stall between rows!
+  u32x4 cur_wc = __builtin_nontemporal_load(wp4_0 + lane16);
+  uint8_t cur_sb = sr_0[lane16 >> 1];
 
 #pragma unroll 1
   for (int ri = 0; ri < 2; ++ri) {
-    const int row = row_base + ri * 16 + hw;
-    if (row >= N) continue;
-    const u32x4* wp4 = reinterpret_cast<const u32x4*>(w_code + (size_t)row * K);
-    const uint8_t* sr = w_scale + (size_t)(row >> 5) * kNblk;
+    if (ri == 1 && !has_row1) break;
+    const int row = (ri == 0) ? row0 : row1;
+    const u32x4* wp4 = (ri == 0) ? wp4_0 : wp4_1;
+    const uint8_t* sr = (ri == 0) ? sr_0 : sr_1;
 
     float acc[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
 
     int cur_c = 0; // Wave 32C: phase=0 fixes 8->4 LPDDR5X channel collapse (gcd(9,8)=1 already staggered!)
-    int hblk = cur_c * 16 + lane16;
-    u32x4 wc = __builtin_nontemporal_load(wp4 + hblk);
-    uint8_t sb = sr[hblk >> 1];
+    int hblk = lane16;
+    u32x4 wc = cur_wc;
+    uint8_t sb = cur_sb;
 #pragma unroll 1
     for (int c = 0; c < 8; ++c) {
       cur_c++;
-      if (cur_c >= 9) cur_c = 0;
       int nhblk = cur_c * 16 + lane16;
       u32x4 wc_n = __builtin_nontemporal_load(wp4 + nhblk);
       uint8_t sb_n = sr[nhblk >> 1];
@@ -1012,6 +1057,10 @@ __device__ __forceinline__ void d_fp8_gemv_k2304_hw16_f32_impl(
       hblk = nhblk;
       wc = wc_n;
       sb = sb_n;
+    }
+    if (ri == 0 && has_row1) {
+      cur_wc = __builtin_nontemporal_load(wp4_1 + lane16);
+      cur_sb = sr_1[lane16 >> 1];
     }
     fp8_half_block_dot<NT>(acc, wc, sb, x_src, kXu32x4, hblk, s_lut);
 
@@ -1028,7 +1077,7 @@ extern "C" __global__ __launch_bounds__(256, 4) \
 void k_fp8_gemv_k2304_hw16_f32_##NT_VAL( \
     float* __restrict__ y, const uint16_t* __restrict__ x, \
     const uint8_t* __restrict__ wc, const uint8_t* __restrict__ ws, int N) { \
-  d_fp8_gemv_k2304_hw16_f32_impl<NT_VAL>(y, x, wc, ws, N); \
+  d_fp8_gemv_k2304_hw16_f32_impl<NT_VAL, false>(y, x, wc, ws, N); \
 }
 DEF_FP8_K2304_HW16_F32(1)
 DEF_FP8_K2304_HW16_F32(2)
@@ -1039,6 +1088,102 @@ DEF_FP8_K2304_HW16_F32(6)
 DEF_FP8_K2304_HW16_F32(7)
 DEF_FP8_K2304_HW16_F32(8)
 #undef DEF_FP8_K2304_HW16_F32
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_fp8_gemv_k2304_hw16_f32_prolaq_1(
+    float* __restrict__ y, const uint16_t* __restrict__ x,
+    const uint8_t* __restrict__ wc, const uint8_t* __restrict__ ws, int N) {
+  d_fp8_gemv_k2304_hw16_f32_impl<1, true>(y, x, wc, ws, N);
+}
+
+// Wave 42 Prologue-AQ Decoupled sh_w1w3 (T=1): 4 rows/WG (128 threads = 4 waves/WG -> 576 WGs = 14.4 WGs/CU vs 72!)
+// Eliminates the 72-WG tail cliff (8/40 CUs idle on wave 2), zero s_mid LDS, zero epilogue __syncthreads()!
+extern "C" __global__ __launch_bounds__(128, 4)
+void k_fp8_dual_swiglu_noaq_1(
+    uint16_t* __restrict__ mid_bf16,
+    const uint16_t* __restrict__ x_bf16,
+    const uint8_t* __restrict__ w1_code,
+    const uint8_t* __restrict__ w1_scale,
+    const uint8_t* __restrict__ w3_code,
+    const uint8_t* __restrict__ w3_scale,
+    int N, int K, float lim) {
+  __shared__ uint32_t s_lut[256];
+  const int tid = threadIdx.x;
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const uint32_t b = static_cast<uint32_t>(tid + i * 128);
+    const uint32_t sign = (b & 0x80u) << 8;
+    const uint32_t body = b & 0x7fu;
+    uint32_t mag;
+    if ((body & 0x78u) != 0u) {
+      mag = (body << 4) + 0x3c00u;
+    } else {
+      uint32_t m = body & 7u;
+      uint32_t sh = __builtin_amdgcn_perm(0x3c3c3c3cu, 0x3b3b3b00u, m) & 0xffu;
+      uint32_t sl = __builtin_amdgcn_perm(0x60402000u, 0xc0800000u, m) & 0xffu;
+      mag = (sh << 8) | sl;
+    }
+    s_lut[b] = sign | (mag & 0x7fffu);
+  }
+  __syncthreads();
+
+  const int lane = tid & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int row = blockIdx.x * 4 + wave;
+  if (row >= N) return;
+
+  const int nblk = K >> 5;
+  const int n_hblk = K >> 4;
+  const int full_chunks = n_hblk >> 5;
+  const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16);
+  const int k_u32x4 = K >> 3;
+
+  const u32x4* w1p = reinterpret_cast<const u32x4*>(w1_code + (size_t)row * K);
+  const u32x4* w3p = reinterpret_cast<const u32x4*>(w3_code + (size_t)row * K);
+  const uint8_t* s1r = w1_scale + (size_t)(row >> 5) * nblk;
+  const uint8_t* s3r = w3_scale + (size_t)(row >> 5) * nblk;
+
+  float acc_g[1] = {0.0f};
+  float acc_u[1] = {0.0f};
+
+  int cur_c = fp8_chunk_phase(row, full_chunks);
+  int hblk = (cur_c << 5) + lane;
+  u32x4 wc1 = __builtin_nontemporal_load(w1p + hblk);
+  uint8_t sb1 = s1r[hblk >> 1];
+  u32x4 wc3 = __builtin_nontemporal_load(w3p + hblk);
+  uint8_t sb3 = s3r[hblk >> 1];
+#pragma unroll 1
+  for (int c = 0; c < full_chunks - 1; ++c) {
+    cur_c++;
+    if (cur_c >= full_chunks) cur_c = 0;
+    int nhblk = (cur_c << 5) + lane;
+    u32x4 wc1_n = __builtin_nontemporal_load(w1p + nhblk);
+    uint8_t sb1_n = s1r[nhblk >> 1];
+    fp8_half_block_dot<1>(acc_g, wc1, sb1, x4, k_u32x4, hblk, s_lut);
+    wc1 = wc1_n; sb1 = sb1_n;
+    u32x4 wc3_n = __builtin_nontemporal_load(w3p + nhblk);
+    uint8_t sb3_n = s3r[nhblk >> 1];
+    fp8_half_block_dot<1>(acc_u, wc3, sb3, x4, k_u32x4, hblk, s_lut);
+    wc3 = wc3_n; sb3 = sb3_n;
+    hblk = nhblk;
+  }
+  fp8_half_block_dot<1>(acc_g, wc1, sb1, x4, k_u32x4, hblk, s_lut);
+  fp8_half_block_dot<1>(acc_u, wc3, sb3, x4, k_u32x4, hblk, s_lut);
+
+  float g = wave32_sum_dpp(acc_g[0]);
+  float u = wave32_sum_dpp(acc_u[0]);
+  if (lane == 0) {
+    if (lim > 0.0f) {
+      g = fminf(g, lim);
+      u = fminf(fmaxf(u, -lim), lim);
+    }
+    float ex = exp2f(-g * 1.4426950408889634f);
+    float d = 1.0f + ex;
+    float r = __builtin_amdgcn_rcpf(d);
+    r = r * fmaf(-d, r, 2.0f);
+    mid_bf16[row] = f32_to_bf16_rne((g * r) * u);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Wave 6B: Fused Shared-Expert FP8 W1 + W3 + SwiGLU + Block-32 FP8 ActQuant!

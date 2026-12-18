@@ -45,7 +45,8 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
   k_mx_batch_w1w3_           = fb.get_kernel(ex_mx, "k_mxfp4_batch_w1w3_off");
   k_mx_batch_w1w3_swiglu_aq_ = fb.get_kernel(ex_mx, "k_mxfp4_batch_w1w3_swiglu_aq_off");
   k_mx_batch_w2_t1_        = fb.get_kernel(ex_mx, "k_mxfp4_batch_w2_accum_t1_off");
-  k_mx_batch_w2_k2304_8l_t1_ = fb.get_kernel(ex_mx, "k_mxfp4_batch_w2_k2304_8l_t1");
+  k_mx_batch_w2_k2304_8l_t1_     = fb.get_kernel(ex_mx, "k_mxfp4_batch_w2_k2304_8l_t1");
+  k_mx_batch_w2_k2304_8l_t1_coh_ = fb.get_kernel(ex_mx, "k_mxfp4_batch_w2_k2304_8l_t1_coh");
   k_mx_batch_w2_multi_     = fb.get_kernel(ex_mx, "k_mxfp4_batch_w2_accum_multi_off");
   k_mx_batch_dedup3_w1w3_  = fb.get_kernel(ex_mx, "k_mxfp4_batch_dedup3_w1w3_swiglu_aq_off");
   k_mx_batch_dedup3_w2_    = fb.get_kernel(ex_mx, "k_mxfp4_batch_dedup3_w2_accum_off");
@@ -105,15 +106,17 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
     k_fp8_gemv_4r_[t - 1][0] = fb.get_kernel(ex_fp8, sym);
     std::snprintf(sym, sizeof(sym), "k_fp8_gemv_4r_bf16_%d", t);
     k_fp8_gemv_4r_[t - 1][1] = fb.get_kernel(ex_fp8, sym);
-    std::snprintf(sym, sizeof(sym), "k_fp8_gemv_k1280_hw16_%d", t);
-    k_fp8_k1280_hw16_[t - 1] = fb.get_kernel(ex_fp8, sym);
   }
   for (int t = 1; t <= 8; ++t) {
+    std::snprintf(sym, sizeof(sym), "k_fp8_gemv_k1280_hw16_%d", t);
+    k_fp8_k1280_hw16_[t - 1] = fb.get_kernel(ex_fp8, sym);
     std::snprintf(sym, sizeof(sym), "k_fp8_gemv_k2304_hw16_f32_%d", t);
     k_fp8_k2304_hw16_f32_[t - 1] = fb.get_kernel(ex_fp8, sym);
     std::snprintf(sym, sizeof(sym), "k_fp8_dual_swiglu_aq_%d", t);
     k_fp8_dual_swi_aq_[t - 1] = fb.get_kernel(ex_fp8, sym);
   }
+  k_fp8_k2304_hw16_f32_prolaq_1_ = fb.get_kernel(ex_fp8, "k_fp8_gemv_k2304_hw16_f32_prolaq_1");
+  k_fp8_dual_swi_noaq_1_         = fb.get_kernel(ex_fp8, "k_fp8_dual_swiglu_noaq_1");
   for (int ob = 0; ob <= 1; ++ob) {
     for (int ac = 0; ac <= 1; ++ac) {
       std::snprintf(sym, sizeof(sym),
@@ -293,15 +296,16 @@ void FullBoxKernels::mxfp4_batch_w1w3_swiglu_aq_off(const FbBuf& mid_batch, cons
 
 void FullBoxKernels::mxfp4_batch_w2_accum_t1_off(const FbBuf& y_acc, const FbBuf& mid_batch,
                                                  const FbBuf& cache_buf, const FbBuf& desc_buf,
-                                                 int count, int N, int K, size_t desc_off) {
+                                                 int count, int N, int K, size_t desc_off, bool coh_scales) {
   static const bool no_w2_8l = (std::getenv("DSV41_NO_W2_8L") != nullptr);
   iree_hal_buffer_ref_t refs[4] = {
       y_acc.ref(), mid_batch.ref(), cache_buf.ref(), desc_buf.ref(desc_off),
   };
   if (K == 2304 && !no_w2_8l) {
-    // Wave 28A: Zero-tail 8-lane/row K=2304 W2 (9 exact full chunks, 100% lane util, aligned 2-bit scales, cyclic stagger!)
+    // Wave 28A + 42: LDS-hoisted desc[], ph=0, inter-expert prefetch, cached warm scales (coh_scales=false)!
     int32_t c[2] = {count, N};
-    fb_->dispatch_gpu(k_mx_batch_w2_k2304_8l_t1_, (N + 31) / 32, 1, 1, 256, 1, 1, refs, 4, c, sizeof(c));
+    fb_->dispatch_gpu(coh_scales ? k_mx_batch_w2_k2304_8l_t1_coh_ : k_mx_batch_w2_k2304_8l_t1_,
+                      (N + 31) / 32, 1, 1, 256, 1, 1, refs, 4, c, sizeof(c));
     return;
   }
   int32_t c[3] = {count, N, K};
@@ -540,15 +544,15 @@ void FullBoxKernels::fp8_gemv(const FbBuf& y, size_t y_off, const FbBuf& x, size
     fb_->dispatch_gpu(k_fp8_k2304_hw16_f32_[T - 1], (N + 31) / 32, 1, 1, 256, 1, 1, refs, 4, &c, sizeof(c));
     return;
   }
-  // Wave 32 A/B showed k1280_hw16 + 4r regressed +0.77 ms/p on T=1 decode -> keep OFF by default (opt-in via env)!
+  // Wave 42: Fixed k1280_hw16 (phase=0 fixes 4/8 channel collapse + no s_x LDS + inter-row prefetch) ON by default for wq_b!
+  static const bool no_k1280_hw16 = (std::getenv("DSV41_NO_K1280_HW16") != nullptr);
+  if (!no_k1280_hw16 && !accum_y && K == 1280 && out_bf16 && T >= 1 && T <= 8) {
+    int32_t c = N;
+    fb_->dispatch_gpu(k_fp8_k1280_hw16_[T - 1], (N + 31) / 32, 1, 1, 256, 1, 1, refs, 4, &c, sizeof(c));
+    return;
+  }
   static const bool use_fp8_fast_dec = (std::getenv("DSV41_FP8_FAST_DEC") != nullptr);
   if (use_fp8_fast_dec && !accum_y && T >= 1 && T <= 6) {
-    // Wave 32C: Wire dead-compiled zero-tail K=1280 hw16 (wq_b/idx_wq_b) + 4-row/wave dual-row GEMV (wo_b/wq_a/wkv)!
-    if (K == 1280 && out_bf16) {
-      int32_t c = N;
-      fb_->dispatch_gpu(k_fp8_k1280_hw16_[T - 1], (N + 31) / 32, 1, 1, 256, 1, 1, refs, 4, &c, sizeof(c));
-      return;
-    }
     if ((N & 31) == 0 && (K & 31) == 0) {
       int32_t c[2] = {N, K};
       fb_->dispatch_gpu(k_fp8_gemv_4r_[T - 1][out_bf16 ? 1 : 0], (N + 31) / 32, 1, 1, 256, 1, 1, refs, 4, c, sizeof(c));
@@ -583,8 +587,27 @@ void FullBoxKernels::fp8_dual_swiglu_aq(const FbBuf& mid, const FbBuf& x,
     fb_->dispatch_gpu(k_fp8_dual_swi_aq_[T - 1], (N + 31) / 32, 1, 1, 256, 1, 1, refs, 6, &c, sizeof(c));
     return;
   }
-  // Fallback for T > 6
+  // Fallback for T > 8
   (void)limit;
+}
+
+void FullBoxKernels::fp8_dual_swiglu_noaq_t1(const FbBuf& mid, const FbBuf& x,
+                                             const FbBuf& w1_c, const FbBuf& w1_s, const FbBuf& w3_c, const FbBuf& w3_s,
+                                             int N, int K, float limit) {
+  iree_hal_buffer_ref_t refs[6] = {
+      mid.ref(), x.ref(), w1_c.ref(), w1_s.ref(), w3_c.ref(), w3_s.ref(),
+  };
+  #pragma pack(push, 1)
+  struct { int32_t N, K; float lim; } c{N, K, limit};
+  #pragma pack(pop)
+  fb_->dispatch_gpu(k_fp8_dual_swi_noaq_1_, (N + 3) / 4, 1, 1, 128, 1, 1, refs, 6, &c, sizeof(c));
+}
+
+void FullBoxKernels::fp8_gemv_k2304_prolaq_t1(const FbBuf& y, const FbBuf& x,
+                                              const FbBuf& w_code, const FbBuf& w_scale, int N) {
+  iree_hal_buffer_ref_t refs[4] = { y.ref(), x.ref(), w_code.ref(), w_scale.ref() };
+  int32_t c = N;
+  fb_->dispatch_gpu(k_fp8_k2304_hw16_f32_prolaq_1_, (N + 31) / 32, 1, 1, 256, 1, 1, refs, 4, &c, sizeof(c));
 }
 
 void FullBoxKernels::fp8_dual_asym_gemv(const FbBuf& y0, const FbBuf& y1, const FbBuf& x,
