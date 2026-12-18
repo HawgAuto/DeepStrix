@@ -1486,10 +1486,47 @@ __device__ __forceinline__ void unpack_nvfp4_8_e4m3_v2(
   p3 = __builtin_amdgcn_perm(hi47, lo47, 0x07030602u);
 }
 
+// Wave 44 (Brief #5 §2 Step 3 / Lane 2 §3.2): 1x-Scale 16-elem NVFP4 -> 8 u32 (16 BF16) direct table unpack
+__device__ __forceinline__ void unpack_nvfp4_16_e4m3_v2(
+    uint2 pk, float sf, uint32_t out[8]) {
+  const uint32_t nz       = (sf > 0.0f) ? 0xffffu : 0u;
+  const uint32_t sgn_mask = (sf > 0.0f) ? 0x80808080u : 0u;
+  const uint32_t u1  = static_cast<uint32_t>(f32_to_bf16_rne(sf)) & nz;
+  const uint32_t u15 = static_cast<uint32_t>(f32_to_bf16_rne(sf * 1.5f)) & nz;
+  const uint32_t m1 = (u1  - 0x0080u) & nz;
+  const uint32_t m4 = (u1  + 0x0080u) & nz;
+  const uint32_t m5 = (u15 + 0x0080u) & nz;
+  const uint32_t m6 = (u1  + 0x0100u) & nz;
+  const uint32_t m7 = (u15 + 0x0100u) & nz;
+  const uint32_t h_lo = ((m1 >> 8) << 8) | ((u1 >> 8) << 16) | ((u15 >> 8) << 24);
+  const uint32_t h_hi = (m4 >> 8) | ((m5 >> 8) << 8) | ((m6 >> 8) << 16) | ((m7 >> 8) << 24);
+  const uint32_t l_lo = ((m1 & 0xffu) << 8) | ((u1 & 0xffu) << 16) | ((u15 & 0xffu) << 24);
+  const uint32_t l_hi = (m4 & 0xffu) | ((m5 & 0xffu) << 8) | ((m6 & 0xffu) << 16) | ((m7 & 0xffu) << 24);
+  auto unpack8 = [&](uint32_t w, uint32_t& p0, uint32_t& p1, uint32_t& p2, uint32_t& p3) {
+    uint32_t od   = w >> 4;
+    uint32_t n03  = __builtin_amdgcn_perm(od, w, 0x05010400u);
+    uint32_t n47  = __builtin_amdgcn_perm(od, w, 0x07030602u);
+    uint32_t m03  = n03 & 0x07070707u;
+    uint32_t hi03 = __builtin_amdgcn_perm(h_hi, h_lo, m03) | (((n03 & 0x08080808u) << 4) & sgn_mask);
+    uint32_t lo03 = __builtin_amdgcn_perm(l_hi, l_lo, m03);
+    p0 = __builtin_amdgcn_perm(hi03, lo03, 0x05010400u);
+    p1 = __builtin_amdgcn_perm(hi03, lo03, 0x07030602u);
+    uint32_t m47  = n47 & 0x07070707u;
+    uint32_t hi47 = __builtin_amdgcn_perm(h_hi, h_lo, m47) | (((n47 & 0x08080808u) << 4) & sgn_mask);
+    uint32_t lo47 = __builtin_amdgcn_perm(l_hi, l_lo, m47);
+    p2 = __builtin_amdgcn_perm(hi47, lo47, 0x05010400u);
+    p3 = __builtin_amdgcn_perm(hi47, lo47, 0x07030602u);
+  };
+  unpack8(pk.x, out[0], out[1], out[2], out[3]);
+  unpack8(pk.y, out[4], out[5], out[6], out[7]);
+}
+
 // ---------------------------------------------------------------------------
-// 9B. Wave 39B (P0-3): Prefill MQA v3.5 — 3-WG/WGP (36.3 KiB LDS, <=192 VGPRs)
-//     100% VGPR-Resident q_reg[8] + Reg Q-RoPE + Unified Single Loop (<2.5K insns, 100% I$!)
-//     + 2x-ILP s_even/s_odd QK WMMA + Full-32-Lane Dual-Head Softmax!
+// 9B. Wave 44 (Brief #5 §2 Step 3 / Lane 2 §3.2): Prefill MQA v4-Dual
+//     52.9 KiB Dual Zero-Conflict LDS (s_k_row[16][520] + XOR s_v_xor[16][16][16], 2 WGs/WGP = 8w/SIMD!)
+//     + 2x ds_load_b128 QK (0 v_perm!) + 2x ds_load_b128 PV (4x fewer LDS ops, 0 v_perm!)
+//     + 1x NVFP4 Scale+Table Unpack + Half-Wave Exchange (4 shuffles) + 3 Barriers/Tile Pipelined Loop
+//     + Lockstep sched_group_barrier + 1-Pass Direct-Register NT O-RoPE+AQ Epilogue!
 // ---------------------------------------------------------------------------
 extern "C" __global__ __attribute__((amdgpu_flat_work_group_size(512, 512), amdgpu_waves_per_eu(4, 8)))
 void k_sparse_attn_mqa_wmma(
@@ -1507,17 +1544,21 @@ void k_sparse_attn_mqa_wmma(
   __shared__ struct {
     union {
       struct {
-        __align__(16) uint32_t s_k_pair[8][516];  // 16,512 B (8 pairs = 16 KV rows, 0-bank-conflict!)
-        __align__(16) float    s_s[4][4][256];    // 16,384 B (4 m_grp x 4 d_grp x 16x16 FP32)
-        __align__(16) uint16_t s_p[64][20];       //  2,560 B (16 BF16 weights/head, stride 10 dw -> 1.00x!)
+        __align__(16) uint16_t s_k_row[16][520];     // 16,640 B (stride 260 dw -> 1.00x bank-conflict-free QK!)
+        __align__(16) struct {
+          uint32_t v[16][16];
+          uint32_t pad[4];                           // stride 260 dw (+4 mod 32 -> kills 8-way write conflict!)
+        } s_v_xor[16];                               // 16,640 B ([d_blk32].v[d_in][phys_dw], 1.00x conflict-free PV!)
+        __align__(16) float    s_s[4][4][256];       // 16,384 B (4 m_grp x 4 d_grp x 16x16 FP32)
+        __align__(16) uint16_t s_p[64][20];          //  2,560 B (16 BF16 weights/head, stride 10 dw -> 1.00x)
       } mm;
-      __align__(16) uint16_t ep_u16[32][528];     // 33,792 B <= 35,456 B (aliased over dead mm -> 0 extra LDS!)
+      __align__(16) uint16_t ep_u16[32][528];        // 33,792 B (aliased over dead mm -> 0 extra LDS!)
     } u;
     float   s_m[64];
     float   s_l[64];
     float   s_alpha[64];
     int32_t s_cid[16];
-  } smem; // TOTAL = 36,288 B (35.4 KiB <= 43.7 KiB -> 3 WGs/WGP = +50% occupancy!)
+  } smem; // TOTAL = 53,056 B (51.8 KiB <= 64 KiB -> 2 WGs/WGP = 8w/SIMD!)
 
   const int h0 = blockIdx.x * 64;
   const int t = blockIdx.y;
@@ -1533,7 +1574,6 @@ void k_sparse_attn_mqa_wmma(
   const int mh0 = m_grp * 16;
 
   struct FragPack { u32x4 lo, hi; };
-  struct FragU32  { uint32_t w0, w1, w2, w3, w4, w5, w6, w7; };
 
   // 1. Load Q[16x128] ONCE into VGPR-resident q_reg[8] + in-register Forward Q-RoPE (0 LDS, 0 barriers!)
   const uint16_t* q_tok = q_bf16 + (size_t)t * q_stride;
@@ -1572,7 +1612,6 @@ void k_sparse_attn_mqa_wmma(
     smem.s_m[tid] = -1e30f;
     smem.s_l[tid] = 0.0f;
   }
-  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
   constexpr float kLog2E = 1.4426950408889634f;
   const float scale_log2e = scale * kLog2E;
@@ -1587,107 +1626,91 @@ void k_sparse_attn_mqa_wmma(
   constexpr size_t slot_bytes = 288;
   const int32_t* cids = has_comp ? (comp_idxs + (size_t)t * n_comp_sel) : nullptr;
 
-  const int kp = tid >> 6;          // 0..7 (8 KV pairs = 16 KV rows in ONE pass!)
-  const int sub_ld = tid & 63;      // 0..63 (8 BF16/thr = 1 u32x4 per row!)
-  const int d_ld = sub_ld * 8;
-  const int b_nvfp4 = sub_ld >> 1;  // 0..31
-  const int half8_nv = sub_ld & 1;  // 0 or 1
-  const int k_pair_lane = lane16 >> 1;
-  const uint32_t k_sel = (lane16 & 1) ? 0x07060302u : 0x05040100u;
+  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
-  // 2. SINGLE Unified Tile Loop (Window BF16 + Compressed NVFP4) -> 1 copy of QK/Softmax/PV = <2.5K insns!
+  // 2. Single-Copy Unified Tile Loop (0 live vbuf -> <=184 VGPRs, true 2-buffer ds_load/WMMA overlap!)
 #pragma unroll 1
   for (int tile_i = 0; tile_i < total_tiles; ++tile_i) {
-    const bool is_win = (tile_i < n_win_tiles);
-    const int base = is_win ? (tile_i * 16) : ((tile_i - n_win_tiles) * 16);
-    const int cnt = is_win ? min(16, w_total - base) : min(16, n_comp_sel - base);
-    const int r0 = kp * 2, r1 = r0 + 1;
-
-    if (is_win) {
-      u32x4 a0{0,0,0,0}, b0{0,0,0,0};
-      if (r0 < cnt) {
-        int p0 = w_begin + base + r0;
-        int sl0 = win_is_ring ? (p0 & win_mask) : (p0 - win_base_pos);
-        a0 = *reinterpret_cast<const u32x4*>(win_kv + (size_t)sl0 * D + d_ld);
+    const bool is_w = (tile_i < n_win_tiles);
+    const int base = is_w ? (tile_i * 16) : ((tile_i - n_win_tiles) * 16);
+    const int cnt  = is_w ? min(16, w_total - base) : min(16, n_comp_sel - base);
+    {
+      const int kp_ld     = wave >> 1;                // 0..7 (uniform SGPR)
+      const int dh_ld     = wave & 1;                 // 0..1 (uniform SGPR)
+      const int blk16_ld  = (dh_ld << 4) | lane16;    // 0..31
+      const int row_ld    = (kp_ld << 1) | l_half;    // 0..15
+      uint32_t own[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+      if (is_w) {
+        if (dh_ld == 0 && lane16 == 0) smem.s_cid[row_ld] = (row_ld < cnt) ? 1 : -1;
+        if (row_ld < cnt) {
+          const int p0 = w_begin + base + row_ld;
+          const int sl0 = win_is_ring ? (p0 & win_mask) : (p0 - win_base_pos);
+          const u32x4* wp = reinterpret_cast<const u32x4*>(win_kv + (size_t)sl0 * D + blk16_ld * 16);
+          u32x4 w0 = wp[0], w1 = wp[1];
+          own[0] = w0[0]; own[1] = w0[1]; own[2] = w0[2]; own[3] = w0[3];
+          own[4] = w1[0]; own[5] = w1[1]; own[6] = w1[2]; own[7] = w1[3];
+        }
+      } else {
+        const int cid = (row_ld < cnt) ? cids[base + row_ld] : -1;
+        if (dh_ld == 0 && lane16 == 0) smem.s_cid[row_ld] = cid;
+        if (cid >= 0) {
+          const uint8_t* sp = comp_kv + (size_t)cid * slot_bytes;
+          const uint2 pk = reinterpret_cast<const uint2*>(sp)[blk16_ld];
+          const float sf = e4m3_u8_to_f32(sp[(D >> 1) + blk16_ld]);
+          unpack_nvfp4_16_e4m3_v2(pk, sf, own);
+        }
       }
-      if (r1 < cnt) {
-        int p1 = w_begin + base + r1;
-        int sl1 = win_is_ring ? (p1 & win_mask) : (p1 - win_base_pos);
-        b0 = *reinterpret_cast<const u32x4*>(win_kv + (size_t)sl1 * D + d_ld);
+      // 1. Direct row-major write to s_k_row (2x ds_store_b128, 0 perms!)
+      u32x4* dst_k = reinterpret_cast<u32x4*>(&smem.u.mm.s_k_row[row_ld][blk16_ld * 16]);
+      dst_k[0] = u32x4{own[0], own[1], own[2], own[3]};
+      dst_k[1] = u32x4{own[4], own[5], own[6], own[7]};
+      // 2. Half-wave exchange (only 4 shuffles!) + direct write to padded s_v_xor
+      const int d_blk32_w = blk16_ld >> 1;
+      const int log_c_w   = ((blk16_ld & 1) << 1) | (kp_ld >> 2);
+      const int dw_in_c_w = kp_ld & 3;
+      const int din_base  = l_half << 3;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const uint32_t s = (l_half == 0) ? own[4 + j] : own[j];
+        const uint32_t r = __shfl_xor(s, 16, 32);
+        const uint32_t a = (l_half == 0) ? own[j] : r;
+        const uint32_t b = (l_half == 0) ? r : own[4 + j];
+        const int phys_dw = ((log_c_w ^ j) << 2) | dw_in_c_w;
+        smem.u.mm.s_v_xor[d_blk32_w].v[din_base + j * 2][phys_dw]     = __builtin_amdgcn_perm(b, a, 0x05040100u);
+        smem.u.mm.s_v_xor[d_blk32_w].v[din_base + j * 2 + 1][phys_dw] = __builtin_amdgcn_perm(b, a, 0x07060302u);
       }
-      u32x4* dst = reinterpret_cast<u32x4*>(&smem.u.mm.s_k_pair[kp][d_ld]);
-      dst[0] = u32x4{__builtin_amdgcn_perm(b0[0], a0[0], 0x05040100u), __builtin_amdgcn_perm(b0[0], a0[0], 0x07060302u),
-                     __builtin_amdgcn_perm(b0[1], a0[1], 0x05040100u), __builtin_amdgcn_perm(b0[1], a0[1], 0x07060302u)};
-      dst[1] = u32x4{__builtin_amdgcn_perm(b0[2], a0[2], 0x05040100u), __builtin_amdgcn_perm(b0[2], a0[2], 0x07060302u),
-                     __builtin_amdgcn_perm(b0[3], a0[3], 0x05040100u), __builtin_amdgcn_perm(b0[3], a0[3], 0x07060302u)};
-    } else {
-      int cid0 = (r0 < cnt) ? cids[base + r0] : -1;
-      int cid1 = (r1 < cnt) ? cids[base + r1] : -1;
-      if (sub_ld == 0) { smem.s_cid[r0] = cid0; smem.s_cid[r1] = cid1; }
-      uint32_t pk0 = 0u, pk1 = 0u;
-      float sf0 = 0.0f, sf1 = 0.0f;
-      if (cid0 >= 0) {
-        const uint8_t* sp0 = comp_kv + (size_t)cid0 * slot_bytes;
-        pk0 = reinterpret_cast<const uint32_t*>(sp0)[b_nvfp4 * 2 + half8_nv];
-        sf0 = e4m3_u8_to_f32(sp0[(D >> 1) + b_nvfp4]);
-      }
-      if (cid1 >= 0) {
-        const uint8_t* sp1 = comp_kv + (size_t)cid1 * slot_bytes;
-        pk1 = reinterpret_cast<const uint32_t*>(sp1)[b_nvfp4 * 2 + half8_nv];
-        sf1 = e4m3_u8_to_f32(sp1[(D >> 1) + b_nvfp4]);
-      }
-      uint32_t q0_0, q0_1, q0_2, q0_3, q1_0, q1_1, q1_2, q1_3;
-      unpack_nvfp4_8_e4m3_v2(pk0, sf0, q0_0, q0_1, q0_2, q0_3);
-      unpack_nvfp4_8_e4m3_v2(pk1, sf1, q1_0, q1_1, q1_2, q1_3);
-      u32x4* dst = reinterpret_cast<u32x4*>(&smem.u.mm.s_k_pair[kp][d_ld]);
-      dst[0] = u32x4{__builtin_amdgcn_perm(q1_0, q0_0, 0x05040100u), __builtin_amdgcn_perm(q1_0, q0_0, 0x07060302u),
-                     __builtin_amdgcn_perm(q1_1, q0_1, 0x05040100u), __builtin_amdgcn_perm(q1_1, q0_1, 0x07060302u)};
-      dst[1] = u32x4{__builtin_amdgcn_perm(q1_2, q0_2, 0x05040100u), __builtin_amdgcn_perm(q1_2, q0_2, 0x07060302u),
-                     __builtin_amdgcn_perm(q1_3, q0_3, 0x05040100u), __builtin_amdgcn_perm(q1_3, q0_3, 0x07060302u)};
     }
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
-    if (!is_win) {
-      bool any_ok = false;
-#pragma unroll
-      for (int k = 0; k < 16; ++k) if (k < cnt && smem.s_cid[k] >= 0) any_ok = true;
-      if (!any_ok) continue;
-    }
+    if (!is_w && !__any(smem.s_cid[lane16] >= 0)) continue;
 
-    // QK^T: 2x-ILP Dual-Accumulator (s_even || s_odd) overlapping ds_load behind 32-cyc v_wmma!
+    // QK^T: 2-Buffer Unrolled Pair (k0 || k1 ds_load_b128 -> lgkmcnt(2) overlap, local zero kills 8 LICM VGPRs!)
     {
-      auto load_kf = [&](int di_idx) -> bf16x16 {
-        const u32x4* kp_ptr = reinterpret_cast<const u32x4*>(&smem.u.mm.s_k_pair[k_pair_lane][d_wave + di_idx * 16]);
-        u32x4 k0 = kp_ptr[0], k1 = kp_ptr[1], k2 = kp_ptr[2], k3 = kp_ptr[3];
-        u32x4 klo, khi;
-        klo[0] = __builtin_amdgcn_perm(k0[1], k0[0], k_sel);
-        klo[1] = __builtin_amdgcn_perm(k0[3], k0[2], k_sel);
-        klo[2] = __builtin_amdgcn_perm(k1[1], k1[0], k_sel);
-        klo[3] = __builtin_amdgcn_perm(k1[3], k1[2], k_sel);
-        khi[0] = __builtin_amdgcn_perm(k2[1], k2[0], k_sel);
-        khi[1] = __builtin_amdgcn_perm(k2[3], k2[2], k_sel);
-        khi[2] = __builtin_amdgcn_perm(k3[1], k3[0], k_sel);
-        khi[3] = __builtin_amdgcn_perm(k3[3], k3[2], k_sel);
-        return __builtin_bit_cast(bf16x16, FragPack{klo, khi});
-      };
-      f32x8 s_even = f32x8{0, 0, 0, 0, 0, 0, 0, 0};
-      f32x8 s_odd  = f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+      const u32x4* kb = reinterpret_cast<const u32x4*>(&smem.u.mm.s_k_row[lane16][d_wave]);
+      f32x8 s_acc;
 #pragma unroll
-      for (int di = 0; di < 8; ++di) {
-        bf16x16 kf = load_kf(di);
-        if ((di & 1) == 0) s_even = wmma_bf16_safe_ops(q_reg[di], kf, s_even);
-        else               s_odd  = wmma_bf16_safe_ops(q_reg[di], kf, s_odd);
+      for (int e = 0; e < 8; ++e) {
+        float z;
+        asm volatile("v_mov_b32 %0, 0" : "=v"(z));
+        s_acc[e] = z;
+      }
+#pragma unroll
+      for (int di = 0; di < 8; di += 2) {
+        bf16x16 k0 = __builtin_bit_cast(bf16x16, FragPack{kb[di * 2],     kb[di * 2 + 1]});
+        bf16x16 k1 = __builtin_bit_cast(bf16x16, FragPack{kb[di * 2 + 2], kb[di * 2 + 3]});
+        s_acc = wmma_bf16_safe_ops(q_reg[di],     k0, s_acc);
+        s_acc = wmma_bf16_safe_ops(q_reg[di + 1], k1, s_acc);
       }
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        smem.u.mm.s_s[m_grp][d_grp][(e * 2 + l_half) * 16 + lane16] = s_even[e] + s_odd[e];
+        smem.u.mm.s_s[m_grp][d_grp][(e * 2 + l_half) * 16 + lane16] = s_acc[e];
       }
     }
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
-    // Full-32-Lane Dual-Head Online Softmax (lane 0..15 = head0, lane 16..31 = head1, 100% lane util!)
+    // Full-32-Lane Dual-Head Online Softmax
     {
-      const bool k_ok = is_win ? (lane16 < cnt) : (lane16 < cnt && smem.s_cid[lane16] >= 0);
+      const bool k_ok = (smem.s_cid[lane16] >= 0);
 #pragma unroll
       for (int hp = 0; hp < 2; ++hp) {
         const int sh = wave * 4 + hp * 2 + l_half;
@@ -1722,7 +1745,7 @@ void k_sparse_attn_mqa_wmma(
     }
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
-    // Rescale o_acc (early-exit when all alpha == 1.0f!)
+    // Rescale + PV: 2-Buffer Unrolled Pair (v0 || v1 ds_load_b128 -> lgkmcnt(2) overlap behind v_wmma!)
     {
       float al_v[8];
       bool need_rs = false;
@@ -1739,29 +1762,28 @@ void k_sparse_attn_mqa_wmma(
           for (int di = 0; di < 8; ++di) o_acc[di][e] *= al;
         }
       }
-    }
 
-    // PV: 8 Back-to-Back Independent WMMAs (ZERO sched_barrier(0) stalls -> ds_load overlaps v_wmma!)
-    {
+      const int v_swiz_rd = (lane16 >> 1) & 3;
       const u32x4* pp = reinterpret_cast<const u32x4*>(&smem.u.mm.s_p[mh0 + lane16][0]);
       bf16x16 pf = __builtin_bit_cast(bf16x16, FragPack{pp[0], pp[1]});
-      auto load_v = [&](int di_idx) -> FragU32 {
-        const int dc = d_wave + di_idx * 16 + lane16;
-        return FragU32{smem.u.mm.s_k_pair[0][dc], smem.u.mm.s_k_pair[1][dc],
-                       smem.u.mm.s_k_pair[2][dc], smem.u.mm.s_k_pair[3][dc],
-                       smem.u.mm.s_k_pair[4][dc], smem.u.mm.s_k_pair[5][dc],
-                       smem.u.mm.s_k_pair[6][dc], smem.u.mm.s_k_pair[7][dc]};
+      auto load_v_frag = [&](int di_idx) -> bf16x16 {
+        const int db32 = (d_grp << 2) | (di_idx >> 1);
+        const int half_c = (di_idx & 1) << 1;
+        const u32x4* vp = reinterpret_cast<const u32x4*>(&smem.u.mm.s_v_xor[db32].v[lane16][0]);
+        return __builtin_bit_cast(bf16x16, FragPack{vp[half_c ^ v_swiz_rd], vp[(half_c | 1) ^ v_swiz_rd]});
       };
 #pragma unroll
-      for (int di = 0; di < 8; ++di) {
-        FragU32 vf = load_v(di);
-        o_acc[di] = wmma_bf16_safe_ops(pf, __builtin_bit_cast(bf16x16, vf), o_acc[di]);
+      for (int di = 0; di < 8; di += 2) {
+        bf16x16 v0 = load_v_frag(di);
+        bf16x16 v1 = load_v_frag(di + 1);
+        o_acc[di]     = wmma_bf16_safe_ops(pf, v0, o_acc[di]);
+        o_acc[di + 1] = wmma_bf16_safe_ops(pf, v1, o_acc[di + 1]);
       }
     }
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
   }
 
-  // 4. Finalize + 2-Pass Dead-LDS Vectorized u32x4 NT Epilogue (8x fewer global stores!)
+  // 4. Finalize + 1-Pass Direct-Register NT O-RoPE + Block-32 AQ Epilogue (-50% LDS traffic, -2 barriers!)
   if (tid < 64) {
     float sink_v = attn_sink[h0 + tid] * kLog2E;
     float cur_m = smem.s_m[tid];
@@ -1775,8 +1797,6 @@ void k_sparse_attn_mqa_wmma(
   const size_t t_base = (size_t)t * out_stride;
   const int rope_start = D - rdim;
   const int half = rdim >> 1;
-  // Wave 39C: Clean 2-Pass Dead-LDS Epilogue — o_acc writes BF16 -> 16 waves run exact O-RoPE + Block-32 AQ -> u32x4 NT store!
-  // Cuts epilogue from 5,798 insns -> ~250 insns, ZERO scratch, <=191 VGPRs (3 WGs/WGP = +50% occupancy!)
 #pragma unroll 1
   for (int hp = 0; hp < 2; ++hp) {
     if (hp > 0) asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
@@ -1794,9 +1814,12 @@ void k_sparse_attn_mqa_wmma(
     }
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
     if (rdim > 0) {
-      // 16 waves x 2 heads = 32 heads; each wave processes 16 x 32-elem FP8 blocks (100% 32-lane util!)
+      // 1-Pass Direct-Register O-RoPE + Block-32 AQ -> staggered 8/8 LPDDR5X u32x4 NT store (Guardrail #76!)
       for (int h_loc = wave; h_loc < 32; h_loc += 16) {
-        for (int blk = 0; blk < 16; ++blk) {
+        uint16_t* dst_row = out_bf16 + t_base + (size_t)(h0 + hp * 32 + h_loc) * D;
+        const int blk_stagger = ((wave >> 1) & 3) << 2;
+        for (int b_i = 0; b_i < 16; ++b_i) {
+          const int blk = (b_i + blk_stagger) & 15;
           const int dc = blk * 32 + lane;
           uint16_t rv = smem.u.ep_u16[h_loc][dc];
           float vf = bf16_to_f32(rv);
@@ -1814,19 +1837,26 @@ void k_sparse_attn_mqa_wmma(
           uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
           float s_aq = __uint_as_float(exp_t << 23);
           float inv_aq = __uint_as_float((254u - exp_t) << 23);
-          smem.u.ep_u16[h_loc][dc] = f32_to_bf16_rne(round_e4m3_f32_ops(vf * inv_aq) * s_aq);
+          uint32_t qv = static_cast<uint32_t>(f32_to_bf16_rne(round_e4m3_f32_ops(vf * inv_aq) * s_aq));
+          uint32_t p0 = qv | (__shfl_xor(qv, 1, 32) << 16);
+          uint32_t p1 = __shfl_xor(p0, 2, 32);
+          uint32_t p2 = __shfl_xor(p0, 4, 32);
+          uint32_t p3 = __shfl_xor(p1, 4, 32);
+          if ((lane & 7) == 0) {
+            __builtin_nontemporal_store(u32x4{p0, p1, p2, p3}, reinterpret_cast<u32x4*>(dst_row + dc));
+          }
         }
       }
-      asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-    }
+    } else {
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      const int idx = tid + k * 512;
-      const int h_loc = idx >> 6; // 0..31
-      const int c8    = idx & 63; // 0..63 (x8 BF16 = 512)
-      u32x4 v = *reinterpret_cast<const u32x4*>(&smem.u.ep_u16[h_loc][c8 * 8]);
-      u32x4* dst = reinterpret_cast<u32x4*>(out_bf16 + t_base + (size_t)(h0 + hp * 32 + h_loc) * D) + c8;
-      __builtin_nontemporal_store(v, dst);
+      for (int k = 0; k < 4; ++k) {
+        const int idx = tid + k * 512;
+        const int h_loc = idx >> 6; // 0..31
+        const int c8    = idx & 63; // 0..63 (x8 BF16 = 512)
+        u32x4 v = *reinterpret_cast<const u32x4*>(&smem.u.ep_u16[h_loc][c8 * 8]);
+        u32x4* dst = reinterpret_cast<u32x4*>(out_bf16 + t_base + (size_t)(h0 + hp * 32 + h_loc) * D) + c8;
+        __builtin_nontemporal_store(v, dst);
+      }
     }
   }
 }
