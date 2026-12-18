@@ -54,10 +54,11 @@ class FullBoxKernels {
   void mxfp4_batch_dedup4_w1w3_swiglu_aq_off(const FbBuf& mid_batch, const FbBuf& x_bf16,
                                              const FbBuf& cache_buf, const FbBuf& desc_buf,
                                              size_t desc_off, int count, int N, int K, float limit,
-                                             int max_grid_y = 0, int max_t = 5);
+                                             int max_grid_y = 0, int max_t = 5, bool is_slab = false);
   void mxfp4_batch_dedup4_w2_accum_off(const FbBuf& y_acc, const FbBuf& mid_batch,
                                        const FbBuf& cache_buf, const FbBuf& desc_buf,
-                                       size_t desc_off, int T, int count, int N, int K);
+                                       size_t desc_off, int T, int count, int N, int K,
+                                       bool is_slab = false);
   // Wave 21B: Batched Prefill 16-bit-Token-Index VOPD for up to 32 tiny (nt=1..3) experts!
   void mxfp4_batch_pf3_w1w3_swiglu_aq_off(const FbBuf& mid_batch, const FbBuf& x_bf16,
                                           const FbBuf& cache_buf, const FbBuf& desc_buf,
@@ -295,6 +296,9 @@ class FullBoxKernels {
                               const FbBuf& lo4, const FbBuf& hi2, const FbBuf& sc, int T, int V, int D);
   void head_logits_4bit_multi(const FbBuf& out_logits, const FbBuf& xstats, const FbBuf& x,
                               const FbBuf& hi4, const FbBuf& sc, int T, int V, int D);
+  void head_logits_4bit_frspec_multi(const FbBuf& out_logits, const FbBuf& xstats, const FbBuf& x,
+                                     const FbBuf& hi4, const FbBuf& sc, const FbBuf& dyn_ids,
+                                     int T, int V_hot, int V_eff, int D);
   void fp4_act_quant_inplace(const FbBuf& x, int rows, int D, int block_size, bool e4m3_scale);
   void pack_nvfp4_kv(const FbBuf& dst_kv, size_t dst_off, const FbBuf& src_bf16, int lat_count, int D);
   void compressor_pool2(const FbBuf& out, size_t out_off, const FbBuf& kv0, size_t kv0_off,
@@ -343,6 +347,10 @@ class FullBoxKernels {
                                  const FbBuf& w_q4, const FbBuf& w_sc, const FbBuf& out_toks,
                                  const FbBuf& part_top2,
                                  int step, int init_tok, int V, int R);
+  void dspark_markov_q4_frspec_step(const FbBuf& mtp_logits, const FbBuf& markov_embed,
+                                    const FbBuf& w_q4, const FbBuf& w_sc, const FbBuf& out_toks,
+                                    const FbBuf& part_top2, const FbBuf& dyn_ids,
+                                    int step, int init_tok, int V_hot, int V_eff, int R);
   void dspark_pick_conf_fast(const FbBuf& out_toks, const FbBuf& out_margins, const FbBuf& out_confs,
                              const FbBuf& part_top2, const FbBuf& conf_proj,
                              const FbBuf& x_bf16, const FbBuf& markov_embed,
@@ -419,8 +427,10 @@ class FullBoxKernels {
   FbKernel k_mx_batch_dedup3_w2_;
   FbKernel k_mx_batch_dedup3_w2_k2304_8l_;
   FbKernel k_mx_batch_dedup4_w1w3_;
+  FbKernel k_mx_batch_dedup4_w1w3_slab_;
   FbKernel k_mx_batch_dedup4_w2_;
   FbKernel k_mx_batch_dedup4_w2_k2304_8l_;
+  FbKernel k_mx_batch_dedup4_w2_k2304_8l_slab_;
   FbKernel k_mx_batch_pf3_w1w3_;
   FbKernel k_mx_batch_pf3_w2_;
   FbKernel k_dspark_build_desc_;
@@ -515,6 +525,7 @@ class FullBoxKernels {
   FbKernel k_h6_screen_m_[2]; // [0]=screen, [1]=logits_only
   FbKernel k_h4_logits_m_;
   FbKernel k_h4_logits_t_[5];
+  FbKernel k_h4_logits_frspec_t_[5];
   FbKernel k_h4_screen_t1_;
   FbKernel k_h4_screen_m_;
   FbKernel k_h4_filt_m_;
@@ -560,6 +571,7 @@ class FullBoxKernels {
   FbKernel k_mhc_pre_only_;
   FbKernel k_build_mkv_q4_;
   FbKernel k_dspark_mkv_q4_add_;
+  FbKernel k_dspark_mkv_q4_frspec_;
   FbKernel k_dspark_pick_conf_fast_;
   FbKernel k_npu_pack_k128_;
   FbKernel k_npu_unpack_k128_[3]; // 0=bf16, 1=f32_set, 2=f32_accum

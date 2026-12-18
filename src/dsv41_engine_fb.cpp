@@ -48,6 +48,10 @@ void DynamicVerifyModelFB::ensure_init() {
     double p = 1.0 / (1.0 + std::exp(-logit));
     bin_tot[b] = 2.0;
     bin_hits[b] = 2.0 * p;
+    // Wave 49 (MoE-SSP-Stop): Pre-draft target-margin prior [0..8+] -> P(first draft accepted)
+    double mp = 0.42 + 0.44 * (static_cast<double>(b) / static_cast<double>(kBins - 1));
+    pre_tot[b] = 2.0;
+    pre_hits[b] = 2.0 * mp;
   }
   const double step_p[5] = {0.72, 0.55, 0.42, 0.32, 0.25};
   for (int s = 0; s < 5; ++s) {
@@ -61,6 +65,11 @@ int DynamicVerifyModelFB::conf_to_bin(float conf_logit) {
   return std::clamp(static_cast<int>((x + 4.0) * 2.0), 0, kBins - 1);
 }
 
+int DynamicVerifyModelFB::margin_to_bin(float tgt_margin) {
+  double x = std::clamp(static_cast<double>(tgt_margin), 0.0, 7.999);
+  return std::clamp(static_cast<int>(x * 2.0), 0, kBins - 1);
+}
+
 void DynamicVerifyModelFB::fit(double& a, double& s) const {
   double det = s00 * s11 - s01 * s01;
   if (det < 1e-9) { a = 0.075; s = 0.025; return; }
@@ -70,12 +79,47 @@ void DynamicVerifyModelFB::fit(double& a, double& s) const {
   s = std::clamp(s, 0.002, 0.5);
 }
 
-void DynamicVerifyModelFB::observe_verify(int T, double elapsed_s) {
+double DynamicVerifyModelFB::predict_verify_ms(int T, double p_hit, bool verbatim) const {
+  // Wave 49 (Brief #6 §2.2 / W6-L4): Silicon-calibrated Wave 4 task-94 concave U(T) unique experts/layer!
+  static constexpr double kUProse[16] = {
+      6.00,  9.55, 12.75, 15.72, 18.52, 21.20, 23.78, 26.27,
+     28.69, 31.04, 33.33, 35.56, 37.74, 39.87, 41.96, 44.00
+  };
+  static constexpr double kUVerb[16] = {
+      6.00,  8.65, 11.00, 13.15, 15.14, 17.01, 18.78, 20.47,
+     22.09, 23.65, 25.15, 26.60, 28.00, 29.36, 30.68, 31.96
+  };
+  const int ti = std::clamp(T, 1, 16) - 1;
+  const double uT = verbatim ? kUVerb[ti] : kUProse[ti];
+  const double ph = std::clamp(p_hit, 0.40, 1.0);
+  const double t1_base = std::clamp(t1_warm_ms, 38.0, 120.0);
+  // 40 layers * 17.973 MB/expert / 215 GB/s = 3.344 ms per unique expert across 40L
+  const double t_exp_dram = 3.344;
+  const double t_exp_miss = 40.0 * (1.0 - ph) * std::clamp(tau_miss_ms, 1.0, 5.0);
+  const double t_t1_miss  = 6.0 * t_exp_miss;
+  return (t1_base + t_t1_miss) + (uT - 6.0) * (t_exp_dram + t_exp_miss) + static_cast<double>(ti) * 0.45;
+}
+
+void DynamicVerifyModelFB::observe_verify(int T, double elapsed_s, double p_hit, bool verbatim) {
   s00 = s00 * decay + 1.0;
   s01 = s01 * decay + T;
   s11 = s11 * decay + (double)T * T;
   y0 = y0 * decay + elapsed_s;
   y1 = y1 * decay + (double)T * elapsed_s;
+  const double ms = elapsed_s * 1000.0;
+  if (T == 1 && p_hit >= 0.985 && ms >= 35.0 && ms <= 120.0) {
+    t1_warm_ms = 0.85 * t1_warm_ms + 0.15 * ms;
+  } else if (p_hit <= 0.96 && T >= 1) {
+    // Infer live effective per-miss NVMe latency (adapts automatically to 1x Gen4 vs 2x RAID-0 NVMe!)
+    double pred_warm = predict_verify_ms(T, 1.0, verbatim);
+    double extra_ms = ms - pred_warm;
+    double uT = (T <= 1) ? 6.0 : (6.0 + 3.0 * (T - 1));
+    double exp_misses = 40.0 * uT * (1.0 - std::clamp(p_hit, 0.4, 0.99));
+    if (extra_ms > 2.0 && exp_misses > 4.0) {
+      double est_tau = std::clamp(extra_ms / exp_misses, 1.0, 4.5);
+      tau_miss_ms = 0.88 * tau_miss_ms + 0.12 * est_tau;
+    }
+  }
 }
 
 void DynamicVerifyModelFB::observe_draft(double blocks_s, double per_tok_s) {
@@ -155,14 +199,55 @@ int DynamicVerifyModelFB::adaptive_k_cap(int cur_pos, int max_k) {
   return k_cap;
 }
 
+void DynamicVerifyModelFB::observe_pre_outcome(float tgt_margin, bool first_accepted) {
+  ensure_init();
+  int b = margin_to_bin(tgt_margin);
+  pre_tot[b] = pre_tot[b] * 0.96 + 1.0;
+  pre_hits[b] = pre_hits[b] * 0.96 + (first_accepted ? 1.0 : 0.0);
+}
+
+bool DynamicVerifyModelFB::should_run_dspark(float tgt_margin, double p_hit, int max_k) {
+  ensure_init();
+  if (max_k <= 0) return false;
+  static const bool no_pre_gate = (std::getenv("DSV41_NO_PREDRAFT_GATE") != nullptr);
+  if (no_pre_gate) return true;
+  ++pre_total_dspark_checks;
+  // Always warm up first 4 steps so calibration tables see real draft acceptance
+  if (adapt_steps < 4) return true;
+  // Periodic 1-in-16 exploration probe catches regime shifts (prose -> code) immediately!
+  if (pre_skip_cnt >= 15) {
+    pre_skip_cnt = 0;
+    return true;
+  }
+  const int b = margin_to_bin(tgt_margin);
+  const double alpha = std::clamp(pre_hits[b] / std::max(1e-6, pre_tot[b]), 0.05, 0.95);
+  const double t_ds_ms = std::clamp(t_draft_blocks_s * 1000.0, 2.5, 10.0);
+  const double rate_t1 = 1.0 / predict_verify_ms(1, p_hit, false);
+  double best_rate = 0.0;
+  double surv = 1.0, exp_tok = 1.0;
+  const int kmax = std::min(max_k, 5);
+  for (int k = 1; k <= kmax; ++k) {
+    surv *= alpha;
+    exp_tok += surv;
+    double r = exp_tok / (t_ds_ms + predict_verify_ms(k + 1, p_hit, false));
+    if (r > best_rate) best_rate = r;
+  }
+  if (best_rate > rate_t1 * 1.005) {
+    pre_skip_cnt = 0;
+    return true;
+  }
+  ++pre_skip_cnt;
+  ++pre_skipped_dspark;
+  return false;
+}
+
 int DynamicVerifyModelFB::choose_n(const std::vector<float>& confs,
-                                   const std::vector<float>& margins) {
+                                   const std::vector<float>& margins,
+                                   double p_hit) {
   ensure_init();
   int K = static_cast<int>(confs.size());
   if (K == 0) return 0;
-  double a = 0.075, s = 0.025;
-  fit(a, s);
-  double best_rate = 1.0 / (a + s);
+  double best_rate = 1.0 / predict_verify_ms(1, p_hit, false);
   int best_n = 0;
   double surv = 1.0, exp_tok = 1.0;
   for (int k = 1; k <= K; ++k) {
@@ -176,12 +261,29 @@ int DynamicVerifyModelFB::choose_n(const std::vector<float>& confs,
     pk = std::clamp(pk, 0.05, 0.99);
     surv *= pk;
     exp_tok += surv;
-    // Brief #1 §2.3: draft_dspark already ran (t_draft_blocks_s is a sunk cost!) — compare marginal verify rate!
-    double cost = a + s * (k + 1);
-    double rate = exp_tok / std::max(1e-6, cost);
+    // Wave 49 (MoE-SSP-Stop): Concave marginal verify rate (draft already ran = sunk cost!)
+    double cost_ms = predict_verify_ms(k + 1, p_hit, false);
+    double rate = exp_tok / std::max(1e-6, cost_ms);
     if (rate > best_rate) { best_rate = rate; best_n = k; }
   }
   return best_n;
+}
+
+int DynamicVerifyModelFB::choose_sam_k(int mlen, bool is_repo, int max_k, double p_hit) const {
+  if (max_k <= 0) return 0;
+  double p_tok = (mlen >= 8) ? 0.96 : ((mlen >= 6) ? 0.92 : ((mlen >= 4) ? 0.82 : 0.62));
+  if (is_repo) p_tok *= 0.94;
+  double best_rate = 1.0 / predict_verify_ms(1, p_hit, true);
+  int best_k = 0;
+  double surv = 1.0, exp_tok = 1.0;
+  const int kmax = std::min(max_k, 15);
+  for (int k = 1; k <= kmax; ++k) {
+    surv *= p_tok;
+    exp_tok += surv;
+    double rate = exp_tok / predict_verify_ms(k + 1, p_hit, true);
+    if (rate > best_rate) { best_rate = rate; best_k = k; }
+  }
+  return best_k;
 }
 
 void SuffixDrafterFB::append(int32_t tok) {
@@ -459,7 +561,7 @@ void Dsv41EngineFB::alloc_runtime_buffers() {
   b_topk_idx_   = alloc_mb((size_t)T * Config::TOP_K * 4);
   b_rank_idx_   = alloc_mb((size_t)T * 12 * 4);
   b_logits_     = alloc_g((size_t)T * Config::VOCAB_SIZE * 4);
-  b_argmax_     = alloc_mb((size_t)T * 4);
+  b_argmax_     = alloc_mb(32ULL * 4); // [0..15] = argmax IDs, [16..31] = 0.00 ms target top-1 margins!
 
   b_lrl_   = alloc_g((size_t)T * Config::N_ROUTED_EXPERTS * 4);
   b_lti_   = alloc_g((size_t)T * Config::TOP_K * 4);
@@ -473,6 +575,11 @@ void Dsv41EngineFB::alloc_runtime_buffers() {
   b_mtp_toks_     = alloc_mb((size_t)(Config::DSPARK_BLOCK_SIZE + 1) * 4);
   b_mtp_margins_  = alloc_mb((size_t)Config::DSPARK_BLOCK_SIZE * 4);
   b_mtp_confs_    = alloc_mb((size_t)Config::DSPARK_BLOCK_SIZE * 4);
+  b_frspec_dyn_ids_ = alloc_g(static_cast<size_t>(kFrspecDynCap) * sizeof(int32_t));
+  {
+    auto* dp = static_cast<int32_t*>(b_frspec_dyn_ids_.host_ptr);
+    for (int i = 0; i < kFrspecDynCap; ++i) dp[i] = -1;
+  }
   b_cur_pos_      = alloc_g(64);
   // Wave 46A: 960 KiB MALL cache directory + MTYPE_UC bailout & warm-pass replay mailboxes
   b_cache_meta_   = alloc_g((size_t)Config::TOTAL_ROUTED_EXPERTS * sizeof(DeviceExpertMeta));
@@ -851,6 +958,14 @@ void Dsv41EngineFB::init(const Options& opts) {
 
   if (!opts_.engram_meta_path.empty()) {
     engram_.init(ckpt_, opts_.engram_meta_path, opts_.engram_cache_mib);
+  }
+  {
+    const char* fv = std::getenv("DSV41_FRSPEC_V");
+    if (fv) frspec_v_hot_ = std::atoi(fv);
+    else frspec_v_hot_ = 32768; // Wave 49 (W6-L4): FrSpec-32K + 512 dyn universal optimum (0 MiB extra RAM!)
+    if (!opts_.repo_tokens_file.empty()) {
+      repo_sam_.load_binary_file(opts_.repo_tokens_file);
+    }
   }
   {
     const double slab_gib = dspark_slab_ready_ ? (dspark_slab_.total_bytes / (1024.0 * 1024.0 * 1024.0)) : 0.0;
@@ -2340,6 +2455,7 @@ bool Dsv41EngineFB::run_supergraph_t1(int start_pos, std::vector<int32_t>& out_n
         if (ch_head) {
           out_next_tokens.resize(1);
           std::memcpy(out_next_tokens.data(), b_argmax_.host_ptr, 4);
+          last_tgt_margin_ = reinterpret_cast<const float*>(static_cast<const int32_t*>(b_argmax_.host_ptr) + 16)[0];
           return true; // ALL 40 layers + LM head DONE!
         }
         continue;
@@ -2451,6 +2567,7 @@ void Dsv41EngineFB::forward_decode(const int32_t* tokens, int T, int start_pos,
       fb_.wait_gpu(h_sig);
       std::atomic_thread_fence(std::memory_order_acquire);
       std::memcpy(out_next_tokens.data(), b_argmax_.host_ptr, (size_t)active_T * 4);
+      last_tgt_margin_ = reinterpret_cast<const float*>(static_cast<const int32_t*>(b_argmax_.host_ptr) + 16)[0];
     } else if (use_stochastic) {
       kern_.mhc_pre_rmsnorm(b_x_, b_h_, 0, b_pre_, 0, weights_.final_norm(), active_T, D, Config::RMS_EPS);
       run_certified_stochastic_head(active_T, out_next_tokens);
@@ -2466,6 +2583,7 @@ void Dsv41EngineFB::forward_decode(const int32_t* tokens, int T, int start_pos,
       }
       fb_.sync_gpu();
       std::memcpy(out_next_tokens.data(), b_argmax_.host_ptr, (size_t)active_T * 4);
+      last_tgt_margin_ = reinterpret_cast<const float*>(static_cast<const int32_t*>(b_argmax_.host_ptr) + 16)[0];
     }
   }
   const double head_ms_now = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
@@ -2563,8 +2681,12 @@ void Dsv41EngineFB::draft_dspark(int32_t last_token, int main_pos, int n_max,
   for (int t = 0; t < B; ++t) pp[t * 4] = 1.0f;
 
   const int take = std::min(n_max, B);
-  const bool use_shortlist = (opts_.enable_dspark_shortlist && last_token < 65536);
-  const int V_draft = use_shortlist ? 65536 : Config::VOCAB_SIZE;
+  static const bool dspark_6bit_head = (std::getenv("DSV41_DSPARK_6BIT_HEAD") != nullptr);
+  const bool use_frspec = (opts_.enable_dspark_shortlist && !dspark_6bit_head &&
+                           frspec_v_hot_ > 0 && frspec_v_hot_ < Config::VOCAB_SIZE);
+  const bool use_shortlist = use_frspec || (opts_.enable_dspark_shortlist && last_token < 65536);
+  const int V_draft = use_frspec ? (frspec_v_hot_ + kFrspecDynCap)
+                                 : (use_shortlist ? 65536 : Config::VOCAB_SIZE);
 
   // Wave 15D: ENTIRE 3-layer DSpark + main_proj + 6-bit Head + Q4 Markov + PickConf in ONE SINGLE COMMAND BUFFER!
   // Eliminates ~65 separate queue submissions + fuses dspark_attn+rope+aq + fuses fp8_dual_swiglu_aq!
@@ -2625,9 +2747,9 @@ void Dsv41EngineFB::draft_dspark(int32_t last_token, int main_pos, int n_max,
         fb_.skip_next_barrier(); // sh_w2 writes b_ffn_acc_; dedup4_w1w3 reads b_x_aq_/b_batch_desc_ -> 100% independent!
 
         kern_.mxfp4_batch_dedup4_w1w3_swiglu_aq_off(b_mid_batch_, b_x_aq_, b_dspark_slab_, b_batch_desc_,
-                                                    256ULL * sizeof(uint64_t), -1, INTER, D, Config::SWIGLU_LIMIT, 15);
+                                                    256ULL * sizeof(uint64_t), -1, INTER, D, Config::SWIGLU_LIMIT, 15, 5, /*is_slab=*/true);
         kern_.mxfp4_batch_dedup4_w2_accum_off(b_ffn_acc_, b_mid_batch_, b_dspark_slab_, b_batch_desc_,
-                                              256ULL * sizeof(uint64_t), B, -1, D, INTER);
+                                              256ULL * sizeof(uint64_t), B, -1, D, INTER, /*is_slab=*/true);
 
         if (dl + 1 < Config::NUM_DRAFT_LAYERS) {
           const auto& nlw = ds.layers[dl + 1];
@@ -2640,18 +2762,28 @@ void Dsv41EngineFB::draft_dspark(int32_t last_token, int main_pos, int n_max,
                                          b_post_, b_comb_, b_pre_, ds.final_norm, take, D, Config::RMS_EPS);
         }
       }
-      static const bool dspark_6bit_head = (std::getenv("DSV41_DSPARK_6BIT_HEAD") != nullptr);
       if (dspark_6bit_head) {
         kern_.head_logits_6bit_multi(b_mtp_logits_, b_head_bounds_, b_x_,
                                      b_head_lo4_, b_head_hi2_, b_head_sc_, take, V_draft, D);
+      } else if (use_frspec) {
+        // Wave 49 (FrSpec-32K/16K + 512 dyn): Zero-extra-RAM dynamic prompt tail 4-bit draft head (2x-4x faster!)
+        kern_.head_logits_4bit_frspec_multi(b_mtp_logits_, b_head_bounds_, b_x_,
+                                            b_head_lo4_, b_head_sc_, b_frspec_dyn_ids_,
+                                            take, frspec_v_hot_, V_draft, D);
       } else {
         // Wave 17C: 4-bit-only DSpark draft head (reads ONLY w_hi4 + w_scale = 180 MiB vs 268 MiB -> -0.35 ms/p!)
         kern_.head_logits_4bit_multi(b_mtp_logits_, b_head_bounds_, b_x_,
                                      b_head_lo4_, b_head_sc_, take, V_draft, D);
       }
       for (int i = 0; i < take; ++i) {
-        kern_.dspark_markov_q4_add_step(b_mtp_logits_, ds.markov_embed, b_mkv_q4_, b_mkv_sc_, b_mtp_toks_,
-                                        b_head_bounds_, i, -1, V_draft, Config::DSPARK_MARKOV_RANK);
+        if (use_frspec) {
+          kern_.dspark_markov_q4_frspec_step(b_mtp_logits_, ds.markov_embed, b_mkv_q4_, b_mkv_sc_, b_mtp_toks_,
+                                             b_head_bounds_, b_frspec_dyn_ids_, i, -1,
+                                             frspec_v_hot_, V_draft, Config::DSPARK_MARKOV_RANK);
+        } else {
+          kern_.dspark_markov_q4_add_step(b_mtp_logits_, ds.markov_embed, b_mkv_q4_, b_mkv_sc_, b_mtp_toks_,
+                                          b_head_bounds_, i, -1, V_draft, Config::DSPARK_MARKOV_RANK);
+        }
         kern_.dspark_pick_conf_fast(b_mtp_toks_, b_mtp_margins_, b_mtp_confs_,
                                     b_head_bounds_, ds.conf_proj, b_sub_, ds.markov_embed,
                                     i, -1, V_draft, D, Config::DSPARK_MARKOV_RANK);
@@ -5537,12 +5669,45 @@ void Dsv41EngineFB::restore_prefix_snapshot(const PrefixLeafState& leaf) {
   }
 }
 
+void Dsv41EngineFB::update_frspec_dyn_tail(const std::vector<int32_t>& prompt_tokens) {
+  if (!b_frspec_dyn_ids_.valid() || frspec_v_hot_ <= 0 || frspec_v_hot_ >= Config::VOCAB_SIZE) return;
+  std::unordered_map<int32_t, int> freq;
+  freq.reserve(1024);
+  for (int32_t tok : prompt_tokens) {
+    if (tok >= frspec_v_hot_ && tok < Config::VOCAB_SIZE) freq[tok]++;
+  }
+  if (freq.size() < static_cast<size_t>(kFrspecDynCap) && repo_sam_.loaded()) {
+    const auto& rtoks = repo_sam_.tokens();
+    const size_t step = std::max<size_t>(1, rtoks.size() / 65536ULL);
+    for (size_t i = 0; i < rtoks.size(); i += step) {
+      int32_t tok = rtoks[i];
+      if (tok >= frspec_v_hot_ && tok < Config::VOCAB_SIZE && freq.find(tok) == freq.end()) {
+        freq[tok] = 1;
+        if (freq.size() >= static_cast<size_t>(kFrspecDynCap) * 2) break;
+      }
+    }
+  }
+  std::vector<std::pair<int, int32_t>> items;
+  items.reserve(freq.size());
+  for (const auto& kv : freq) items.push_back({kv.second, kv.first});
+  if (items.size() > static_cast<size_t>(kFrspecDynCap)) {
+    std::partial_sort(items.begin(), items.begin() + kFrspecDynCap, items.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+    items.resize(kFrspecDynCap);
+  }
+  int32_t* dst = static_cast<int32_t*>(b_frspec_dyn_ids_.host_ptr);
+  for (size_t i = 0; i < items.size(); ++i) dst[i] = items[i].second;
+  for (size_t i = items.size(); i < static_cast<size_t>(kFrspecDynCap); ++i) dst[i] = -1;
+  std::atomic_thread_fence(std::memory_order_release);
+}
+
 int32_t Dsv41EngineFB::prefill(const std::vector<int32_t>& prompt_tokens,
                                const std::vector<ImageSpanFB>* images) {
   reset_kv();
   last_prefix_hit_ = 0;
   int n = static_cast<int>(prompt_tokens.size());
   if (n == 0) return 0;
+  update_frspec_dyn_tail(prompt_tokens);
   for (int32_t tok : prompt_tokens) {
     if (prev_tok2_ >= 0 && prev_tok1_ >= 0) recycle_.record(prev_tok2_, prev_tok1_, tok);
     prev_tok2_ = prev_tok1_;
@@ -6152,11 +6317,14 @@ GenerateStatsFB Dsv41EngineFB::generate(
 
     auto step_t0 = std::chrono::steady_clock::now();
     bool used_sam = false;
+    bool used_repo_sam = false;
     bool used_dspark = false;
     bool ran_dspark = false;
     std::vector<float> step_confs;
     int sam_mlen = 0;
     std::vector<int32_t> sam_drafts;
+    const double cur_p_hit = 1.0 - static_cast<double>(std::clamp(ewma_miss_rate_, 0.0f, 0.6f));
+    const float step_tgt_margin = last_tgt_margin_;
 
     // Wave 45B-3 (Brief #5 §0.4): Zero-Overhead |DSML| TagDispatch Speculative FSM (0.00 ms draft, TVD = 0.0!)
     if (opts_.enable_deep_sam && rem > 0 && dsml_fsm_.is_active()) {
@@ -6169,18 +6337,36 @@ GenerateStatsFB Dsv41EngineFB::generate(
 
     if (!used_sam && opts_.enable_deep_sam && rem > 0) {
       sam_drafts = sam_.propose(rem, &sam_mlen);
-      // Wave 35B + 38 (P0-6 Deep-SAM-1M): Confident Deep-SAM (match_len >= 4) skips DSpark (0 ms draft!)
-      // Deep-SAM-1M covers all 1,048,576 tokens: match_len >= 6 proposes up to rem=7 tokens (T=8)!
-      if (!sam_drafts.empty() && sam_mlen >= 4) {
+      // Wave 49 (W6-L4): Dual-Tier Deep-SAM-1M U Repo-SAM with strict Guardrail #W6-L4-5 arbitration + MoE-SSP horizon!
+      int repo_mlen = 0;
+      std::vector<int32_t> repo_drafts;
+      if (repo_sam_.loaded() && sam_.len() >= 4) {
+        int32_t tail32[32];
+        int tlen = sam_.copy_tail(tail32, 32);
+        repo_drafts = repo_sam_.propose(tail32, tlen, rem, &repo_mlen);
+      }
+      // Guardrail #W6-L4-5: Hot Deep-SAM-1M ALWAYS wins when sam_mlen >= 4 && sam_mlen >= repo_mlen - 2!
+      const bool pick_repo = (!repo_drafts.empty() && repo_mlen >= 4) &&
+                             (sam_mlen < 4 || (repo_mlen >= sam_mlen + 3 && repo_mlen >= 6));
+      const bool pick_hot  = (!pick_repo && !sam_drafts.empty() && sam_mlen >= 4);
+      if (pick_hot || pick_repo) {
+        const auto& chosen = pick_repo ? repo_drafts : sam_drafts;
+        const int mlen = pick_repo ? repo_mlen : sam_mlen;
         static const int env_sam_cap = []() {
           const char* e = std::getenv("DSV41_CAP_SAM_T");
-          return e ? std::max(2, std::atoi(e)) : 8;
+          return e ? std::max(2, std::atoi(e)) : kMaxDecT;
         }();
-        int cap_sam = (sam_mlen >= 6) ? std::min(rem, env_sam_cap - 1) : std::min(rem, 4);
-        for (int i = 0; i < cap_sam && i < static_cast<int>(sam_drafts.size()); ++i) {
-          verify_in.push_back(sam_drafts[i]);
+        int ssp_k = opts_.enable_dynamic_verify
+                        ? dvm_.choose_sam_k(mlen, pick_repo, std::min(rem, env_sam_cap - 1), cur_p_hit)
+                        : ((mlen >= 6) ? std::min(rem, env_sam_cap - 1) : std::min(rem, 4));
+        if (ssp_k > 0) {
+          for (int i = 0; i < ssp_k && i < static_cast<int>(chosen.size()); ++i) {
+            verify_in.push_back(chosen[i]);
+          }
+          used_sam = true;
+          used_repo_sam = pick_repo;
+          if (pick_repo) repo_sam_hits_++;
         }
-        used_sam = true;
       }
     }
 
@@ -6188,7 +6374,9 @@ GenerateStatsFB Dsv41EngineFB::generate(
       // Fire Inter-Token Next-Pass Layer 0..2 lookahead on idle 32-core XDNA 2 NPU ONLY during cold miss bursts!
       if (should_use_npu_lookahead(3)) launch_npu_next_pass_lookahead(cur_tok);
       int base_cap = std::min({rem, Config::DSPARK_BLOCK_SIZE, std::max(1, opts_.dspark_max_k)});
-      int cap_k = opts_.enable_dynamic_verify ? dvm_.adaptive_k_cap(cur_pos_, base_cap) : base_cap;
+      // Wave 49 (MoE-SSP-Stop): 0.00 ms Pre-Draft Target-Entropy Gate BEFORE launching draft_dspark()!
+      bool pre_ok = !opts_.enable_dynamic_verify || dvm_.should_run_dspark(step_tgt_margin, cur_p_hit, base_cap);
+      int cap_k = pre_ok ? (opts_.enable_dynamic_verify ? dvm_.adaptive_k_cap(cur_pos_, base_cap) : base_cap) : 0;
       if (cap_k > 0) {
         std::vector<int32_t> dtoks;
         std::vector<float> confs, margins;
@@ -6196,7 +6384,7 @@ GenerateStatsFB Dsv41EngineFB::generate(
         // Drain NPU L0..L2 lookahead immediately so io_uring prefetches while verify_in prepares!
         if (npu_router_sig_ != 0) drain_npu_router5(npu_router_T_);
         ran_dspark = true;
-        int n_verify = opts_.enable_dynamic_verify ? dvm_.choose_n(confs, margins) : static_cast<int>(dtoks.size());
+        int n_verify = opts_.enable_dynamic_verify ? dvm_.choose_n(confs, margins, cur_p_hit) : static_cast<int>(dtoks.size());
 
         // Wave 35B Graft Regime 2: Uncertain short SAM match (match_len==3) + low-confidence DSpark arbitration!
         if (!sam_drafts.empty() && sam_mlen == 3 && !dtoks.empty() &&
@@ -6209,9 +6397,8 @@ GenerateStatsFB Dsv41EngineFB::generate(
           step_confs = std::move(confs);
           used_dspark = (n_verify > 0);
 
-          // Wave 35B Graft Regime 3 (DSpark-to-Deep-SAM Suffix Tail Grafting, 0 ms draft cost, 100% TVD=0!):
-          // If DSpark drafted a prefix (d1..dn) that lands inside a prompt/code verbatim span, graft up to 2 SAM tail tokens!
-          const int grafted_budget = std::min(2, rem - static_cast<int>(verify_in.size() - 1));
+          // Wave 35B + 49 Extended Graft Regime 3 (DSpark -> Deep-SAM-1M -> Repo-SAM Tail Grafting, 0 ms draft, TVD=0!)
+          const int grafted_budget = std::min(4, rem - static_cast<int>(verify_in.size() - 1));
           if (opts_.enable_deep_sam && used_dspark && grafted_budget > 0 && verify_in.size() >= 2) {
             int tail_mlen = 0;
             auto tail_sam = sam_.propose_with_suffix(verify_in.data() + 1,
@@ -6219,6 +6406,17 @@ GenerateStatsFB Dsv41EngineFB::generate(
                                                      grafted_budget, &tail_mlen);
             if (!tail_sam.empty() && tail_mlen >= 4) {
               for (int32_t gt : tail_sam) verify_in.push_back(gt);
+            } else if (repo_sam_.loaded()) {
+              int32_t tail32[32];
+              int n_ext = static_cast<int>(verify_in.size() - 1);
+              int n_hist = sam_.copy_tail(tail32, std::max(0, 32 - n_ext));
+              for (int i = 0; i < n_ext && n_hist < 32; ++i) tail32[n_hist++] = verify_in[1 + i];
+              int rtail_mlen = 0;
+              auto rtail = repo_sam_.propose(tail32, n_hist, grafted_budget, &rtail_mlen);
+              if (!rtail.empty() && rtail_mlen >= 4) {
+                for (int32_t gt : rtail) verify_in.push_back(gt);
+                repo_sam_hits_++;
+              }
             }
           }
         }
@@ -6257,31 +6455,33 @@ GenerateStatsFB Dsv41EngineFB::generate(
     double fv_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - fv0).count();
     int T_eff = static_cast<int>(verify_out.size());
     st.total_verify_T += static_cast<uint64_t>(T_eff);
-    dvm_.observe_verify(T_eff, fv_s);
+    dvm_.observe_verify(T_eff, fv_s, 1.0 - static_cast<double>(ewma_miss_rate_), used_sam);
     st.forward_passes++;
 
     // Wave 45B-2 (Brief #6 §0.2): Exact TVD=0 Coupled Philox-4x32 Gumbel-Max Speculative Verification!
-    // Because verify_out[i] was drawn from exact target p_i using independent Philox noise g_i,
-    // P(verify_out[i] == d_i) == p_i(d_i) and P(verify_out[i] == x | verify_out[i] != d_i) == p_i(x)/(1-p_i(d_i))
-    // IDENTICALLY (TVD = 0.000000) for ALL (temperature, top_p, top_k) AND greedy T=0!
     int accepted = 0;
     for (int i = 0; i < T_eff - 1; ++i) {
       if (verify_out[i] == verify_in[i + 1]) accepted++;
       else break;
     }
+    // Capture exact 0.00 ms top-1 margin of the final emitted token at position `accepted`!
+    if (active_sampling_.temperature <= 0.0f && head_screen_ready_ && accepted < kMaxDecT) {
+      last_tgt_margin_ = reinterpret_cast<const float*>(static_cast<const int32_t*>(b_argmax_.host_ptr) + 16)[accepted];
+    } else {
+      last_tgt_margin_ = 4.0f;
+    }
+    if (used_repo_sam) repo_sam_acc_ += static_cast<uint64_t>(accepted);
     double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - step_t0).count();
-    if (used_dspark && T_eff > 1) dvm_.observe_outcome(step_confs, T_eff - 1, accepted);
+    if (used_dspark && T_eff > 1) {
+      dvm_.observe_outcome(step_confs, T_eff - 1, accepted);
+      dvm_.observe_pre_outcome(step_tgt_margin, accepted > 0);
+    }
     dvm_.observe_step_rate(pass_start_pos, used_sam, ran_dspark, accepted, step_ms);
     st.total_accepted += static_cast<uint64_t>(accepted);
-    // Wave 45A (Brief #6 §2.2 Guardrail #75): Unconditionally seed ALL accepted+1 confirmed tokens into b_mtp_win_kv_!
-    // Fixes silent KV-hole corruption across consecutive Deep-SAM bursts and eliminates redundant main_proj+3*wkv in draft_dspark!
+    // Wave 45A + 49 (Guardrail #75): Unconditionally seed ALL accepted+1 confirmed tokens into b_mtp_win_kv_!
+    // Deleted leftover redundant copy_gpu(b_main_hiddens_) since draft_dspark no longer runs main_proj!
     if (opts_.enable_dspark && weights_.dspark().loaded) {
       seed_dspark_kv(b_main_hiddens_, accepted + 1, pass_start_pos);
-    }
-    if (accepted > 0) {
-      fb_.copy_gpu(b_main_hiddens_, 0, b_main_hiddens_,
-                   (size_t)accepted * 3 * Config::HIDDEN_SIZE * 2,
-                   (size_t)3 * Config::HIDDEN_SIZE * 2);
     }
     int n_confirm = accepted + 1;
     int rejected_total = (T_orig - 1) - accepted;

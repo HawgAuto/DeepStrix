@@ -1079,7 +1079,7 @@ __device__ __forceinline__ void mxfp4_block_dot_vopd(
   }
 }
 
-template <int MAX_NT, bool WIDE_TOK = false>
+template <int MAX_NT, bool WIDE_TOK = false, bool COH_SCALES = true>
 __device__ __forceinline__ void d_mxfp4_batch_dedup_w1w3_swiglu_aq_impl(
     uint16_t* __restrict__ mid_batch_bf16,
     const uint16_t* __restrict__ x_bf16,
@@ -1091,14 +1091,17 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w1w3_swiglu_aq_impl(
   const int lane = tid & 31;
   const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
   const int e = blockIdx.y;
-  const int eff_count = (count < 0) ? static_cast<int>(nt_load_u64(&desc[320])) : count;
+  const int eff_count = (count < 0) ? static_cast<int>(COH_SCALES ? nt_load_u64(&desc[320]) : desc[320]) : count;
   if (e >= eff_count) return;
   const int row_base = blockIdx.x * 32;
 
-  const uint64_t meta = nt_load_u64(&desc[192 + e]);
+  auto ld_desc = [&](int idx) -> uint64_t {
+    return COH_SCALES ? nt_load_u64(&desc[idx]) : desc[idx];
+  };
+  const uint64_t meta = ld_desc(192 + e);
   const uint32_t pal32 = WIDE_TOK
-      ? static_cast<uint32_t>(nt_load_u64(&desc[256 + e]) >> 32)
-      : static_cast<uint32_t>(nt_load_u64(&desc[288 + e]) & 0xffffffffu);
+      ? static_cast<uint32_t>(ld_desc(256 + e) >> 32)
+      : static_cast<uint32_t>(ld_desc(288 + e) & 0xffffffffu);
   const int nt = static_cast<int>(meta & 0xffu);
   int tids[MAX_NT];
   int mid_base = 0;
@@ -1116,10 +1119,10 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w1w3_swiglu_aq_impl(
     mid_base = static_cast<int>((meta >> 40) & 0xffu);
   }
 
-  const uint8_t* w1_code  = cache_base + nt_load_u64(&desc[0  + e]);
-  const uint8_t* w1_scale = cache_base + nt_load_u64(&desc[32 + e]);
-  const uint8_t* w3_code  = cache_base + nt_load_u64(&desc[64 + e]);
-  const uint8_t* w3_scale = cache_base + nt_load_u64(&desc[96 + e]);
+  const uint8_t* w1_code  = cache_base + ld_desc(0  + e);
+  const uint8_t* w1_scale = cache_base + ld_desc(32 + e);
+  const uint8_t* w3_code  = cache_base + ld_desc(64 + e);
+  const uint8_t* w3_scale = cache_base + ld_desc(96 + e);
 
   const int nblk = K >> 5;
   const int s_stride = pal32 ? (nblk >> 2) : nblk;
@@ -1149,13 +1152,20 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w1w3_swiglu_aq_impl(
 #pragma unroll
     for (int i = 0; i < MAX_NT; ++i) { acc_g[i] = 0.0f; acc_u[i] = 0.0f; }
     const bool s_al8 = ((s_stride & 7) == 0);
+    auto ld_sc_chunk = [&](const uint8_t* sr, int ch) -> uint8_t {
+      if constexpr (COH_SCALES) {
+        return read_scale_e8m0_chunk(sr, ch, lane, pal32, s_al8);
+      } else {
+        return read_scale_e8m0(sr, (ch << 5) + lane, pal32);
+      }
+    };
     if (full_chunks > 0) {
       int cur_c = 0; // Wave 32C: phase=0 fixes 4->2 LPDDR5X channel collapse on K=5120 W1/W3!
       int blk = lane;
       u32x4 wc1 = nt_load_b128(w1r + (size_t)blk * 16);
       u32x4 wc3 = nt_load_b128(w3r + (size_t)blk * 16);
-      uint8_t sb1 = read_scale_e8m0_chunk(s1r, cur_c, lane, pal32, s_al8);
-      uint8_t sb3 = read_scale_e8m0_chunk(s3r, cur_c, lane, pal32, s_al8);
+      uint8_t sb1 = ld_sc_chunk(s1r, cur_c);
+      uint8_t sb3 = ld_sc_chunk(s3r, cur_c);
 #pragma unroll 1
       for (int c = 0; c < full_chunks - 1; ++c) {
         cur_c++;
@@ -1163,8 +1173,8 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w1w3_swiglu_aq_impl(
         int nblk_i = (cur_c << 5) + lane;
         u32x4 wc1_n = nt_load_b128(w1r + (size_t)nblk_i * 16);
         u32x4 wc3_n = nt_load_b128(w3r + (size_t)nblk_i * 16);
-        uint8_t sb1_n = read_scale_e8m0_chunk(s1r, cur_c, lane, pal32, s_al8);
-        uint8_t sb3_n = read_scale_e8m0_chunk(s3r, cur_c, lane, pal32, s_al8);
+        uint8_t sb1_n = ld_sc_chunk(s1r, cur_c);
+        uint8_t sb3_n = ld_sc_chunk(s3r, cur_c);
         mxfp4_dual_block_dot_vopd<MAX_NT>(acc_g, acc_u, wc1, sb1, wc3, sb3, x4, k_u32x4, blk, nt, tids);
         wc1 = wc1_n; sb1 = sb1_n;
         wc3 = wc3_n; sb3 = sb3_n;
@@ -1175,9 +1185,9 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w1w3_swiglu_aq_impl(
     if ((nblk & 31) != 0 && has_tail) {
       int blk = tail_start + lane;
       u32x4 wc1 = nt_load_b128(w1r + (size_t)blk * 16);
-      uint8_t sb1 = read_scale_e8m0_coh(s1r, blk, pal32);
+      uint8_t sb1 = COH_SCALES ? read_scale_e8m0_coh(s1r, blk, pal32) : read_scale_e8m0(s1r, blk, pal32);
       u32x4 wc3 = nt_load_b128(w3r + (size_t)blk * 16);
-      uint8_t sb3 = read_scale_e8m0_coh(s3r, blk, pal32);
+      uint8_t sb3 = COH_SCALES ? read_scale_e8m0_coh(s3r, blk, pal32) : read_scale_e8m0(s3r, blk, pal32);
       mxfp4_dual_block_dot_vopd<MAX_NT>(acc_g, acc_u, wc1, sb1, wc3, sb3, x4, k_u32x4, blk, nt, tids);
     }
 #pragma unroll
@@ -1229,7 +1239,18 @@ void k_mxfp4_batch_dedup4_w1w3_swiglu_aq_off(
     const uint8_t* __restrict__ cache_base,
     const uint64_t* __restrict__ desc,
     int count, int N, int K, float lim) {
-  d_mxfp4_batch_dedup_w1w3_swiglu_aq_impl<5, false>(mid_batch_bf16, x_bf16, cache_base, desc, count, N, K, lim);
+  d_mxfp4_batch_dedup_w1w3_swiglu_aq_impl<5, false, true>(mid_batch_bf16, x_bf16, cache_base, desc, count, N, K, lim);
+}
+
+// Wave 49 (W6-L4): Immutable-slab fast path for DSpark (cached scales + cached desc, 0 SYSTEM atomics!)
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_mxfp4_batch_dedup4_w1w3_swiglu_aq_slab(
+    uint16_t* __restrict__ mid_batch_bf16,
+    const uint16_t* __restrict__ x_bf16,
+    const uint8_t* __restrict__ cache_base,
+    const uint64_t* __restrict__ desc,
+    int count, int N, int K, float lim) {
+  d_mxfp4_batch_dedup_w1w3_swiglu_aq_impl<5, false, false>(mid_batch_bf16, x_bf16, cache_base, desc, count, N, K, lim);
 }
 
 // Wave 21B: Batched Prefill 16-bit-Token-Index VOPD W1+W3+SwiGLU+AQ for up to 32 tiny (nt=1..3) experts!
@@ -1461,14 +1482,21 @@ void k_mxfp4_batch_dedup4_w2_accum_off(
 // Wave 29C: Zero-Tail 8-Lane/Row K=2304 Dedup Multi-Token W2 (for ALL K=1/2/3 spec passes + ALL 3 DSpark layers!)
 // - 8 lanes/row x 9 exact chunks = 72 blocks (0% tail waste vs 75% idle tail in 32-lane kernel!)
 // - 32 rows/WG -> 160 WGs = EXACT 4.00 WGs/CU, aligned uint16_t 2-bit scales, cyclic (row+e)%9 stagger, 3-op DPP!
-template <int MAX_T, int MAX_NT>
+template <int MAX_T, int MAX_NT, bool COH_SCALES = true>
 __device__ __forceinline__ void d_mxfp4_batch_dedup_w2_k2304_8l_impl(
     float* __restrict__ y_acc_f32,
     const uint16_t* __restrict__ mid_batch_bf16,
     const uint8_t* __restrict__ cache_base,
     const uint64_t* __restrict__ desc,
     int T, int count, int N) {
+  // Wave 49 (W6-L4): Hoist desc[128..320] into 1,544 B LDS once per WG (kills 24 global_load glc/expert/thread!)
+  __shared__ uint64_t s_desc[193];
   const int tid = threadIdx.x;
+  if (tid < 193) {
+    s_desc[tid] = COH_SCALES ? nt_load_u64(&desc[128 + tid]) : desc[128 + tid];
+  }
+  __syncthreads();
+
   const int sub_lane = tid & 7; // 0..7
   const int row = blockIdx.x * 32 + (tid >> 3);
   if (row >= N) return;
@@ -1477,7 +1505,7 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w2_k2304_8l_impl(
   constexpr int k_half = K >> 1;  // 1152
   constexpr int k_u32x4 = K >> 3; // 288
 
-  const int eff_count = (count < 0) ? static_cast<int>(nt_load_u64(&desc[320])) : count;
+  const int eff_count = (count < 0) ? static_cast<int>(s_desc[192]) : count;
   float y_tok[MAX_T];
 #pragma unroll
   for (int t = 0; t < MAX_T; ++t) y_tok[t] = 0.0f;
@@ -1485,8 +1513,8 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w2_k2304_8l_impl(
 
 #pragma unroll 1
   for (int e = 0; e < eff_count; ++e) {
-    const uint64_t meta = nt_load_u64(&desc[192 + e]);
-    const uint64_t pal_rw4 = nt_load_u64(&desc[288 + e]);
+    const uint64_t meta    = s_desc[64  + e]; // desc[192 + e]
+    const uint64_t pal_rw4 = s_desc[160 + e]; // desc[288 + e]
     const uint32_t pal32 = static_cast<uint32_t>(pal_rw4 & 0xffffffffu);
     const int s_stride = pal32 ? 18 : 72;
     const int nt = static_cast<int>(meta & 0xffu);
@@ -1497,8 +1525,8 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w2_k2304_8l_impl(
     if constexpr (MAX_NT > 3) tids[3] = static_cast<int>((meta >> 32) & 0xffu);
     if constexpr (MAX_NT > 4) tids[4] = static_cast<int>((meta >> 48) & 0xffu);
     const int mid_base = static_cast<int>((meta >> 40) & 0xffu);
-    const uint64_t rw01 = nt_load_u64(&desc[224 + e]);
-    const uint64_t rw23 = nt_load_u64(&desc[256 + e]);
+    const uint64_t rw01 = s_desc[96  + e]; // desc[224 + e]
+    const uint64_t rw23 = s_desc[128 + e]; // desc[256 + e]
     float rws[MAX_NT];
     rws[0] = __uint_as_float(static_cast<uint32_t>(rw01 & 0xffffffffu));
     if constexpr (MAX_NT > 1) rws[1] = __uint_as_float(static_cast<uint32_t>(rw01 >> 32));
@@ -1509,13 +1537,16 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w2_k2304_8l_impl(
 #pragma unroll
     for (int i = 0; i < MAX_NT; ++i) mids[i] = i;
 
-    const uint8_t* wr = cache_base + nt_load_u64(&desc[128 + e]) + (size_t)row * k_half;
-    const uint8_t* sr = cache_base + nt_load_u64(&desc[160 + e]) + (size_t)row * s_stride;
+    const uint8_t* wr = cache_base + s_desc[0  + e] + (size_t)row * k_half;  // desc[128 + e]
+    const uint8_t* sr = cache_base + s_desc[32 + e] + (size_t)row * s_stride; // desc[160 + e]
     const u32x4* x4 = reinterpret_cast<const u32x4*>(mid_batch_bf16 + (size_t)mid_base * K);
 
     auto load_sc8 = [&](int ch) -> uint8_t {
-      if (pal32 == 0u) return coh_load_u8(sr + (ch << 3) + sub_lane);
-      uint16_t s16 = coh_load_u16(reinterpret_cast<const uint16_t*>(sr + (ch << 1)));
+      if (pal32 == 0u) {
+        return COH_SCALES ? coh_load_u8(sr + (ch << 3) + sub_lane) : sr[(ch << 3) + sub_lane];
+      }
+      const uint16_t* sp16 = reinterpret_cast<const uint16_t*>(sr + (ch << 1));
+      uint16_t s16 = COH_SCALES ? coh_load_u16(sp16) : *sp16;
       uint32_t code2 = (static_cast<uint32_t>(s16) >> (sub_lane << 1)) & 3u;
       return static_cast<uint8_t>(__builtin_amdgcn_perm(0u, pal32, code2));
     };
@@ -1580,7 +1611,18 @@ void k_mxfp4_batch_dedup4_w2_k2304_8l_off(
     const uint8_t* __restrict__ cache_base,
     const uint64_t* __restrict__ desc,
     int T, int count, int N) {
-  d_mxfp4_batch_dedup_w2_k2304_8l_impl<8, 5>(y_acc_f32, mid_batch_bf16, cache_base, desc, T, count, N);
+  d_mxfp4_batch_dedup_w2_k2304_8l_impl<8, 5, true>(y_acc_f32, mid_batch_bf16, cache_base, desc, T, count, N);
+}
+
+// Wave 49 (W6-L4): Immutable-slab fast path for DSpark (LDS-hoisted desc + cached scales!)
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_mxfp4_batch_dedup4_w2_k2304_8l_slab(
+    float* __restrict__ y_acc_f32,
+    const uint16_t* __restrict__ mid_batch_bf16,
+    const uint8_t* __restrict__ cache_base,
+    const uint64_t* __restrict__ desc,
+    int T, int count, int N) {
+  d_mxfp4_batch_dedup_w2_k2304_8l_impl<8, 5, false>(y_acc_f32, mid_batch_bf16, cache_base, desc, T, count, N);
 }
 
 // Zero-Sync GPU-Direct DSpark Dedup-5 Descriptor Builder (<1 us, 768 B LDS, 0 scratch!)

@@ -2563,6 +2563,109 @@ void k_head_logits_4bit_multi(
   }
 }
 
+// Wave 49 (FrSpec-32K/16K + 512 dyn): Zero-extra-RAM dynamic prompt tail 4-bit draft head!
+template <int NT>
+__device__ __forceinline__ void d_head_logits_4bit_frspec_impl(
+    float* __restrict__ out_logits,
+    const uint16_t* __restrict__ x_bf16,
+    const float* __restrict__ x_stats,
+    const uint8_t* __restrict__ w_hi4,
+    const uint16_t* __restrict__ w_scale_bf16,
+    const int32_t* __restrict__ dyn_ids,
+    int V_hot, int V_eff, int D) {
+  __shared__ float s_xsum[NT][160];
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
+  const int nblk = D >> 5;
+  for (int idx = tid; idx < NT * nblk; idx += 256) {
+    int t = idx / nblk;
+    int b = idx - t * nblk;
+    s_xsum[t][b] = 135.625f * x_stats[(size_t)t * 256 + 1 + b];
+  }
+  __syncthreads();
+
+  const int row = blockIdx.x * 8 + wave;
+  if (row >= V_eff) return;
+  const int src_row = (row < V_hot) ? row : dyn_ids[row - V_hot];
+  if (src_row < 0) {
+    if (lane == 0) {
+#pragma unroll
+      for (int t = 0; t < NT; ++t) out_logits[(size_t)t * V_eff + row] = -1e30f;
+    }
+    return;
+  }
+
+  const uint8_t* hi4_r = w_hi4 + (size_t)src_row * (D >> 1);
+  const uint16_t* sc_r = w_scale_bf16 + (size_t)src_row * nblk;
+  const int full_chunks = nblk >> 5;
+  float acc[NT];
+#pragma unroll
+  for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+
+  int cur_c = 0;
+  int blk = lane;
+  u32x4 hi4_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(hi4_r + (size_t)blk * 16));
+  float sf4 = 4.0f * bf16_to_f32(__builtin_nontemporal_load(sc_r + blk));
+
+#pragma unroll 1
+  for (int c = 0; c < full_chunks; ++c) {
+    int next_c = cur_c + 1;
+    if (next_c >= full_chunks) next_c = 0;
+    int nblk_i = (next_c << 5) + lane;
+    u32x4 hi4_n = hi4_v;
+    float sf4_n = sf4;
+    if (c + 1 < full_chunks) {
+      hi4_n = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(hi4_r + (size_t)nblk_i * 16));
+      sf4_n = 4.0f * bf16_to_f32(__builtin_nontemporal_load(sc_r + nblk_i));
+    }
+    uint32_t p[16];
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      unpack_hi4_8_perm(hi4_v[g], p[g * 4 + 0], p[g * 4 + 1], p[g * 4 + 2], p[g * 4 + 3]);
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      const u32x4* xp = reinterpret_cast<const u32x4*>(x_bf16 + (size_t)t * D) + (size_t)blk * 4;
+      float b0 = 0.0f, b1 = 0.0f;
+#pragma unroll
+      for (int g = 0; g < 4; ++g) {
+        u32x4 xv = xp[g];
+        b0 = dot2_bf16(p[g * 4 + 0], xv[0], b0);
+        b1 = dot2_bf16(p[g * 4 + 1], xv[1], b1);
+        b0 = dot2_bf16(p[g * 4 + 2], xv[2], b0);
+        b1 = dot2_bf16(p[g * 4 + 3], xv[3], b1);
+      }
+      acc[t] = fmaf((b0 + b1) - s_xsum[t][blk], sf4, acc[t]);
+    }
+    cur_c = next_c;
+    blk = nblk_i;
+    hi4_v = hi4_n;
+    sf4 = sf4_n;
+  }
+#pragma unroll
+  for (int t = 0; t < NT; ++t) {
+    float est = wave32_sum_dpp(acc[t]);
+    if (lane == 0) out_logits[(size_t)t * V_eff + row] = est;
+  }
+}
+
+#define DEF_HEAD_LOGITS_4BIT_FRSPEC(NT_VAL) \
+extern "C" __global__ __launch_bounds__(256, 4) \
+void k_head_logits_4bit_frspec_t##NT_VAL( \
+    float* __restrict__ out_logits, const uint16_t* __restrict__ x_bf16, \
+    const float* __restrict__ x_stats, const uint8_t* __restrict__ w_hi4, \
+    const uint16_t* __restrict__ w_scale_bf16, const int32_t* __restrict__ dyn_ids, \
+    int V_hot, int V_eff, int D) { \
+  d_head_logits_4bit_frspec_impl<NT_VAL>(out_logits, x_bf16, x_stats, w_hi4, w_scale_bf16, dyn_ids, V_hot, V_eff, D); \
+}
+DEF_HEAD_LOGITS_4BIT_FRSPEC(1)
+DEF_HEAD_LOGITS_4BIT_FRSPEC(2)
+DEF_HEAD_LOGITS_4BIT_FRSPEC(3)
+DEF_HEAD_LOGITS_4BIT_FRSPEC(4)
+DEF_HEAD_LOGITS_4BIT_FRSPEC(5)
+#undef DEF_HEAD_LOGITS_4BIT_FRSPEC
+
 // Wave 18E: Specialized T=1 VOPD 4-Bit Certified Head Screen (640 B LDS, 16 W/SIMD, ZERO p[16], VOPD dual_dot2_4!)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_head_screen_4bit_t1(
@@ -3054,15 +3157,25 @@ void k_head_verify_exact_finish(
   const int lane = threadIdx.x; // 0..31
   if (t >= T) return;
   float v = part_val[(size_t)t * 32 + lane];
+  float v2 = -1e30f;
   int32_t r = part_idx[(size_t)t * 32 + lane];
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) {
     float ov = __shfl_xor(v, o, 32);
+    float ov2 = __shfl_xor(v2, o, 32);
     int32_t orow = __shfl_xor(r, o, 32);
-    if (ov > v || (ov == v && orow < r)) { v = ov; r = orow; }
+    if (ov > v || (ov == v && orow < r)) {
+      v2 = fmaxf(v, ov2);
+      v = ov;
+      r = orow;
+    } else {
+      v2 = fmaxf(v2, ov);
+    }
   }
   if (lane == 0) {
     out_id[t] = r;
+    // Wave 49 (MoE-SSP-Stop): 0.00 ms top-1 vs top-2 target margin at out_id[16 + t]!
+    reinterpret_cast<float*>(out_id + 16)[t] = (v2 > -1e20f) ? (v - v2) : 10.0f;
     asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
   }
 }
@@ -5354,6 +5467,96 @@ void k_dspark_markov_q4_add_step(
     float v1 = s_row_l[tid];
     float v2 = -1e30f;
     int32_t i1 = blockIdx.x * 32 + tid;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      float ov1 = __shfl_xor(v1, o, 32);
+      float ov2 = __shfl_xor(v2, o, 32);
+      int32_t oi1 = __shfl_xor(i1, o, 32);
+      if (ov1 > v1 || (ov1 == v1 && oi1 < i1)) {
+        v2 = fmaxf(v1, ov2);
+        v1 = ov1;
+        i1 = oi1;
+      } else {
+        v2 = fmaxf(v2, ov1);
+      }
+    }
+    if (tid == 0) {
+      part_top2[(size_t)blockIdx.x * 3 + 0] = v1;
+      part_top2[(size_t)blockIdx.x * 3 + 1] = v2;
+      part_top2[(size_t)blockIdx.x * 3 + 2] = __int_as_float(i1);
+    }
+  }
+}
+
+// Wave 49 (FrSpec-32K/16K + 512 dyn): Q4 Markov step with zero-copy dynamic prompt tail!
+// Emits TRUE vocab ID src_row directly into part_top2 so k_dspark_pick_conf_fast needs ZERO changes!
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_dspark_markov_q4_frspec_step(
+    float* __restrict__ mtp_logits,
+    const uint16_t* __restrict__ markov_embed,
+    const uint8_t* __restrict__ w_q4,
+    const uint16_t* __restrict__ w_sc,
+    const int32_t* __restrict__ out_toks,
+    float* __restrict__ part_top2,
+    const int32_t* __restrict__ dyn_ids,
+    int step, int init_tok, int V_hot, int V_eff, int R) {
+  __shared__ uint32_t s_emb[128];
+  __shared__ float s_xsum[8];
+  __shared__ float s_row_l[32];
+  __shared__ int32_t s_row_id[32];
+  const int tid = threadIdx.x;
+  const int prev_tok = (step == 0) ? ((init_tok < 0) ? out_toks[5] : init_tok) : out_toks[step - 1];
+  const uint32_t* ep = reinterpret_cast<const uint32_t*>(markov_embed + (size_t)prev_tok * R);
+  if (tid < 128) s_emb[tid] = ep[tid];
+  __syncthreads();
+  if (tid < 8) {
+    float xs = 0.0f;
+    const uint32_t* bp = s_emb + tid * 16;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      uint32_t w = bp[i];
+      xs += bf16_to_f32(static_cast<uint16_t>(w & 0xffffu)) + bf16_to_f32(static_cast<uint16_t>(w >> 16));
+    }
+    s_xsum[tid] = 136.0f * xs;
+  }
+  __syncthreads();
+
+  const int local_r = tid >> 3;
+  const int row = blockIdx.x * 32 + local_r;
+  const int blk = tid & 7;
+  int32_t src_row = (row < V_hot) ? row : ((row < V_eff) ? dyn_ids[row - V_hot] : -1);
+  if (row < V_eff && src_row >= 0) {
+    const u32x4* wp4 = reinterpret_cast<const u32x4*>(w_q4 + (size_t)src_row * (R >> 1));
+    u32x4 qw = wp4[blk];
+    float sf = bf16_to_f32(w_sc[(size_t)src_row * 8 + blk]);
+    const uint32_t* xp = s_emb + blk * 16;
+    float d0 = 0.0f, d1 = 0.0f;
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      uint32_t p0, p1, p2, p3;
+      unpack_hi4_8_perm(qw[g], p0, p1, p2, p3);
+      d0 = dot2_bf16(p0, xp[g * 4 + 0], d0);
+      d1 = dot2_bf16(p1, xp[g * 4 + 1], d1);
+      d0 = dot2_bf16(p2, xp[g * 4 + 2], d0);
+      d1 = dot2_bf16(p3, xp[g * 4 + 3], d1);
+    }
+    float bval = ((d0 + d1) - s_xsum[blk]) * sf;
+    asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:1 row_mask:0xf bank_mask:0xf fi:1" : "+v"(bval));
+    asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:2 row_mask:0xf bank_mask:0xf fi:1" : "+v"(bval));
+    asm volatile("v_add_f32_dpp %0, %0, %0 row_xmask:4 row_mask:0xf bank_mask:0xf fi:1" : "+v"(bval));
+    if (blk == 0) {
+      s_row_l[local_r] = mtp_logits[(size_t)step * V_eff + row] + bval;
+      s_row_id[local_r] = src_row;
+    }
+  } else if (blk == 0) {
+    s_row_l[local_r] = -1e30f;
+    s_row_id[local_r] = 0;
+  }
+  __syncthreads();
+  if (tid < 32) {
+    float v1 = s_row_l[tid];
+    float v2 = -1e30f;
+    int32_t i1 = s_row_id[tid];
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
       float ov1 = __shfl_xor(v1, o, 32);

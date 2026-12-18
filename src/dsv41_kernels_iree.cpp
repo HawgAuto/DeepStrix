@@ -52,8 +52,10 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
   k_mx_batch_dedup3_w2_    = fb.get_kernel(ex_mx, "k_mxfp4_batch_dedup3_w2_accum_off");
   k_mx_batch_dedup3_w2_k2304_8l_ = fb.get_kernel(ex_mx, "k_mxfp4_batch_dedup3_w2_k2304_8l_off");
   k_mx_batch_dedup4_w1w3_  = fb.get_kernel(ex_mx, "k_mxfp4_batch_dedup4_w1w3_swiglu_aq_off");
+  k_mx_batch_dedup4_w1w3_slab_ = fb.get_kernel(ex_mx, "k_mxfp4_batch_dedup4_w1w3_swiglu_aq_slab");
   k_mx_batch_dedup4_w2_    = fb.get_kernel(ex_mx, "k_mxfp4_batch_dedup4_w2_accum_off");
   k_mx_batch_dedup4_w2_k2304_8l_ = fb.get_kernel(ex_mx, "k_mxfp4_batch_dedup4_w2_k2304_8l_off");
+  k_mx_batch_dedup4_w2_k2304_8l_slab_ = fb.get_kernel(ex_mx, "k_mxfp4_batch_dedup4_w2_k2304_8l_slab");
   k_mx_batch_pf3_w1w3_     = fb.get_kernel(ex_mx, "k_mxfp4_batch_pf3_w1w3_swiglu_aq_off");
   k_mx_batch_pf3_w2_       = fb.get_kernel(ex_mx, "k_mxfp4_batch_pf3_w2_accum_off");
   k_dspark_build_desc_     = fb.get_kernel(ex_mx, "k_dspark_build_dedup4_desc");
@@ -216,6 +218,8 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
   for (int t = 1; t <= 5; ++t) {
     std::snprintf(sym, sizeof(sym), "k_head_logits_4bit_t%d", t);
     k_h4_logits_t_[t - 1] = fb.get_kernel(ex_ops, sym);
+    std::snprintf(sym, sizeof(sym), "k_head_logits_4bit_frspec_t%d", t);
+    k_h4_logits_frspec_t_[t - 1] = fb.get_kernel(ex_ops, sym);
   }
   k_h4_screen_t1_    = fb.get_kernel(ex_ops, "k_head_screen_4bit_t1");
   k_h4_screen_m_     = fb.get_kernel(ex_ops, "k_head_screen_4bit_multi");
@@ -267,6 +271,7 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
   k_mhc_pre_only_      = fb.get_kernel(ex_ops, "k_mhc_pre_only");
   k_build_mkv_q4_      = fb.get_kernel(ex_ops, "k_build_markov_q4");
   k_dspark_mkv_q4_add_ = fb.get_kernel(ex_ops, "k_dspark_markov_q4_add_step");
+  k_dspark_mkv_q4_frspec_ = fb.get_kernel(ex_ops, "k_dspark_markov_q4_frspec_step");
   k_dspark_pick_conf_fast_ = fb.get_kernel(ex_ops, "k_dspark_pick_conf_fast");
   k_npu_pack_k128_   = fb.get_kernel(ex_ops, "_ZN5dsv4112_GLOBAL__N_117k_npu_pack_x_k128EPaPfPKtiiii");
   k_npu_unpack_k128_[0] = fb.get_kernel(ex_ops, "_ZN5dsv4112_GLOBAL__N_119k_npu_unpack_y_k128ILb1ELb0EEEvPvPKsPKfS6_iiif");
@@ -375,7 +380,7 @@ void FullBoxKernels::mxfp4_batch_w2_accum_multi_off(const FbBuf& y_acc, const Fb
 void FullBoxKernels::mxfp4_batch_dedup4_w1w3_swiglu_aq_off(const FbBuf& mid_batch, const FbBuf& x_bf16,
                                                            const FbBuf& cache_buf, const FbBuf& desc_buf,
                                                            size_t desc_off, int count, int N, int K, float limit,
-                                                           int max_grid_y, int max_t) {
+                                                           int max_grid_y, int max_t, bool is_slab) {
   iree_hal_buffer_ref_t refs[4] = {
       mid_batch.ref(), x_bf16.ref(), cache_buf.ref(), desc_buf.ref(desc_off),
   };
@@ -383,21 +388,24 @@ void FullBoxKernels::mxfp4_batch_dedup4_w1w3_swiglu_aq_off(const FbBuf& mid_batc
   struct { int32_t count, N, K; float lim; } c{count, N, K, limit};
   #pragma pack(pop)
   int gy = (count < 0) ? (max_grid_y > 0 ? max_grid_y : 15) : count;
-  const auto& kern = (max_t <= 3) ? k_mx_batch_dedup3_w1w3_ : k_mx_batch_dedup4_w1w3_;
+  const auto& kern = is_slab ? k_mx_batch_dedup4_w1w3_slab_
+                             : ((max_t <= 3) ? k_mx_batch_dedup3_w1w3_ : k_mx_batch_dedup4_w1w3_);
   fb_->dispatch_gpu(kern, (N + 31) / 32, gy, 1, 256, 1, 1, refs, 4, &c, sizeof(c));
 }
 
 void FullBoxKernels::mxfp4_batch_dedup4_w2_accum_off(const FbBuf& y_acc, const FbBuf& mid_batch,
                                                      const FbBuf& cache_buf, const FbBuf& desc_buf,
-                                                     size_t desc_off, int T, int count, int N, int K) {
+                                                     size_t desc_off, int T, int count, int N, int K,
+                                                     bool is_slab) {
   static const bool no_w2_8l = (std::getenv("DSV41_NO_W2_8L") != nullptr);
   iree_hal_buffer_ref_t refs[4] = {
       y_acc.ref(), mid_batch.ref(), cache_buf.ref(), desc_buf.ref(desc_off),
   };
   if (K == 2304 && !no_w2_8l) {
-    // Wave 29C: Zero-tail 8-lane/row K=2304 Dedup W2 (9 exact full chunks, 160 WGs = 4.00 WGs/CU!)
+    // Wave 29C + Wave 49: Zero-tail 8-lane/row K=2304 Dedup W2 (immutable slab uses LDS-hoisted desc + cached scales!)
     int32_t c[3] = {T, count, N};
-    const auto& kern = (T <= 3) ? k_mx_batch_dedup3_w2_k2304_8l_ : k_mx_batch_dedup4_w2_k2304_8l_;
+    const auto& kern = is_slab ? k_mx_batch_dedup4_w2_k2304_8l_slab_
+                               : ((T <= 3) ? k_mx_batch_dedup3_w2_k2304_8l_ : k_mx_batch_dedup4_w2_k2304_8l_);
     fb_->dispatch_gpu(kern, (N + 31) / 32, 1, 1, 256, 1, 1, refs, 4, c, sizeof(c));
     return;
   }
@@ -1810,6 +1818,25 @@ void FullBoxKernels::head_logits_4bit_multi(const FbBuf& out_logits, const FbBuf
   }
 }
 
+void FullBoxKernels::head_logits_4bit_frspec_multi(const FbBuf& out_logits, const FbBuf& xstats, const FbBuf& x,
+                                                   const FbBuf& hi4, const FbBuf& sc, const FbBuf& dyn_ids,
+                                                   int T, int V_hot, int V_eff, int D) {
+  const int n_blks = (V_eff + 7) / 8;
+  {
+    iree_hal_buffer_ref_t refs[2] = { xstats.ref(0), x.ref() };
+    int32_t c[2] = {T, D};
+    fb_->dispatch_gpu(k_h6_prep_m_, T, 1, 1, 256, 1, 1, refs, 2, c, sizeof(c));
+  }
+  {
+    iree_hal_buffer_ref_t refs[6] = {
+        out_logits.ref(), x.ref(), xstats.ref(0), hi4.ref(), sc.ref(), dyn_ids.ref(),
+    };
+    int32_t c[3] = {V_hot, V_eff, D};
+    int tidx = (T < 1) ? 0 : ((T > 5) ? 4 : (T - 1));
+    fb_->dispatch_gpu(k_h4_logits_frspec_t_[tidx], n_blks, 1, 1, 256, 1, 1, refs, 6, c, sizeof(c));
+  }
+}
+
 void FullBoxKernels::head_logits_6bit_multi(const FbBuf& out_logits, const FbBuf& xstats, const FbBuf& x,
                                             const FbBuf& lo4, const FbBuf& hi2, const FbBuf& sc, int T, int V, int D) {
   const int n_blks = (V + 7) / 8;
@@ -2153,6 +2180,17 @@ void FullBoxKernels::dspark_markov_q4_add_step(const FbBuf& mtp_logits, const Fb
   };
   int32_t c[4] = {step, init_tok, V, R};
   fb_->dispatch_gpu(k_dspark_mkv_q4_add_, (V + 31) / 32, 1, 1, 256, 1, 1, refs, 6, c, sizeof(c));
+}
+
+void FullBoxKernels::dspark_markov_q4_frspec_step(const FbBuf& mtp_logits, const FbBuf& markov_embed,
+                                                  const FbBuf& w_q4, const FbBuf& w_sc, const FbBuf& out_toks,
+                                                  const FbBuf& part_top2, const FbBuf& dyn_ids,
+                                                  int step, int init_tok, int V_hot, int V_eff, int R) {
+  iree_hal_buffer_ref_t refs[7] = {
+      mtp_logits.ref(), markov_embed.ref(), w_q4.ref(), w_sc.ref(), out_toks.ref(), part_top2.ref(), dyn_ids.ref(),
+  };
+  int32_t c[5] = {step, init_tok, V_hot, V_eff, R};
+  fb_->dispatch_gpu(k_dspark_mkv_q4_frspec_, (V_eff + 31) / 32, 1, 1, 256, 1, 1, refs, 7, c, sizeof(c));
 }
 
 void FullBoxKernels::dspark_pick_conf_fast(const FbBuf& out_toks, const FbBuf& out_margins, const FbBuf& out_confs,

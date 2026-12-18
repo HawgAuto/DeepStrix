@@ -199,6 +199,7 @@ int main(int argc, char** argv) {
     else if (a == "--kv-cache-dir" && i + 1 < argc) opts.kv_cache_dir = argv[++i];
     else if (a == "--load-hot-experts" && i + 1 < argc) opts.load_hot_experts = argv[++i];
     else if (a == "--save-hot-experts" && i + 1 < argc) opts.save_hot_experts = argv[++i];
+    else if (a == "--repo-tokens-file" && i + 1 < argc) opts.repo_tokens_file = argv[++i];
     else if (a == "--profile") opts.enable_profile = true;
     else if (a == "--no-npu") opts.enable_npu = false;
     else if (a == "--no-npu-router") opts.enable_npu_router = false;
@@ -228,6 +229,13 @@ int main(int argc, char** argv) {
     while (std::getline(std::cin, line)) {
       if (line.empty()) continue;
       if (line == "QUIT") break;
+      if (line.rfind("REPO_INDEX ", 0) == 0) {
+        std::string rpath = line.substr(11);
+        bool ok = engine.load_repo_sam(rpath);
+        std::printf(ok ? "OK_REPO\n" : "ERR_REPO\n");
+        std::fflush(stdout);
+        continue;
+      }
       if (line.rfind("TOOLS", 0) == 0) {
         // Wave 45B-3: Compact |DSML| Tool-Schema Token Trie wire format:
         //   TOOLS <tool0_toks>|<is_str>:<req>:<p0_toks>/<is_str>:<req>:<p1_toks>;<tool1...>

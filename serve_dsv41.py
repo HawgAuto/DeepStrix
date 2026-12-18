@@ -857,6 +857,58 @@ class DeepStrixWorker:
             except Exception:
                 self.proc.terminate()
 
+    def load_repo_index(self, repo_dir: str, max_tokens: int = 2097152) -> None:
+        """Wave 49 (W6-L4): Build <=40 MiB Repo-SAM binary index from source files in repo_dir."""
+        import array
+        exts = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hip", ".cu", ".cuh",
+                ".py", ".rs", ".go", ".ts", ".tsx", ".js", ".jsx", ".java", ".loom", ".md", ".sh", ".json", ".toml", ".yaml", ".yml"}
+        skip_dirs = {".git", "build", "node_modules", "__pycache__", ".venv", "venv", "target", "dist"}
+        toks = array.array("i")
+        n_files = 0
+        for root, dirs, files in os.walk(repo_dir):
+            dirs[:] = sorted(d for d in dirs if d not in skip_dirs and not d.startswith("."))
+            for fn in sorted(files):
+                if os.path.splitext(fn)[1].lower() not in exts:
+                    continue
+                fp = os.path.join(root, fn)
+                try:
+                    if os.path.getsize(fp) > 2 * 1024 * 1024:
+                        continue
+                    with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                        txt = f.read()
+                    ids = self.tok.encode(txt, add_special_tokens=False).ids
+                    if not ids:
+                        continue
+                    if len(toks) + len(ids) + 1 > max_tokens:
+                        ids = ids[: max(0, max_tokens - len(toks) - 1)]
+                    toks.extend(ids)
+                    toks.append(-1)  # file-boundary sentinel!
+                    n_files += 1
+                    if len(toks) >= max_tokens:
+                        break
+                except Exception:
+                    continue
+            if len(toks) >= max_tokens:
+                break
+        if not toks:
+            return
+        shm_path = f"/dev/shm/deepstrix_repo_sam_{os.getpid()}.bin"
+        with open(shm_path, "wb") as f:
+            toks.tofile(f)
+        try:
+            with self.lock:
+                assert self.proc.stdin is not None and self.proc.stdout is not None
+                self.proc.stdin.write(f"REPO_INDEX {shm_path}\n")
+                self.proc.stdin.flush()
+                resp = self.proc.stdout.readline().strip()
+            sys.stderr.write(f"[DeepStrixServer] Repo-SAM loaded {n_files} files ({len(toks)} tok) from {repo_dir} -> {resp}\n")
+            sys.stderr.flush()
+        finally:
+            try:
+                os.unlink(shm_path)
+            except OSError:
+                pass
+
     def count_tokens(self, text: str) -> int:
         if not text:
             return 0
@@ -1645,6 +1697,7 @@ def main() -> None:
     ap.add_argument("--no-prefetch", action="store_true")
     ap.add_argument("--no-prefix-cache", action="store_true")
     ap.add_argument("--enable-vision", action="store_true", help="Preload ~929 MiB BF16 ViT+Aligner at boot")
+    ap.add_argument("--repo-index", default="", help="Index a local code repo into <=40 MiB CPU Repo-SAM (TVD=0)")
     args = ap.parse_args()
 
     cmd = [
@@ -1690,6 +1743,8 @@ def main() -> None:
         cmd.append("--enable-vision")
 
     worker = DeepStrixWorker(cmd, args.model)
+    if args.repo_index:
+        threading.Thread(target=worker.load_repo_index, args=(args.repo_index,), daemon=True).start()
     handler = make_handler(
         worker,
         args.served_model_name,

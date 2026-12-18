@@ -7,6 +7,7 @@
 #include "expert_cache.hpp"
 #include "iree_fullbox.hpp"
 #include "prefix_ring.hpp"
+#include "repo_sam.hpp"
 #include "safetensors.hpp"
 
 #include <cstdint>
@@ -49,15 +50,29 @@ struct DynamicVerifyModelFB {
     return 5;
   }
 
+  // Wave 49 (Brief #6 §2.2 / W6-L4): MoE-SSP-Stop Concave Horizon Controller + 0.00 ms Pre-Draft Gate!
+  double pre_hits[kBins] = {};
+  double pre_tot[kBins] = {};
+  double t1_warm_ms = 58.0;
+  double tau_miss_ms = 2.75;
+  int pre_skip_cnt = 0;
+  uint64_t pre_skipped_dspark = 0;
+  uint64_t pre_total_dspark_checks = 0;
+
   void ensure_init();
   static int conf_to_bin(float conf_logit);
+  static int margin_to_bin(float tgt_margin);
   void fit(double& a, double& s) const;
-  void observe_verify(int T, double elapsed_s);
+  double predict_verify_ms(int T, double p_hit, bool verbatim) const;
+  void observe_verify(int T, double elapsed_s, double p_hit = 1.0, bool verbatim = false);
   void observe_draft(double blocks_s, double per_tok_s);
   void observe_outcome(const std::vector<float>& confs, int n_drafted, int accepted);
+  void observe_pre_outcome(float tgt_margin, bool first_accepted);
   void observe_step_rate(int cur_pos, bool used_sam, bool ran_dspark, int accepted, double step_ms);
   int adaptive_k_cap(int cur_pos, int max_k);
-  int choose_n(const std::vector<float>& confs, const std::vector<float>& margins);
+  bool should_run_dspark(float tgt_margin, double p_hit, int max_k);
+  int choose_n(const std::vector<float>& confs, const std::vector<float>& margins, double p_hit = 1.0);
+  int choose_sam_k(int mlen, bool is_repo, int max_k, double p_hit) const;
 };
 
 // Wave 38 (P0-6): Deep-SAM-1M (13.5 MiB Two-Tier 1M 5-Gram + 64K 3/4-Gram Reverse-Chain Suffix Matcher!)
@@ -86,6 +101,14 @@ class SuffixDrafterFB {
     len_ = 0;
   }
   void append(int32_t tok);
+  int32_t len() const { return len_; }
+  int copy_tail(int32_t* dst, int max_n) const {
+    int n = std::min({max_n, len_, static_cast<int>(RING_CAP)});
+    for (int i = 0; i < n; ++i) {
+      dst[i] = tokens_[static_cast<uint32_t>(len_ - n + i) & RING_MASK];
+    }
+    return n;
+  }
   std::vector<int32_t> propose(int max_len, int* out_match_len = nullptr) const;
   // Graft Regime 3: find verbatim suffix continuation matching the tail of (history + extra_prefix)!
   std::vector<int32_t> propose_with_suffix(const int32_t* extra, int extra_len, int max_len,
@@ -248,6 +271,7 @@ class Dsv41EngineFB {
     std::string kv_cache_dir;     // Optional NVMe Tier-2 persistent KV prefix cache dir
     std::string load_hot_experts; // Optional persistent warm-backbone boot preload file
     std::string save_hot_experts; // Optional save top 2Q Am experts on shutdown
+    std::string repo_tokens_file; // Wave 49: Optional Repo-SAM 2M-token binary index (<=40 MiB CPU RAM, 0 B VRAM!)
     bool enable_profile = false;
     bool enable_deep_sam = true;
     bool enable_head_screen = true;
@@ -269,6 +293,7 @@ class Dsv41EngineFB {
   size_t save_hot_experts(const std::string& path, int max_count = 0) const;
 
   void set_dsml_tools(std::vector<DsmlToolSpec> tools) { dsml_fsm_.set_tools(std::move(tools)); }
+  bool load_repo_sam(const std::string& bin_path) { return repo_sam_.load_binary_file(bin_path); }
 
   int32_t prefill(const std::vector<int32_t>& prompt_tokens,
                   const std::vector<ImageSpanFB>* images = nullptr);
@@ -456,15 +481,23 @@ class Dsv41EngineFB {
   const void* last_fp8_decomp_buf_ = nullptr;
   bool head_screen_ready_ = false;
 
-  // DSpark buffers + Q4 Markov head (7x less DRAM traffic -> 42 us/step!) + Zero-Sync 384-expert Slab!
+  // DSpark buffers + Q4 Markov head + FrSpec-32K/16K+512dyn + Zero-Sync 384-expert Slab!
   FbBuf b_main_hiddens_, b_mtp_h_, b_mtp_main_x_, b_mtp_logits_;
   FbBuf b_mtp_toks_, b_mtp_margins_, b_mtp_confs_;
   FbBuf b_mkv_q4_, b_mkv_sc_;
+  FbBuf b_frspec_dyn_ids_; // [512] int32 dynamic prompt tail IDs (2 KiB, 0 MiB extra weight RAM!)
+  int frspec_v_hot_ = 32768;
+  static constexpr int kFrspecDynCap = 512;
   bool markov_q4_ready_ = false;
   DSparkSlabInfo dspark_slab_{};
   FbBuf b_dspark_slab_;
   FbBuf b_dspark_meta_;
   bool dspark_slab_ready_ = false;
+  RepoSamIndex repo_sam_;
+  float last_tgt_margin_ = 10.0f;
+  uint64_t repo_sam_hits_ = 0;
+  uint64_t repo_sam_acc_ = 0;
+  void update_frspec_dyn_tail(const std::vector<int32_t>& prompt_tokens);
 
   // Zero-copy GPU+NPU shared staging buffers
   FbBuf b_npu_x_dec_, b_npu_xsc_dec_, b_npu_y_dec_; // 5-layer decode router (48 KiB + 32 B + 128 KiB)
