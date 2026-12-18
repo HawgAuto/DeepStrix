@@ -2437,10 +2437,11 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
   constexpr int kMhdCap = 2 * W + 1;
   FbBuf p_mhd   = has_dspark ? palloc((size_t)std::min(max_chunk, kMhdCap) * 3 * D * 2) : FbBuf{};
   FbBuf p_pfdesc = palloc(32ULL * 320 * 8); // 32-slot async CPU->GPU ring (kept outside p_arena!)
-  constexpr size_t kGdescCap = 6144;
-  FbBuf p_gdesc = palloc(8ULL * kGdescCap * sizeof(GroupedMoeTileDesc)); // 3.0 MiB async ring
+  constexpr size_t kGdescCap = 8192;
+  FbBuf p_gdesc = palloc(8ULL * kGdescCap * sizeof(GroupedMoeTileDesc)); // 4.0 MiB async ring
   FbBuf p_gspan = palloc(8ULL * 32 * sizeof(GroupedGatherSpan));
   uint64_t gdesc_sig[8] = {};
+  iree_hal_command_buffer_t* gcmd[8] = {};
   int gdesc_idx = 0;
   FbBuf p_snap_win = (snap_pos > 0) ? palloc((size_t)Config::NUM_LAYERS * W * HD * 2) : FbBuf{};
   uint64_t pfdesc_sig[32] = {};
@@ -3189,18 +3190,21 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         return slot;
       };
 
-      // Wave 34A + 36: Hybrid MoE executor — ring misses & heavy experts (nt>=33) use is_gu_ready-overlapped
-      // per-expert WMMA (zero SSD stall!), while cached small experts (nt=4..32) batch via 12-W/SIMD Grouped Tail WMMA!
+      // Wave 39 (P0-1): All-Expert Grouped MoE ON by default + recycled gcmd[8] making skip_next_barrier() LIVE!
       static const bool no_grouped_moe = (std::getenv("DSV41_NO_GROUPED_MOE") != nullptr);
-      static const bool grouped_moe_all = (std::getenv("DSV41_GROUPED_MOE_ALL") != nullptr);
+      static const bool grouped_moe_all = (std::getenv("DSV41_NO_GROUPED_MOE_ALL") == nullptr);
       static const bool no_pf_promote  = (std::getenv("DSV41_NO_PF_PROMOTE") != nullptr);
       std::vector<Pf3Item> grp_batch;
       grp_batch.reserve(32);
-      auto run_grouped_moe_batch = [&](const std::vector<Pf3Item>& items, bool is_ring) -> int {
+      auto run_grouped_moe_batch = [&](const std::vector<Pf3Item>& items, bool is_ring, uint64_t& out_sig) -> int {
         const int slot = gdesc_idx++ & 7;
         if (gdesc_sig[slot] != 0) {
           fb_.wait_gpu(gdesc_sig[slot]);
           gdesc_sig[slot] = 0;
+        }
+        if (gcmd[slot]) {
+          fb_.release_cmd(gcmd[slot]);
+          gcmd[slot] = nullptr;
         }
         const FbBuf& wbuf = is_ring ? ring_buf : cache_buf_;
         auto woff = [&](const uint8_t* p) -> uint64_t { return is_ring ? rptr_off(p) : ptr_off(p); };
@@ -3312,6 +3316,8 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         std::atomic_thread_fence(std::memory_order_release);
         const size_t td_slot_bytes = (size_t)slot * kGdescCap * sizeof(GroupedMoeTileDesc);
         const size_t sp_slot_bytes = (size_t)slot * 32 * sizeof(GroupedGatherSpan);
+        // Wave 39: Record into recycled command buffer so W13_body||W13_tail and W2_body||W2_tail skip_next_barrier() are LIVE!
+        iree_hal_command_buffer_t* cmd = fb_.begin_record(/*acquire_host=*/true);
         if (n_spans > 0) {
           kern_.gather_rows_grouped_bf16(p_xgath, p_x, p_ridxs, p_gspan, sp_slot_bytes,
                                          static_cast<int>(total_mid_rows), n_spans, D);
@@ -3338,6 +3344,10 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
                                          p_gdesc, td_slot_bytes + off_w2_tail * sizeof(GroupedMoeTileDesc),
                                          n_w2_tail, D, INTER, /*is_tail=*/true);
         }
+        fb_.end_record(cmd, /*release_host=*/false);
+        gcmd[slot] = cmd;
+        out_sig = fb_.replay_cmd_signal(cmd);
+        gdesc_sig[slot] = out_sig;
         return slot;
       };
       int layer_promoted = 0;
@@ -3466,9 +3476,8 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
                 ++qi;
               }
             }
-            int gslot = run_grouped_moe_batch(grp_batch, /*is_ring=*/true);
-            uint64_t msig = fb_.mark_gpu();
-            gdesc_sig[gslot] = msig;
+            uint64_t msig = 0;
+            run_grouped_moe_batch(grp_batch, /*is_ring=*/true, msig);
             for (const auto& br : batch_rings) {
               int ble = br.first - l * Config::N_ROUTED_EXPERTS;
               if (!no_pf_promote && want_promote[ble]) {
@@ -3529,9 +3538,8 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
               sum_body_mt += nbm;
               if (nt_p < 8) pf_cnt_lt8++; else if (nt_p <= 48) pf_cnt_8_48++; else pf_cnt_ge49++;
             }
-            int gslot = run_grouped_moe_batch(grp_batch, /*is_ring=*/false);
-            uint64_t hsig = fb_.mark_gpu();
-            gdesc_sig[gslot] = hsig;
+            uint64_t hsig = 0;
+            run_grouped_moe_batch(grp_batch, /*is_ring=*/false, hsig);
             pace_after(hsig);
             if (hi == hits.size()) hits_done_sig = hsig;
           } else {
@@ -3699,6 +3707,9 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         (unsigned long long)pf_cnt_lt8, (unsigned long long)pf_cnt_8_48, (unsigned long long)pf_cnt_ge49);
   }
   fb_.sync_gpu();
+  for (int i = 0; i < 8; ++i) {
+    if (gcmd[i]) { fb_.release_cmd(gcmd[i]); gcmd[i] = nullptr; }
+  }
   if (!ring_borrowed) fb_.free_buf(ring_buf);
   cache_.release_prefill_ring();
   engram_.shrink_staging();
@@ -3795,6 +3806,12 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
   FbBuf p_x     = palloc((size_t)max_M * D * 2);
   const bool has_dspark = (opts_.enable_dspark && weights_.dspark().loaded);
   FbBuf p_mhd   = has_dspark ? palloc((size_t)(W + 1) * 3 * D * 2) : FbBuf{};
+  constexpr size_t kLfGdescCap = 8192;
+  FbBuf p_lf_gdesc = palloc(8ULL * kLfGdescCap * sizeof(GroupedMoeTileDesc));
+  FbBuf p_lf_gspan = palloc(8ULL * 32 * sizeof(GroupedGatherSpan));
+  uint64_t lf_gdesc_sig[8] = {};
+  iree_hal_command_buffer_t* lf_gcmd[8] = {};
+  int lf_gdesc_idx = 0;
 
   const size_t sz_engin = (size_t)max_M * Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM * 2;
   const size_t sz_engkv = (size_t)max_M * (Config::HC_MULT + 1) * D * 2;
@@ -4220,6 +4237,164 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
         }
       };
 
+      struct LfGrpItem { int local_e; ExpertGpuPtrs ep; };
+      std::vector<LfGrpItem> lf_grp_batch;
+      lf_grp_batch.reserve(32);
+      static const bool lf_no_grouped = (std::getenv("DSV41_NO_GROUPED_MOE") != nullptr);
+      auto run_lf_grouped_batch = [&](const std::vector<LfGrpItem>& items, bool is_ring, uint64_t& out_sig) -> int {
+        const int slot = lf_gdesc_idx++ & 7;
+        if (lf_gdesc_sig[slot] != 0) {
+          fb_.wait_gpu(lf_gdesc_sig[slot]);
+          lf_gdesc_sig[slot] = 0;
+        }
+        if (lf_gcmd[slot]) {
+          fb_.release_cmd(lf_gcmd[slot]);
+          lf_gcmd[slot] = nullptr;
+        }
+        const FbBuf& wbuf = is_ring ? ring_buf : cache_buf_;
+        auto woff = [&](const uint8_t* p) -> uint64_t { return is_ring ? rptr_off(p) : ptr_off(p); };
+        GroupedMoeTileDesc* base_td = static_cast<GroupedMoeTileDesc*>(p_lf_gdesc.host_ptr) + (size_t)slot * kLfGdescCap;
+        GroupedGatherSpan*  base_sp = static_cast<GroupedGatherSpan*>(p_lf_gspan.host_ptr) + (size_t)slot * 32;
+
+        struct ExpMeta {
+          int le;
+          ExpertGpuPtrs ep;
+          uint32_t nt;
+          uint32_t mid_base;
+          uint32_t ridx_off;
+          uint32_t n_body;
+          uint32_t n_tail;
+          uint32_t r_tail;
+          uint32_t flags_base;
+          uint32_t exp_mt;
+        };
+        ExpMeta em[32];
+        int n_exp = static_cast<int>(items.size());
+        uint32_t total_mid_rows = 0;
+        int n_spans = 0;
+        for (int i = 0; i < n_exp; ++i) {
+          int le = items[i].local_e;
+          uint32_t nt = static_cast<uint32_t>(exp_rows[le].size());
+          uint32_t q = nt >> 7;
+          uint32_t r = nt & 127u;
+          uint32_t nb = (r > 64u) ? (q + 1u) : q;
+          uint32_t ntl = (r > 0u && r <= 64u) ? 1u : 0u;
+          uint32_t exp_mt = nb + ntl;
+          bool direct_x = (nt >= 33u);
+          uint32_t fl = (direct_x ? 1u : 0u) | ((exp_mt == 1u) ? 2u : 0u);
+          em[i] = {le, items[i].ep, nt, total_mid_rows, static_cast<uint32_t>(exp_off[le]), nb, ntl, r, fl, exp_mt};
+          if (direct_x && n_spans < 32) {
+            base_sp[n_spans++] = {em[i].ridx_off, total_mid_rows, nt, 0u};
+          }
+          total_mid_rows += nt;
+        }
+
+        size_t pos = 0;
+        const size_t off_w13_body = pos;
+        constexpr uint32_t kGxW13Body = (INTER + 127) / 128;
+        for (int i = 0; i < n_exp; ++i) {
+          if (em[i].n_body == 0) continue;
+          const auto& ep = em[i].ep;
+          const uint64_t w1c = woff(ep.w1_code), w1s = woff(ep.w1_scale);
+          const uint64_t w3c = woff(ep.w3_code), w3s = woff(ep.w3_scale);
+          for (uint32_t nt_idx = 0; nt_idx < kGxW13Body; ++nt_idx) {
+            for (uint32_t mt = 0; mt < em[i].n_body; ++mt) {
+              uint32_t m0 = mt * 128u;
+              uint32_t mv = std::min(128u, em[i].nt - m0);
+              base_td[pos++] = {w1c, w1s, w3c, w3s, em[i].ridx_off + m0, em[i].mid_base + m0,
+                                mv, nt_idx, ep.pal32, em[i].flags_base, em[i].exp_mt, 0u};
+            }
+          }
+        }
+        const int n_w13_body = static_cast<int>(pos - off_w13_body);
+
+        const size_t off_w13_tail = pos;
+        constexpr uint32_t kGxW13Tail = (INTER + 63) / 64;
+        for (int i = 0; i < n_exp; ++i) {
+          if (em[i].n_tail == 0) continue;
+          const auto& ep = em[i].ep;
+          const uint64_t w1c = woff(ep.w1_code), w1s = woff(ep.w1_scale);
+          const uint64_t w3c = woff(ep.w3_code), w3s = woff(ep.w3_scale);
+          const uint32_t m0 = em[i].n_body * 128u;
+          const uint32_t mv = em[i].r_tail;
+          const uint32_t fl = em[i].flags_base | ((mv <= 32u) ? 4u : 0u);
+          for (uint32_t nt_idx = 0; nt_idx < kGxW13Tail; ++nt_idx) {
+            base_td[pos++] = {w1c, w1s, w3c, w3s, em[i].ridx_off + m0, em[i].mid_base + m0,
+                              mv, nt_idx, ep.pal32, fl, em[i].exp_mt, 0u};
+          }
+        }
+        const int n_w13_tail = static_cast<int>(pos - off_w13_tail);
+
+        const size_t off_w2_body = pos;
+        constexpr uint32_t kGxW2Body = (D + 255) / 256;
+        for (int i = 0; i < n_exp; ++i) {
+          if (em[i].n_body == 0) continue;
+          const auto& ep = em[i].ep;
+          const uint64_t w2c = woff(ep.w2_code), w2s = woff(ep.w2_scale);
+          for (uint32_t nt_idx = 0; nt_idx < kGxW2Body; ++nt_idx) {
+            for (uint32_t mt = 0; mt < em[i].n_body; ++mt) {
+              uint32_t m0 = mt * 128u;
+              uint32_t mv = std::min(128u, em[i].nt - m0);
+              base_td[pos++] = {w2c, w2s, 0ULL, 0ULL, em[i].ridx_off + m0, em[i].mid_base + m0,
+                                mv, nt_idx, ep.pal32, em[i].flags_base, em[i].exp_mt, 0u};
+            }
+          }
+        }
+        const int n_w2_body = static_cast<int>(pos - off_w2_body);
+
+        const size_t off_w2_tail = pos;
+        constexpr uint32_t kGxW2Tail = (D + 127) / 128;
+        for (int i = 0; i < n_exp; ++i) {
+          if (em[i].n_tail == 0) continue;
+          const auto& ep = em[i].ep;
+          const uint64_t w2c = woff(ep.w2_code), w2s = woff(ep.w2_scale);
+          const uint32_t m0 = em[i].n_body * 128u;
+          const uint32_t mv = em[i].r_tail;
+          const uint32_t fl = em[i].flags_base | ((mv <= 32u) ? 4u : 0u);
+          for (uint32_t nt_idx = 0; nt_idx < kGxW2Tail; ++nt_idx) {
+            base_td[pos++] = {w2c, w2s, 0ULL, 0ULL, em[i].ridx_off + m0, em[i].mid_base + m0,
+                              mv, nt_idx, ep.pal32, fl, em[i].exp_mt, 0u};
+          }
+        }
+        const int n_w2_tail = static_cast<int>(pos - off_w2_tail);
+
+        std::atomic_thread_fence(std::memory_order_release);
+        const size_t td_slot_bytes = (size_t)slot * kLfGdescCap * sizeof(GroupedMoeTileDesc);
+        const size_t sp_slot_bytes = (size_t)slot * 32 * sizeof(GroupedGatherSpan);
+        iree_hal_command_buffer_t* cmd = fb_.begin_record(/*acquire_host=*/true);
+        if (n_spans > 0) {
+          kern_.gather_rows_grouped_bf16(p_xgath, s_x, s_ridxs, p_lf_gspan, sp_slot_bytes,
+                                         static_cast<int>(total_mid_rows), n_spans, D);
+        }
+        if (n_w13_body > 0) {
+          kern_.mxfp4_grouped_w1w3_swiglu_aq(p_mid, s_x, p_xgath, wbuf, s_ridxs,
+                                             p_lf_gdesc, td_slot_bytes + off_w13_body * sizeof(GroupedMoeTileDesc),
+                                             n_w13_body, INTER, D, Config::SWIGLU_LIMIT, /*is_tail=*/false);
+          if (n_w13_tail > 0) fb_.skip_next_barrier();
+        }
+        if (n_w13_tail > 0) {
+          kern_.mxfp4_grouped_w1w3_swiglu_aq(p_mid, s_x, p_xgath, wbuf, s_ridxs,
+                                             p_lf_gdesc, td_slot_bytes + off_w13_tail * sizeof(GroupedMoeTileDesc),
+                                             n_w13_tail, INTER, D, Config::SWIGLU_LIMIT, /*is_tail=*/true);
+        }
+        if (n_w2_body > 0) {
+          kern_.mxfp4_grouped_w2_scatter(s_acc, p_mid, wbuf, s_ridxs, s_rwts,
+                                         p_lf_gdesc, td_slot_bytes + off_w2_body * sizeof(GroupedMoeTileDesc),
+                                         n_w2_body, D, INTER, /*is_tail=*/false);
+          if (n_w2_tail > 0) fb_.skip_next_barrier();
+        }
+        if (n_w2_tail > 0) {
+          kern_.mxfp4_grouped_w2_scatter(s_acc, p_mid, wbuf, s_ridxs, s_rwts,
+                                         p_lf_gdesc, td_slot_bytes + off_w2_tail * sizeof(GroupedMoeTileDesc),
+                                         n_w2_tail, D, INTER, /*is_tail=*/true);
+        }
+        fb_.end_record(cmd, /*release_host=*/false);
+        lf_gcmd[slot] = cmd;
+        out_sig = fb_.replay_cmd_signal(cmd);
+        lf_gdesc_sig[slot] = out_sig;
+        return slot;
+      };
+
       size_t hi = 0;
       uint64_t hits_done_sig = 0;
       int layer_promoted = 0;
@@ -4228,8 +4403,15 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
         refill();
         while (!active_ring_q.empty()) {
           size_t pick = SIZE_MAX;
-          for (size_t qi = 0; qi < active_ring_q.size(); ++qi) {
-            if (cache_.is_gu_ready(cache_.prefill_ring_slot_id(active_ring_q[qi].second))) { pick = qi; break; }
+          if (!lf_no_grouped) {
+            for (size_t qi = 0; qi < active_ring_q.size(); ++qi) {
+              if (cache_.is_all_ready(cache_.prefill_ring_slot_id(active_ring_q[qi].second))) { pick = qi; break; }
+            }
+          }
+          if (pick == SIZE_MAX && (lf_no_grouped || hi >= hits.size())) {
+            for (size_t qi = 0; qi < active_ring_q.size(); ++qi) {
+              if (cache_.is_gu_ready(cache_.prefill_ring_slot_id(active_ring_q[qi].second))) { pick = qi; break; }
+            }
           }
           if (pick == SIZE_MAX) {
             if (hi < hits.size()) break;
@@ -4240,24 +4422,90 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
           active_ring_q.erase(active_ring_q.begin() + static_cast<std::ptrdiff_t>(pick));
           int sid = cache_.prefill_ring_slot_id(r);
           int le  = gid - l * Config::N_ROUTED_EXPERTS;
-          run_expert_super(le, ring_ptrs[r], sid, true);
-          uint64_t msig = fb_.mark_gpu();
-          if (want_promote[le]) {
-            if (cache_.promote_from_prefill_ring(l, gid, r, exp_util[le])) layer_promoted++;
+          int nt_p = static_cast<int>(exp_rows[le].size());
+          if (!lf_no_grouped && nt_p >= 4 && nt_p <= max_M && cache_.is_all_ready(sid)) {
+            lf_grp_batch.clear();
+            lf_grp_batch.push_back({le, ring_ptrs[r]});
+            std::vector<std::pair<int, int>> batch_rings;
+            batch_rings.reserve(24);
+            batch_rings.push_back({gid, r});
+            int sum_rows = nt_p;
+            int sum_body_mt = (nt_p >> 7) + (((nt_p & 127) > 64) ? 1 : 0);
+            for (size_t qi = 0; qi < active_ring_q.size() && lf_grp_batch.size() < 24; ) {
+              int ngid = active_ring_q[qi].first;
+              int nr   = active_ring_q[qi].second;
+              int nle  = ngid - l * Config::N_ROUTED_EXPERTS;
+              int nnt  = static_cast<int>(exp_rows[nle].size());
+              int nbm  = (nnt >> 7) + (((nnt & 127) > 64) ? 1 : 0);
+              if (nnt >= 4 && (sum_rows + nnt) <= max_M && (sum_body_mt + nbm) <= 64 &&
+                  cache_.is_all_ready(cache_.prefill_ring_slot_id(nr))) {
+                lf_grp_batch.push_back({nle, ring_ptrs[nr]});
+                batch_rings.push_back({ngid, nr});
+                sum_rows += nnt;
+                sum_body_mt += nbm;
+                active_ring_q.erase(active_ring_q.begin() + static_cast<std::ptrdiff_t>(qi));
+              } else {
+                ++qi;
+              }
+            }
+            uint64_t msig = 0;
+            run_lf_grouped_batch(lf_grp_batch, /*is_ring=*/true, msig);
+            for (const auto& br : batch_rings) {
+              int ble = br.first - l * Config::N_ROUTED_EXPERTS;
+              if (want_promote[ble]) {
+                if (cache_.promote_from_prefill_ring(l, br.first, br.second, exp_util[ble])) layer_promoted++;
+              }
+              ring_gpu_sig[br.second] = msig;
+              free_ring.push_back(br.second);
+            }
+          } else {
+            run_expert_super(le, ring_ptrs[r], sid, true);
+            uint64_t msig = fb_.mark_gpu();
+            if (want_promote[le]) {
+              if (cache_.promote_from_prefill_ring(l, gid, r, exp_util[le])) layer_promoted++;
+            }
+            ring_gpu_sig[r] = msig;
+            free_ring.push_back(r);
           }
-          ring_gpu_sig[r] = msig;
-          free_ring.push_back(r);
           refill();
         }
         if (hi < hits.size()) {
-          int hbatch = 0;
-          while (hi < hits.size() && hbatch < 4) {
-            const auto& req = hits[hi++];
-            run_expert_super(req.expert_id - l * Config::N_ROUTED_EXPERTS, req.ptrs, -1, false);
-            hbatch++;
-            if (!active_ring_q.empty() && cache_.is_gu_ready(cache_.prefill_ring_slot_id(active_ring_q[0].second))) break;
+          int first_le = hits[hi].expert_id - l * Config::N_ROUTED_EXPERTS;
+          int first_nt = static_cast<int>(exp_rows[first_le].size());
+          if (!lf_no_grouped && first_nt >= 4 && first_nt <= max_M) {
+            lf_grp_batch.clear();
+            int sum_rows = 0;
+            int sum_body_mt = 0;
+            const size_t max_hb = active_ring_q.empty() ? 32 : 16;
+            while (hi < hits.size() && lf_grp_batch.size() < max_hb) {
+              const auto& req = hits[hi];
+              int le = req.expert_id - l * Config::N_ROUTED_EXPERTS;
+              int nt_p = static_cast<int>(exp_rows[le].size());
+              if (nt_p < 4 || nt_p > max_M) break;
+              int nbm = (nt_p >> 7) + (((nt_p & 127) > 64) ? 1 : 0);
+              if (!lf_grp_batch.empty() && ((sum_rows + nt_p) > max_M || (sum_body_mt + nbm) > 64)) break;
+              hi++;
+              lf_grp_batch.push_back({le, req.ptrs});
+              sum_rows += nt_p;
+              sum_body_mt += nbm;
+            }
+            uint64_t hsig = 0;
+            run_lf_grouped_batch(lf_grp_batch, /*is_ring=*/false, hsig);
+            if (hi == hits.size()) hits_done_sig = hsig;
+          } else {
+            int hbatch = 0;
+            while (hi < hits.size() && hbatch < 4) {
+              const auto& req = hits[hi];
+              int le = req.expert_id - l * Config::N_ROUTED_EXPERTS;
+              int nt_p = static_cast<int>(exp_rows[le].size());
+              if (!lf_no_grouped && nt_p >= 4 && nt_p <= max_M) break;
+              hi++;
+              run_expert_super(le, req.ptrs, -1, false);
+              hbatch++;
+              if (!active_ring_q.empty() && cache_.is_gu_ready(cache_.prefill_ring_slot_id(active_ring_q[0].second))) break;
+            }
+            if (hi == hits.size()) hits_done_sig = fb_.mark_gpu();
           }
-          if (hi == hits.size()) hits_done_sig = fb_.mark_gpu();
         }
       }
       if (!hits.empty()) {
@@ -4302,6 +4550,9 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
   }
 
   fb_.sync_gpu();
+  for (int i = 0; i < 8; ++i) {
+    if (lf_gcmd[i]) { fb_.release_cmd(lf_gcmd[i]); lf_gcmd[i] = nullptr; }
+  }
   if (!ring_borrowed) fb_.free_buf(ring_buf);
   cache_.release_prefill_ring();
   engram_.shrink_staging();

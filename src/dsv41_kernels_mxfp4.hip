@@ -1779,6 +1779,13 @@ void k_mxfp4_gate_up_swiglu(
 //   Exact E8M0 scale baked directly into 4 v_perm_b32 table words ONCE per thread for all 16 weights!
 // - LDS: sA[128][68] (17,408 B) + sB[64][68] (8,704 B) = 26,112 B (<= 32 KiB -> 2 WGs/CU!)
 // ---------------------------------------------------------------------------
+__device__ __forceinline__ f32x8 wmma_bf16_safe(bf16x16 a, bf16x16 b, f32x8 c) {
+  f32x8 r = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
+  asm volatile("" : "+v"(r));
+  return r;
+}
+
+// Wave 39 (Lane 2): 2x v_perm_b32 make_e2m1_scaled_tables_v2 (18 -> 10 VALU/blk, 64,256/64,256 bit-exact!)
 __device__ __forceinline__ void make_e2m1_scaled_tables(
     uint8_t s_reg, uint32_t& h_lo, uint32_t& h_hi, uint32_t& l_lo, uint32_t& l_hi) {
   uint32_t s = static_cast<uint32_t>(s_reg);
@@ -1787,8 +1794,8 @@ __device__ __forceinline__ void make_e2m1_scaled_tables(
   uint32_t h2 = s >> 1;
   uint32_t h4 = (s + 1u) >> 1;
   uint32_t h6 = (s + 2u) >> 1;
-  h_lo = ((h2 << 24) | (h2 << 16) | (h1 << 8)) & nz;
-  h_hi = ((h6 << 24) | (h6 << 16) | (h4 << 8) | h4) & nz;
+  h_lo = __builtin_amdgcn_perm(h2, h1, 0x0404000cu) & nz; // byte0=0x00 (sel 0x0c), byte1=h1, byte2,3=h2!
+  h_hi = __builtin_amdgcn_perm(h6, h4, 0x04040000u) & nz; // byte0,1=h4, byte2,3=h6!
   bool odd = (s & 1u) != 0u;
   l_lo = (odd ? 0xc0800000u : 0x40008000u) & nz;
   l_hi = (odd ? 0xc0804000u : 0x4000c080u) & nz;
@@ -1970,29 +1977,29 @@ void k_mxfp4_wmma_gemm(
       bf16x16 fb_c = __builtin_bit_cast(bf16x16, FragPack{bp0[0], bp0[1]});
       bf16x16 fb_n = __builtin_bit_cast(bf16x16, FragPack{bp1[0], bp1[1]});
       __builtin_amdgcn_sched_barrier(0);
-      acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, fb_c, acc[0][0]);
-      acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, fb_c, acc[1][0]);
-      acc[2][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa2, fb_c, acc[2][0]);
-      acc[3][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa3, fb_c, acc[3][0]);
+      acc[0][0] = wmma_bf16_safe(fa0, fb_c, acc[0][0]);
+      acc[1][0] = wmma_bf16_safe(fa1, fb_c, acc[1][0]);
+      acc[2][0] = wmma_bf16_safe(fa2, fb_c, acc[2][0]);
+      acc[3][0] = wmma_bf16_safe(fa3, fb_c, acc[3][0]);
       const u32x4* bp2 = reinterpret_cast<const u32x4*>(&sB[wn + 32 + lane16][kk]);
       fb_c = __builtin_bit_cast(bf16x16, FragPack{bp2[0], bp2[1]});
       __builtin_amdgcn_sched_barrier(0);
-      acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, fb_n, acc[0][1]);
-      acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, fb_n, acc[1][1]);
-      acc[2][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa2, fb_n, acc[2][1]);
-      acc[3][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa3, fb_n, acc[3][1]);
+      acc[0][1] = wmma_bf16_safe(fa0, fb_n, acc[0][1]);
+      acc[1][1] = wmma_bf16_safe(fa1, fb_n, acc[1][1]);
+      acc[2][1] = wmma_bf16_safe(fa2, fb_n, acc[2][1]);
+      acc[3][1] = wmma_bf16_safe(fa3, fb_n, acc[3][1]);
       const u32x4* bp3 = reinterpret_cast<const u32x4*>(&sB[wn + 48 + lane16][kk]);
       fb_n = __builtin_bit_cast(bf16x16, FragPack{bp3[0], bp3[1]});
       __builtin_amdgcn_sched_barrier(0);
-      acc[0][2] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, fb_c, acc[0][2]);
-      acc[1][2] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, fb_c, acc[1][2]);
-      acc[2][2] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa2, fb_c, acc[2][2]);
-      acc[3][2] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa3, fb_c, acc[3][2]);
+      acc[0][2] = wmma_bf16_safe(fa0, fb_c, acc[0][2]);
+      acc[1][2] = wmma_bf16_safe(fa1, fb_c, acc[1][2]);
+      acc[2][2] = wmma_bf16_safe(fa2, fb_c, acc[2][2]);
+      acc[3][2] = wmma_bf16_safe(fa3, fb_c, acc[3][2]);
       __builtin_amdgcn_sched_barrier(0);
-      acc[0][3] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, fb_n, acc[0][3]);
-      acc[1][3] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, fb_n, acc[1][3]);
-      acc[2][3] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa2, fb_n, acc[2][3]);
-      acc[3][3] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa3, fb_n, acc[3][3]);
+      acc[0][3] = wmma_bf16_safe(fa0, fb_n, acc[0][3]);
+      acc[1][3] = wmma_bf16_safe(fa1, fb_n, acc[1][3]);
+      acc[2][3] = wmma_bf16_safe(fa2, fb_n, acc[2][3]);
+      acc[3][3] = wmma_bf16_safe(fa3, fb_n, acc[3][3]);
       __builtin_amdgcn_sched_barrier(0);
     }
 
@@ -2151,8 +2158,8 @@ __device__ __forceinline__ void mxfp4_wmma_gather_w1w3_swiglu_aq_impl(
       bf16x16 fa  = __builtin_bit_cast(bf16x16, FragPack{ap[0], ap[1]});
       bf16x16 fb1 = __builtin_bit_cast(bf16x16, FragPack{b1p[0], b1p[1]});
       bf16x16 fb3 = __builtin_bit_cast(bf16x16, FragPack{b3p[0], b3p[1]});
-      acc_g = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa, fb1, acc_g);
-      acc_u = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa, fb3, acc_u);
+      acc_g = wmma_bf16_safe(fa, fb1, acc_g);
+      acc_u = wmma_bf16_safe(fa, fb3, acc_u);
     }
 
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
@@ -2348,10 +2355,10 @@ void k_mxfp4_wmma_gather_w1w3_swiglu_aq_64(
       bf16x16 fb11 = __builtin_bit_cast(bf16x16, FragPack{b1p1[0], b1p1[1]});
       bf16x16 fb31 = __builtin_bit_cast(bf16x16, FragPack{b3p1[0], b3p1[1]});
       __builtin_amdgcn_sched_barrier(0);
-      acc_g[0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa, fb10, acc_g[0]);
-      acc_u[0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa, fb30, acc_u[0]);
-      acc_g[1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa, fb11, acc_g[1]);
-      acc_u[1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa, fb31, acc_u[1]);
+      acc_g[0] = wmma_bf16_safe(fa, fb10, acc_g[0]);
+      acc_u[0] = wmma_bf16_safe(fa, fb30, acc_u[0]);
+      acc_g[1] = wmma_bf16_safe(fa, fb11, acc_g[1]);
+      acc_u[1] = wmma_bf16_safe(fa, fb31, acc_u[1]);
       __builtin_amdgcn_sched_barrier(0);
     }
 
@@ -2589,29 +2596,29 @@ void k_mxfp4_wmma_gather_w1w3_swiglu_aq_128(
       bf16x16 fb_c = __builtin_bit_cast(bf16x16, FragPack{b1p0[0], b1p0[1]});
       bf16x16 fb_n = __builtin_bit_cast(bf16x16, FragPack{b3p0[0], b3p0[1]});
       __builtin_amdgcn_sched_barrier(0);
-      acc_g[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, fb_c, acc_g[0][0]);
-      acc_g[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, fb_c, acc_g[1][0]);
-      acc_g[2][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa2, fb_c, acc_g[2][0]);
-      acc_g[3][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa3, fb_c, acc_g[3][0]);
+      acc_g[0][0] = wmma_bf16_safe(fa0, fb_c, acc_g[0][0]);
+      acc_g[1][0] = wmma_bf16_safe(fa1, fb_c, acc_g[1][0]);
+      acc_g[2][0] = wmma_bf16_safe(fa2, fb_c, acc_g[2][0]);
+      acc_g[3][0] = wmma_bf16_safe(fa3, fb_c, acc_g[3][0]);
       const u32x4* b1p1 = reinterpret_cast<const u32x4*>(&smem.mm.b1[wn + 16 + lane16][kk]);
       fb_c = __builtin_bit_cast(bf16x16, FragPack{b1p1[0], b1p1[1]});
       __builtin_amdgcn_sched_barrier(0);
-      acc_u[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, fb_n, acc_u[0][0]);
-      acc_u[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, fb_n, acc_u[1][0]);
-      acc_u[2][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa2, fb_n, acc_u[2][0]);
-      acc_u[3][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa3, fb_n, acc_u[3][0]);
+      acc_u[0][0] = wmma_bf16_safe(fa0, fb_n, acc_u[0][0]);
+      acc_u[1][0] = wmma_bf16_safe(fa1, fb_n, acc_u[1][0]);
+      acc_u[2][0] = wmma_bf16_safe(fa2, fb_n, acc_u[2][0]);
+      acc_u[3][0] = wmma_bf16_safe(fa3, fb_n, acc_u[3][0]);
       const u32x4* b3p1 = reinterpret_cast<const u32x4*>(&smem.mm.b3[wn + 16 + lane16][kk]);
       fb_n = __builtin_bit_cast(bf16x16, FragPack{b3p1[0], b3p1[1]});
       __builtin_amdgcn_sched_barrier(0);
-      acc_g[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, fb_c, acc_g[0][1]);
-      acc_g[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, fb_c, acc_g[1][1]);
-      acc_g[2][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa2, fb_c, acc_g[2][1]);
-      acc_g[3][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa3, fb_c, acc_g[3][1]);
+      acc_g[0][1] = wmma_bf16_safe(fa0, fb_c, acc_g[0][1]);
+      acc_g[1][1] = wmma_bf16_safe(fa1, fb_c, acc_g[1][1]);
+      acc_g[2][1] = wmma_bf16_safe(fa2, fb_c, acc_g[2][1]);
+      acc_g[3][1] = wmma_bf16_safe(fa3, fb_c, acc_g[3][1]);
       __builtin_amdgcn_sched_barrier(0);
-      acc_u[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, fb_n, acc_u[0][1]);
-      acc_u[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, fb_n, acc_u[1][1]);
-      acc_u[2][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa2, fb_n, acc_u[2][1]);
-      acc_u[3][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa3, fb_n, acc_u[3][1]);
+      acc_u[0][1] = wmma_bf16_safe(fa0, fb_n, acc_u[0][1]);
+      acc_u[1][1] = wmma_bf16_safe(fa1, fb_n, acc_u[1][1]);
+      acc_u[2][1] = wmma_bf16_safe(fa2, fb_n, acc_u[2][1]);
+      acc_u[3][1] = wmma_bf16_safe(fa3, fb_n, acc_u[3][1]);
       __builtin_amdgcn_sched_barrier(0);
     }
 
@@ -2805,17 +2812,17 @@ __device__ __forceinline__ void mxfp4_wmma_w2_scatter_tile_impl(
         bf16x16 fa0 = __builtin_bit_cast(bf16x16, FragPack{ap0[0], ap0[1]});
         bf16x16 fa1 = __builtin_bit_cast(bf16x16, FragPack{ap1[0], ap1[1]});
         __builtin_amdgcn_sched_barrier(0);
-        acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, fb0, acc[0][0]);
-        acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, fb0, acc[1][0]);
-        acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, fb1, acc[0][1]);
-        acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, fb1, acc[1][1]);
+        acc[0][0] = wmma_bf16_safe(fa0, fb0, acc[0][0]);
+        acc[1][0] = wmma_bf16_safe(fa1, fb0, acc[1][0]);
+        acc[0][1] = wmma_bf16_safe(fa0, fb1, acc[0][1]);
+        acc[1][1] = wmma_bf16_safe(fa1, fb1, acc[1][1]);
         __builtin_amdgcn_sched_barrier(0);
       } else {
         const u32x4* ap0 = reinterpret_cast<const u32x4*>(&sA[wm + lane16][kk]);
         bf16x16 fa0 = __builtin_bit_cast(bf16x16, FragPack{ap0[0], ap0[1]});
         __builtin_amdgcn_sched_barrier(0);
-        acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, fb0, acc[0][0]);
-        acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, fb1, acc[0][1]);
+        acc[0][0] = wmma_bf16_safe(fa0, fb0, acc[0][0]);
+        acc[0][1] = wmma_bf16_safe(fa0, fb1, acc[0][1]);
         __builtin_amdgcn_sched_barrier(0);
       }
     }
@@ -3025,29 +3032,29 @@ void k_mxfp4_wmma_w2_scatter_add(
       bf16x16 fb_c = __builtin_bit_cast(bf16x16, FragPack{bp0[0], bp0[1]});
       bf16x16 fb_n = __builtin_bit_cast(bf16x16, FragPack{bp1[0], bp1[1]});
       __builtin_amdgcn_sched_barrier(0);
-      acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, fb_c, acc[0][0]);
-      acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, fb_c, acc[1][0]);
-      acc[2][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa2, fb_c, acc[2][0]);
-      acc[3][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa3, fb_c, acc[3][0]);
+      acc[0][0] = wmma_bf16_safe(fa0, fb_c, acc[0][0]);
+      acc[1][0] = wmma_bf16_safe(fa1, fb_c, acc[1][0]);
+      acc[2][0] = wmma_bf16_safe(fa2, fb_c, acc[2][0]);
+      acc[3][0] = wmma_bf16_safe(fa3, fb_c, acc[3][0]);
       const u32x4* bp2 = reinterpret_cast<const u32x4*>(&sB[wn + 32 + lane16][kk]);
       fb_c = __builtin_bit_cast(bf16x16, FragPack{bp2[0], bp2[1]});
       __builtin_amdgcn_sched_barrier(0);
-      acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, fb_n, acc[0][1]);
-      acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, fb_n, acc[1][1]);
-      acc[2][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa2, fb_n, acc[2][1]);
-      acc[3][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa3, fb_n, acc[3][1]);
+      acc[0][1] = wmma_bf16_safe(fa0, fb_n, acc[0][1]);
+      acc[1][1] = wmma_bf16_safe(fa1, fb_n, acc[1][1]);
+      acc[2][1] = wmma_bf16_safe(fa2, fb_n, acc[2][1]);
+      acc[3][1] = wmma_bf16_safe(fa3, fb_n, acc[3][1]);
       const u32x4* bp3 = reinterpret_cast<const u32x4*>(&sB[wn + 48 + lane16][kk]);
       fb_n = __builtin_bit_cast(bf16x16, FragPack{bp3[0], bp3[1]});
       __builtin_amdgcn_sched_barrier(0);
-      acc[0][2] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, fb_c, acc[0][2]);
-      acc[1][2] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, fb_c, acc[1][2]);
-      acc[2][2] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa2, fb_c, acc[2][2]);
-      acc[3][2] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa3, fb_c, acc[3][2]);
+      acc[0][2] = wmma_bf16_safe(fa0, fb_c, acc[0][2]);
+      acc[1][2] = wmma_bf16_safe(fa1, fb_c, acc[1][2]);
+      acc[2][2] = wmma_bf16_safe(fa2, fb_c, acc[2][2]);
+      acc[3][2] = wmma_bf16_safe(fa3, fb_c, acc[3][2]);
       __builtin_amdgcn_sched_barrier(0);
-      acc[0][3] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, fb_n, acc[0][3]);
-      acc[1][3] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, fb_n, acc[1][3]);
-      acc[2][3] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa2, fb_n, acc[2][3]);
-      acc[3][3] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa3, fb_n, acc[3][3]);
+      acc[0][3] = wmma_bf16_safe(fa0, fb_n, acc[0][3]);
+      acc[1][3] = wmma_bf16_safe(fa1, fb_n, acc[1][3]);
+      acc[2][3] = wmma_bf16_safe(fa2, fb_n, acc[2][3]);
+      acc[3][3] = wmma_bf16_safe(fa3, fb_n, acc[3][3]);
       __builtin_amdgcn_sched_barrier(0);
     }
 
@@ -3118,12 +3125,6 @@ __device__ __forceinline__ void unpack_e2m1_8_scaled_v2(
   uint32_t lo47 = __builtin_amdgcn_perm(l_hi, l_lo, m47);
   p2 = __builtin_amdgcn_perm(hi47, lo47, 0x05010400u);
   p3 = __builtin_amdgcn_perm(hi47, lo47, 0x07030602u);
-}
-
-__device__ __forceinline__ f32x8 wmma_bf16_safe(bf16x16 a, bf16x16 b, f32x8 c) {
-  f32x8 r = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
-  asm volatile("" : "+v"(r));
-  return r;
 }
 
 // Single-launch grouped gather for up to 32 direct_x experts into contiguous p_xgath!
@@ -3296,7 +3297,8 @@ void k_mxfp4_grouped_w1w3_swiglu_aq_128(
 
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
-#pragma unroll 1
+    // Wave 39 (Lane 2): Unrolled ks=0..3 + sched_group_barrier lockstep WMMA||DS_READ (kills ks-entry LDS pileup!)
+#pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
       const int kk = ks * 16;
       const u32x4* ap0  = reinterpret_cast<const u32x4*>(&smem.mm.a[wm + 0  + lane16][kk]);
@@ -3305,37 +3307,37 @@ void k_mxfp4_grouped_w1w3_swiglu_aq_128(
       const u32x4* ap3  = reinterpret_cast<const u32x4*>(&smem.mm.a[wm + 48 + lane16][kk]);
       const u32x4* b1p0 = reinterpret_cast<const u32x4*>(&smem.mm.b1[wn + 0  + lane16][kk]);
       const u32x4* b3p0 = reinterpret_cast<const u32x4*>(&smem.mm.b3[wn + 0  + lane16][kk]);
-      bf16x16 fa0 = __builtin_bit_cast(bf16x16, FragPack{ap0[0], ap0[1]});
-      bf16x16 fa1 = __builtin_bit_cast(bf16x16, FragPack{ap1[0], ap1[1]});
-      bf16x16 fa2 = __builtin_bit_cast(bf16x16, FragPack{ap2[0], ap2[1]});
-      bf16x16 fa3 = __builtin_bit_cast(bf16x16, FragPack{ap3[0], ap3[1]});
+      bf16x16 fa0  = __builtin_bit_cast(bf16x16, FragPack{ap0[0], ap0[1]});
+      bf16x16 fa1  = __builtin_bit_cast(bf16x16, FragPack{ap1[0], ap1[1]});
+      bf16x16 fa2  = __builtin_bit_cast(bf16x16, FragPack{ap2[0], ap2[1]});
+      bf16x16 fa3  = __builtin_bit_cast(bf16x16, FragPack{ap3[0], ap3[1]});
       bf16x16 fb_c = __builtin_bit_cast(bf16x16, FragPack{b1p0[0], b1p0[1]});
       bf16x16 fb_n = __builtin_bit_cast(bf16x16, FragPack{b3p0[0], b3p0[1]});
-      __builtin_amdgcn_sched_barrier(0);
       acc_g[0][0] = wmma_bf16_safe(fa0, fb_c, acc_g[0][0]);
       acc_g[1][0] = wmma_bf16_safe(fa1, fb_c, acc_g[1][0]);
       acc_g[2][0] = wmma_bf16_safe(fa2, fb_c, acc_g[2][0]);
       acc_g[3][0] = wmma_bf16_safe(fa3, fb_c, acc_g[3][0]);
       const u32x4* b1p1 = reinterpret_cast<const u32x4*>(&smem.mm.b1[wn + 16 + lane16][kk]);
       fb_c = __builtin_bit_cast(bf16x16, FragPack{b1p1[0], b1p1[1]});
-      __builtin_amdgcn_sched_barrier(0);
       acc_u[0][0] = wmma_bf16_safe(fa0, fb_n, acc_u[0][0]);
       acc_u[1][0] = wmma_bf16_safe(fa1, fb_n, acc_u[1][0]);
       acc_u[2][0] = wmma_bf16_safe(fa2, fb_n, acc_u[2][0]);
       acc_u[3][0] = wmma_bf16_safe(fa3, fb_n, acc_u[3][0]);
       const u32x4* b3p1 = reinterpret_cast<const u32x4*>(&smem.mm.b3[wn + 16 + lane16][kk]);
       fb_n = __builtin_bit_cast(bf16x16, FragPack{b3p1[0], b3p1[1]});
-      __builtin_amdgcn_sched_barrier(0);
       acc_g[0][1] = wmma_bf16_safe(fa0, fb_c, acc_g[0][1]);
       acc_g[1][1] = wmma_bf16_safe(fa1, fb_c, acc_g[1][1]);
       acc_g[2][1] = wmma_bf16_safe(fa2, fb_c, acc_g[2][1]);
       acc_g[3][1] = wmma_bf16_safe(fa3, fb_c, acc_g[3][1]);
-      __builtin_amdgcn_sched_barrier(0);
       acc_u[0][1] = wmma_bf16_safe(fa0, fb_n, acc_u[0][1]);
       acc_u[1][1] = wmma_bf16_safe(fa1, fb_n, acc_u[1][1]);
       acc_u[2][1] = wmma_bf16_safe(fa2, fb_n, acc_u[2][1]);
       acc_u[3][1] = wmma_bf16_safe(fa3, fb_n, acc_u[3][1]);
-      __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+      for (int s = 0; s < 16; ++s) {
+        __builtin_amdgcn_sched_group_barrier(0x0008, 1, 0); // 1x v_wmma (32 cyc)
+        __builtin_amdgcn_sched_group_barrier(0x0100, 1, 0); // 1x ds_load_b128 hidden behind v_wmma!
+      }
     }
 
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
@@ -3699,7 +3701,8 @@ void k_mxfp4_grouped_w2_scatter_128x256(
 
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
-#pragma unroll 1
+    // Wave 39 (Lane 2): Unrolled ks=0..3 + sched_group_barrier lockstep WMMA||DS_READ (kills ks-entry LDS pileup!)
+#pragma unroll
     for (int ks = 0; ks < 4; ++ks) {
       const int kk = ks * 16;
       const u32x4* ap0 = reinterpret_cast<const u32x4*>(&smem.mm.a[wm + 0  + lane16][kk]);
@@ -3708,37 +3711,37 @@ void k_mxfp4_grouped_w2_scatter_128x256(
       const u32x4* ap3 = reinterpret_cast<const u32x4*>(&smem.mm.a[wm + 48 + lane16][kk]);
       const u32x4* bp0 = reinterpret_cast<const u32x4*>(&smem.mm.b[wn + 0  + lane16][kk]);
       const u32x4* bp1 = reinterpret_cast<const u32x4*>(&smem.mm.b[wn + 16 + lane16][kk]);
-      bf16x16 fa0 = __builtin_bit_cast(bf16x16, FragPack{ap0[0], ap0[1]});
-      bf16x16 fa1 = __builtin_bit_cast(bf16x16, FragPack{ap1[0], ap1[1]});
-      bf16x16 fa2 = __builtin_bit_cast(bf16x16, FragPack{ap2[0], ap2[1]});
-      bf16x16 fa3 = __builtin_bit_cast(bf16x16, FragPack{ap3[0], ap3[1]});
+      bf16x16 fa0  = __builtin_bit_cast(bf16x16, FragPack{ap0[0], ap0[1]});
+      bf16x16 fa1  = __builtin_bit_cast(bf16x16, FragPack{ap1[0], ap1[1]});
+      bf16x16 fa2  = __builtin_bit_cast(bf16x16, FragPack{ap2[0], ap2[1]});
+      bf16x16 fa3  = __builtin_bit_cast(bf16x16, FragPack{ap3[0], ap3[1]});
       bf16x16 fb_c = __builtin_bit_cast(bf16x16, FragPack{bp0[0], bp0[1]});
       bf16x16 fb_n = __builtin_bit_cast(bf16x16, FragPack{bp1[0], bp1[1]});
-      __builtin_amdgcn_sched_barrier(0);
       acc[0][0] = wmma_bf16_safe(fa0, fb_c, acc[0][0]);
       acc[1][0] = wmma_bf16_safe(fa1, fb_c, acc[1][0]);
       acc[2][0] = wmma_bf16_safe(fa2, fb_c, acc[2][0]);
       acc[3][0] = wmma_bf16_safe(fa3, fb_c, acc[3][0]);
       const u32x4* bp2 = reinterpret_cast<const u32x4*>(&smem.mm.b[wn + 32 + lane16][kk]);
       fb_c = __builtin_bit_cast(bf16x16, FragPack{bp2[0], bp2[1]});
-      __builtin_amdgcn_sched_barrier(0);
       acc[0][1] = wmma_bf16_safe(fa0, fb_n, acc[0][1]);
       acc[1][1] = wmma_bf16_safe(fa1, fb_n, acc[1][1]);
       acc[2][1] = wmma_bf16_safe(fa2, fb_n, acc[2][1]);
       acc[3][1] = wmma_bf16_safe(fa3, fb_n, acc[3][1]);
       const u32x4* bp3 = reinterpret_cast<const u32x4*>(&smem.mm.b[wn + 48 + lane16][kk]);
       fb_n = __builtin_bit_cast(bf16x16, FragPack{bp3[0], bp3[1]});
-      __builtin_amdgcn_sched_barrier(0);
       acc[0][2] = wmma_bf16_safe(fa0, fb_c, acc[0][2]);
       acc[1][2] = wmma_bf16_safe(fa1, fb_c, acc[1][2]);
       acc[2][2] = wmma_bf16_safe(fa2, fb_c, acc[2][2]);
       acc[3][2] = wmma_bf16_safe(fa3, fb_c, acc[3][2]);
-      __builtin_amdgcn_sched_barrier(0);
       acc[0][3] = wmma_bf16_safe(fa0, fb_n, acc[0][3]);
       acc[1][3] = wmma_bf16_safe(fa1, fb_n, acc[1][3]);
       acc[2][3] = wmma_bf16_safe(fa2, fb_n, acc[2][3]);
       acc[3][3] = wmma_bf16_safe(fa3, fb_n, acc[3][3]);
-      __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+      for (int s = 0; s < 16; ++s) {
+        __builtin_amdgcn_sched_group_barrier(0x0008, 1, 0); // 1x v_wmma (32 cyc)
+        __builtin_amdgcn_sched_group_barrier(0x0100, 1, 0); // 1x ds_load_b128 hidden behind v_wmma!
+      }
     }
 
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
