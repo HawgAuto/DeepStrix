@@ -600,7 +600,10 @@ int ExpertCache::alloc_slot_locked(bool need_raw, bool is_prefill, bool allow_ev
   };
 
   auto claim_victim = [&](int victim) -> int {
-    expert_to_slot_.erase(slots_[victim].expert_id);
+    if (slots_[victim].expert_id >= 0) {
+      dev_meta_clear_locked(slots_[victim].expert_id);
+      expert_to_slot_.erase(slots_[victim].expert_id);
+    }
     slots_[victim].expert_id = -1;
     slots_[victim].state = SlotState::Free;
     slot_ready_flags_[victim].store(0u, std::memory_order_release);
@@ -670,13 +673,7 @@ int ExpertCache::alloc_slot_locked(bool need_raw, bool is_prefill, bool allow_ev
     }
   }
   if (demoted_victim >= 0) {
-    expert_to_slot_.erase(slots_[demoted_victim].expert_id);
-    slots_[demoted_victim].expert_id = -1;
-    slots_[demoted_victim].state = SlotState::Free;
-    slots_[demoted_victim].hit_count = 0;
-    slots_[demoted_victim].promoted = false;
-    slots_[demoted_victim].demoted = false;
-    return demoted_victim;
+    return claim_victim(demoted_victim);
   }
 
   // 2Q LRU: cap probationary A1in at 20% of pool slots (classic 2Q! 55% was dead code whenever Am > 45%!)
@@ -695,13 +692,7 @@ int ExpertCache::alloc_slot_locked(bool need_raw, bool is_prefill, bool allow_ev
   }
   const int a1in_budget = std::max(8, pool_size / 5);
   if (a1in_victim >= 0 && (a1in_count >= a1in_budget || !allow_evict_am || max_evict_layer >= 0)) {
-    expert_to_slot_.erase(slots_[a1in_victim].expert_id);
-    slots_[a1in_victim].expert_id = -1;
-    slots_[a1in_victim].state = SlotState::Free;
-    slots_[a1in_victim].hit_count = 0;
-    slots_[a1in_victim].promoted = false;
-    slots_[a1in_victim].demoted = false;
-    return a1in_victim;
+    return claim_victim(a1in_victim);
   }
   if (!allow_evict_am) {
     return -1; // Never allow speculative prefetch to evict proven hot Am experts!
@@ -735,13 +726,88 @@ int ExpertCache::alloc_slot_locked(bool need_raw, bool is_prefill, bool allow_ev
       best_tick = slots_[s].lru_tick;
     }
   }
-  expert_to_slot_.erase(slots_[victim].expert_id);
-  slots_[victim].expert_id = -1;
-  slots_[victim].state = SlotState::Free;
-  slots_[victim].hit_count = 0;
-  slots_[victim].promoted = false;
-  slots_[victim].demoted = false;
-  return victim;
+  return claim_victim(victim);
+}
+
+void ExpertCache::dev_meta_clear_locked(int expert_id) {
+  if (!dev_meta_ || expert_id < 0 || expert_id >= Config::TOTAL_ROUTED_EXPERTS) return;
+  auto& m = dev_meta_[expert_id];
+  m.slot_id = -1;
+  m.state_gen = 0u;
+  cache_write_gen_.fetch_add(1, std::memory_order_release);
+}
+
+void ExpertCache::dev_meta_landed_locked(int slot_id, int expert_id, uint64_t gen) {
+  if (!dev_meta_ || expert_id < 0 || expert_id >= Config::TOTAL_ROUTED_EXPERTS) return;
+  const auto& ep = slots_[slot_id].ptrs;
+  auto& m = dev_meta_[expert_id];
+  m.w1_code_off  = static_cast<uint64_t>(ep.w1_code  - base_);
+  m.w1_scale_off = static_cast<uint64_t>(ep.w1_scale - base_);
+  m.w3_code_off  = static_cast<uint64_t>(ep.w3_code  - base_);
+  m.w3_scale_off = static_cast<uint64_t>(ep.w3_scale - base_);
+  m.w2_code_off  = static_cast<uint64_t>(ep.w2_code  - base_);
+  m.w2_scale_off = static_cast<uint64_t>(ep.w2_scale - base_);
+  m.pal32        = ep.pal32;
+  m.slot_id      = slot_id;
+  m.state_gen    = static_cast<uint32_t>(gen ? gen : 1ULL);
+}
+
+void ExpertCache::attach_device_meta(DeviceExpertMeta* meta_ptr) {
+  std::lock_guard<std::mutex> lk(mu_);
+  dev_meta_ = meta_ptr;
+  if (!dev_meta_) return;
+  for (int e = 0; e < Config::TOTAL_ROUTED_EXPERTS; ++e) {
+    dev_meta_[e] = DeviceExpertMeta{};
+  }
+  const uint64_t g = cache_write_gen_.fetch_add(1, std::memory_order_acq_rel) + 1ULL;
+  for (int s = 0; s < num_slots_; ++s) {
+    const auto& sl = slots_[s];
+    if (sl.state == SlotState::Landed && sl.expert_id >= 0 && sl.expert_id < Config::TOTAL_ROUTED_EXPERTS) {
+      dev_meta_landed_locked(s, sl.expert_id, g);
+    }
+  }
+}
+
+bool ExpertCache::is_quiescent() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return io_inflight_.load(std::memory_order_acquire) == 0 &&
+         demand_q_.empty() && pred_q_.empty() && bg_q_.empty();
+}
+
+void ExpertCache::replay_warm_pass(const int32_t* pass_eids, const int32_t* pass_credits,
+                                   int start_layer, int n_layers) {
+  if (n_layers <= 0) return;
+  std::lock_guard<std::mutex> lk(mu_);
+  for (int li = 0; li < n_layers; ++li) {
+    const int l = start_layer + li;
+    const int32_t* eids = pass_eids + l * Config::TOP_K;
+    for (int k = 0; k < Config::TOP_K; ++k) {
+      const int eid = eids[k];
+      auto it = expert_to_slot_.find(eid);
+      if (it == expert_to_slot_.end()) continue;
+      auto& sl = slots_[it->second];
+      if (sl.state != SlotState::Landed) continue;
+      sl.lru_tick = ++lru_clock_;
+      sl.hit_count++;
+      if (cur_prompt_id_ > 0) sl.last_prompt_id = cur_prompt_id_;
+      if (sl.hit_count >= 2) sl.promoted = true;
+      sl.demoted = false;
+      sl.use_count += decay_scale_;
+      stats_.demand_hits++;
+    }
+    if (pass_credits) {
+      const int32_t* creds = pass_credits + l * Config::TOP_K;
+      for (int k = 0; k < Config::TOP_K; ++k) {
+        const int cid = creds[k];
+        auto it = expert_to_slot_.find(cid);
+        if (it == expert_to_slot_.end()) continue;
+        auto& sl = slots_[it->second];
+        if (sl.state != SlotState::Landed) continue;
+        sl.lru_tick = ++lru_clock_;
+        sl.use_count += 0.35f * decay_scale_;
+      }
+    }
+  }
 }
 
 void ExpertCache::free_slot_locked(int slot_id) {
@@ -749,6 +815,7 @@ void ExpertCache::free_slot_locked(int slot_id) {
   if (sl.expert_id >= 0) {
     auto it = expert_to_slot_.find(sl.expert_id);
     if (it != expert_to_slot_.end() && it->second == slot_id) {
+      dev_meta_clear_locked(sl.expert_id);
       expert_to_slot_.erase(it);
     }
   }
@@ -1442,7 +1509,10 @@ uint8_t* ExpertCache::acquire_prefill_ring(size_t& out_bytes, int& out_ring_slot
           auto& sl = slots_[sid];
           if (sl.expert_id >= 0) {
             auto eit = expert_to_slot_.find(sl.expert_id);
-            if (eit != expert_to_slot_.end() && eit->second == sid) expert_to_slot_.erase(eit);
+            if (eit != expert_to_slot_.end() && eit->second == sid) {
+              dev_meta_clear_locked(sl.expert_id);
+              expert_to_slot_.erase(eit);
+            }
           }
           sl.expert_id = -1;
           sl.state = SlotState::Free;
@@ -1660,6 +1730,8 @@ bool ExpertCache::promote_from_prefill_ring(int cur_layer, int expert_id, int ri
       rsl.ptrs = make_ptrs(ring_sid, expert_id);
       slot_ready_flags_[ring_sid].store(3u, std::memory_order_release);
       expert_to_slot_[expert_id] = ring_sid;
+      uint64_t g_sw = cache_write_gen_.fetch_add(1, std::memory_order_acq_rel) + 1ULL;
+      dev_meta_landed_locked(ring_sid, expert_id, g_sw);
 
       // Move unpinned idle victim dst_sid into borrowed_ring_sids_[ring_idx] -> IMMEDIATELY ready for next NVMe read!
       auto& dsl = slots_[dst_sid];
@@ -1703,6 +1775,8 @@ bool ExpertCache::promote_from_prefill_ring(int cur_layer, int expert_id, int ri
     dsl.demoted = false;
     dsl.ptrs = make_ptrs(dst_sid, expert_id);
     expert_to_slot_[expert_id] = dst_sid;
+    uint64_t g_cp = cache_write_gen_.fetch_add(1, std::memory_order_acq_rel) + 1ULL;
+    dev_meta_landed_locked(dst_sid, expert_id, g_cp);
   }
   return true;
 }
@@ -1941,6 +2015,7 @@ void ExpertCache::io_thread_main() {
         else if (pc.prio == 1) pred_inflight++;
         else bg_inflight++;
         total_inflight++;
+        io_inflight_.fetch_add(1, std::memory_order_release);
         inflight_slots[id] = std::move(pc);
 
         const Piece& ref = inflight_slots[id];
@@ -2052,6 +2127,7 @@ void ExpertCache::io_thread_main() {
         int res = done_batch[di].res;
         free_ids.push_back(id);
         total_inflight--;
+        io_inflight_.fetch_sub(1, std::memory_order_release);
         if (pc.prio == 0) {
           demand_inflight--;
           demand_pending_pieces_.fetch_sub(1, std::memory_order_relaxed);
@@ -2092,10 +2168,11 @@ void ExpertCache::io_thread_main() {
         }
         int tot = job.total_left.fetch_sub(1, std::memory_order_acq_rel) - 1;
         if (tot == 0) {
-          cache_write_gen_.fetch_add(1, std::memory_order_release);
+          uint64_t g_land = cache_write_gen_.fetch_add(1, std::memory_order_acq_rel) + 1ULL;
           auto& sl = slots_[pc.slot_id];
           sl.state = SlotState::Landed;
           slot_ready_flags_[pc.slot_id].store(3u, std::memory_order_release);
+          dev_meta_landed_locked(pc.slot_id, sl.expert_id, g_land);
           sl.job.reset();
           notify_waiters = true;
         }

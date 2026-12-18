@@ -348,6 +348,25 @@ class FullBoxKernels {
                              const FbBuf& x_bf16, const FbBuf& markov_embed,
                              int step, int init_tok, int V, int D, int R);
 
+  // Wave 46A: Adaptive WarmSuperGraph40L + 5x8L Super-Chunks (0-VGPR s_load_b32 glc bailout!)
+  void set_supergraph_bail(const FbBuf* bail_buf) { active_bail_buf_ = bail_buf; }
+  void router_topk_and_build_desc_t1(
+      const FbBuf& desc, size_t desc_off,
+      const FbBuf& topk_idx, const FbBuf& topk_w, const FbBuf& rank_idx,
+      const FbBuf& pass_eids, const FbBuf& pass_credits,
+      const FbBuf& bail_gpu, const FbBuf& bail_host, const FbBuf& cache_meta,
+      const FbBuf& logits, const FbBuf& bias,
+      int layer, int E, float route_scale);
+  void comp_cr2_step_indirect(
+      const FbBuf& comp_lat, const FbBuf& kv_state, const FbBuf& sc_state,
+      const FbBuf& cur_kv, const FbBuf& cur_sc, const FbBuf& norm_w,
+      const FbBuf& pos_buf, int D, float eps);
+  void comp_write_kv_idx_indirect(
+      const FbBuf& dst_comp_kv, const FbBuf& dst_idx_k,
+      const FbBuf& comp_lat, const FbBuf& idx_k_tmp, const FbBuf& idx_k_norm,
+      const FbBuf& cos_tab, const FbBuf& sin_tab, const FbBuf& pos_buf,
+      int cr, int HD, int ID, int rope_dim, float eps);
+
   // Zero-copy GPU <-> XDNA 2 NPU tile packers & unpackers
   uint64_t npu_pack_x_k128_sig(const FbBuf& dst_x, const FbBuf& out_x_sc,
                                const FbBuf& x_bf16, size_t x_off,
@@ -367,7 +386,11 @@ class FullBoxKernels {
   const FbKernel& npu_dec_router5() const { return k_npu_dec_router5_; }
 
  private:
+  inline iree_hal_buffer_ref_t bail_ref() const {
+    return (active_bail_buf_ && active_bail_buf_->valid()) ? active_bail_buf_->ref(0, 64) : dummy_buf_.ref(0, 64);
+  }
   IreeFullBox* fb_ = nullptr;
+  const FbBuf* active_bail_buf_ = nullptr;
   FbBuf dummy_buf_;  // 256 KiB dummy buffer for optional nullptr bindings!
   FbBuf splitk_buf_; // 3.01 MiB MALL-resident 4-way Split-K Flash-Decoding workspace!
 
@@ -528,6 +551,16 @@ class FullBoxKernels {
   FbKernel k_npu_pack_k128_;
   FbKernel k_npu_unpack_k128_[3]; // 0=bf16, 1=f32_set, 2=f32_accum
   FbKernel k_npu_pack_dec8_;
+  // Wave 46A Super-Graph kernels
+  FbKernel k_fp8_gemv_1_bf16_bail_;
+  FbKernel k_act_q_fp8_bail_;
+  FbKernel k_router_topk_build_desc_t1_;
+  FbKernel k_comp_cr2_step_ind_;
+  FbKernel k_comp_write_kv_idx_ind_;
+  FbKernel k_mhc_pre_rms_bail_;
+  FbKernel k_rmsnorm_bail_;
+  FbKernel k_engram_gate_bail_;
+  FbKernel k_bf16_t1_bf16_bail_;
 
   // 32-core AIE2P XDNA 2 NPU kernels (compiled by loom-compile!)
   FbKernel k_npu_wo_b_;

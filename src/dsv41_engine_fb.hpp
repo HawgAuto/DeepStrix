@@ -278,7 +278,12 @@ class Dsv41EngineFB {
   void build_head_screen();
 
   void run_layer_front(int l, int T, int start_pos);
-  void run_layer_ffn_decode(int l, int& T, int start_pos, bool allow_shed = false, int* spec_misses = nullptr);
+  void run_layer_ffn_decode(int l, int& T, int start_pos, bool allow_shed = false,
+                            int* spec_misses = nullptr, bool from_supergraph_bail = false);
+  // Wave 46A: Adaptive WarmSuperGraph40L (1 submit/pass) + 5x8L Super-Chunks!
+  void emit_super_layer_t1(int l);
+  iree_hal_command_buffer_t* build_super_chunk_t1(int l0, int l1, bool with_head, bool acquire_host);
+  bool run_supergraph_t1(int start_pos, std::vector<int32_t>& out_next_tokens, bool with_head);
   int32_t prefill_layerwise(const std::vector<int32_t>& prompt_tokens, int init_pos = 0,
                             int snap_pos = 0, const std::vector<int32_t>* full_prompt_for_snap = nullptr);
   int32_t prefill_layer_first(const std::vector<int32_t>& prompt_tokens, int init_pos = 0);
@@ -337,6 +342,9 @@ class Dsv41EngineFB {
   iree_hal_command_buffer_t* cmd_dspark_pre_[Config::NUM_DRAFT_LAYERS] = {};
   iree_hal_command_buffer_t* cmd_dspark_post_[Config::NUM_DRAFT_LAYERS] = {};
   iree_hal_command_buffer_t* cmd_dspark_all_[Config::DSPARK_BLOCK_SIZE][2] = {}; // [take-1][v_short]
+  // Wave 46A: WarmSuperGraph40L [with_head] + 5x8L Super-Chunks [chunk][with_head][need_acq]
+  iree_hal_command_buffer_t* cmd_super_40L_[2] = {};
+  iree_hal_command_buffer_t* cmd_super_8L_[5][2][2] = {};
   uint64_t last_rtr_sig_ = 0;
   uint8_t recent_miss_ring_[16] = {};
   int recent_miss_pos_ = 0;
@@ -389,6 +397,20 @@ class Dsv41EngineFB {
 
   // Indirect GPU-side decode position slots: [0]=decode start_pos, [1]=seed_dspark pos, [2]=draft_dspark main_pos
   FbBuf b_cur_pos_;
+  // Wave 46A: 960 KiB MALL cache directory + MTYPE_UC bailout & warm-pass replay mailboxes
+  struct alignas(64) SuperGraphBailState {
+    uint32_t failed = 0;
+    uint32_t fail_layer = 0;
+    uint32_t miss_mask = 0;
+    uint32_t layers_done = 0;
+    int32_t  _pad[12] = {};
+  };
+  static_assert(sizeof(SuperGraphBailState) == 64, "SuperGraphBailState must be 64 B");
+  FbBuf b_cache_meta_;    // [40 * 384] DeviceExpertMeta = 960 KiB
+  FbBuf b_bail_gpu_;      // 64 B in GL2-cached alloc_g (100% on-die GL2 broadcast hit for s_load_b32 glc!)
+  FbBuf b_bail_state_;    // 64 B in pool_host_mailbox_ (MTYPE_UC, written ONLY on bailout -> 0 GL2 flush!)
+  FbBuf b_pass_eids_;     // [40 * 6] int32 in pool_host_mailbox_ (MTYPE_UC)
+  FbBuf b_pass_credits_;  // [40 * 6] int32 in pool_host_mailbox_ (MTYPE_UC)
 
   // RoPE tables
   FbBuf b_cos_[2], b_sin_[2];
@@ -403,7 +425,7 @@ class Dsv41EngineFB {
 
   // Decode working buffers
   FbBuf b_h_, b_h_next_, b_x_, b_x_aq_, b_qr_, b_q_, b_kv_, b_attn_o_, b_oa_, b_sub_, b_mid_;
-  FbBuf b_eng_in_, b_eng_kv_, b_comp_lat_, b_idx_q_, b_idx_k_tmp_, b_idx_w_, b_idx_scores_;
+  FbBuf b_eng_in_, b_eng_in_l14_, b_eng_kv_, b_comp_lat_, b_idx_q_, b_idx_k_tmp_, b_idx_w_, b_idx_scores_;
   FbBuf b_comp_idxs_, b_cand_mask_;
   FbBuf b_pre_, b_pre_next_, b_post_, b_comb_, b_mhc_pmix_, b_mhc_pss_;
   FbBuf b_gate_, b_up_, b_gate_batch_, b_up_batch_, b_mid_batch_, b_batch_desc_;
@@ -471,6 +493,10 @@ class Dsv41EngineFB {
   double tr_dspark_ms_ = 0.0;
   uint64_t tr_fused_front_cnt_ = 0;
   uint64_t tr_fused_moe_cnt_ = 0;
+  uint64_t tr_sg40_ok_ = 0;
+  uint64_t tr_sg40_bail_ = 0;
+  uint64_t tr_sg8_ok_ = 0;
+  uint64_t tr_sg8_bail_ = 0;
 
   int cur_pos_ = 0;
   std::vector<FbBuf> rt_bufs_;

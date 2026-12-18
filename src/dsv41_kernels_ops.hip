@@ -28,6 +28,16 @@ __device__ __forceinline__ float dot2_bf16(uint32_t a, uint32_t b, float c) {
                                          __builtin_bit_cast(bf16x2, b), c, false);
 }
 
+// Wave 46A (Brief #6 §2 Guardrail #68): 0-VGPR K$-bypassing uniform scalar bailout check!
+__device__ __forceinline__ bool supergraph_bailed(const uint32_t* bail_failed) {
+  uint32_t v;
+  asm volatile(
+    "s_load_b32 %0, %1, 0x0 glc\n\t"
+    "s_waitcnt lgkmcnt(0)"
+    : "=s"(v) : "s"(bail_failed) : "memory");
+  return v != 0u;
+}
+
 __device__ __forceinline__ f32x8 wmma_bf16_safe_ops(bf16x16 a, bf16x16 b, f32x8 c) {
   f32x8 r = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
   asm volatile("" : "+v"(r));
@@ -169,7 +179,9 @@ void k_mhc_mixes_part_bf16(
     int slot,
     const uint16_t* __restrict__ x_bf16,
     const uint16_t* __restrict__ hc_fn,
+    const uint32_t* __restrict__ bail_failed,
     int D) {
+  if (supergraph_bailed(bail_failed)) return;
   float* partial_mix = dyn_mix ? dyn_mix : g_mhc_part_mix[slot];
   float* partial_ss  = dyn_ss  ? dyn_ss  : g_mhc_part_ss[slot];
   __shared__ float s_w[8];
@@ -1081,7 +1093,9 @@ extern "C" __global__ void k_mhc_post_f32(
     const uint16_t* __restrict__ res_bf16,
     const float* __restrict__ post,
     const float* __restrict__ comb,
+    const uint32_t* __restrict__ bail_failed,
     int T, int D) {
+  if (supergraph_bailed(bail_failed)) return;
   d_mhc_post_impl<true>(out_bf16, sub_f32, res_bf16, post, comb, T, D);
 }
 
@@ -1915,7 +1929,9 @@ void k_compressor_pool2_batch(
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_hc_mean_strided(
     uint16_t* __restrict__ out, const uint16_t* __restrict__ h,
+    const uint32_t* __restrict__ bail_failed,
     int T, int D, int ti_slot) {
+  if (supergraph_bailed(bail_failed)) return;
   int d = blockIdx.x * blockDim.x + threadIdx.x;
   int t = blockIdx.y;
   if (d >= D || t >= T) return;
@@ -2549,7 +2565,9 @@ void k_head_screen_4bit_t1(
     const uint8_t* __restrict__ w_hi4,
     const uint16_t* __restrict__ w_scale_bf16,
     const float* __restrict__ row_err4_l2,
+    const uint32_t* __restrict__ bail_failed,
     int V, int D) {
+  if (supergraph_bailed(bail_failed)) return;
   __shared__ float s_xsum[160];
   __shared__ float s_lmax[8];
   const int tid = threadIdx.x;
@@ -3020,7 +3038,9 @@ void k_head_verify_exact_finish(
     int32_t* __restrict__ out_id,
     const float* __restrict__ part_val,
     const int32_t* __restrict__ part_idx,
+    const uint32_t* __restrict__ bail_failed,
     int T) {
+  if (supergraph_bailed(bail_failed)) return;
   const int t = blockIdx.x;
   const int lane = threadIdx.x; // 0..31
   if (t >= T) return;
@@ -3579,14 +3599,18 @@ extern "C" __global__ __launch_bounds__(256, 4) \
 void k_zf12_gemv_t##NT_VAL##_f32( \
     float* __restrict__ y, const uint16_t* __restrict__ x, \
     const uint8_t* __restrict__ data, const uint32_t* __restrict__ pal, \
-    const uint32_t* __restrict__ eoff, const uint32_t* __restrict__ eent, int N, int K) { \
+    const uint32_t* __restrict__ eoff, const uint32_t* __restrict__ eent, \
+    const uint32_t* __restrict__ bail_failed, int N, int K) { \
+  if (supergraph_bailed(bail_failed)) return; \
   d_zf12_gemv_mt_impl<NT_VAL, false>(y, x, data, pal, eoff, eent, N, K); \
 } \
 extern "C" __global__ __launch_bounds__(256, 4) \
 void k_zf12_gemv_t##NT_VAL##_bf16( \
     uint16_t* __restrict__ y, const uint16_t* __restrict__ x, \
     const uint8_t* __restrict__ data, const uint32_t* __restrict__ pal, \
-    const uint32_t* __restrict__ eoff, const uint32_t* __restrict__ eent, int N, int K) { \
+    const uint32_t* __restrict__ eoff, const uint32_t* __restrict__ eent, \
+    const uint32_t* __restrict__ bail_failed, int N, int K) { \
+  if (supergraph_bailed(bail_failed)) return; \
   d_zf12_gemv_mt_impl<NT_VAL, true>(y, x, data, pal, eoff, eent, N, K); \
 }
 DEF_ZF12_GEMV_MT(1)
@@ -5528,7 +5552,9 @@ void k_rmsnorm_aq(
     uint16_t* __restrict__ out,
     const uint16_t* __restrict__ x,
     const uint16_t* __restrict__ w,
+    const uint32_t* __restrict__ bail_failed,
     int D, float eps) {
+  if (supergraph_bailed(bail_failed)) return;
   __shared__ float s_ss[8];
   const int t = blockIdx.x;
   const int tid = threadIdx.x;
@@ -5660,7 +5686,9 @@ void k_kv_norm_rope_aq_write_win(
     const float* __restrict__ cos_tab,
     const float* __restrict__ sin_tab,
     const int32_t* __restrict__ pos_ptr,
+    const uint32_t* __restrict__ bail_failed,
     int head_dim, int rope_dim, int start_pos, int win_size, float eps) {
+  if (supergraph_bailed(bail_failed)) return;
   __shared__ float s_ss[8];
   const int t = blockIdx.x;
   const int tid = threadIdx.x;
@@ -5717,7 +5745,9 @@ void k_sparse_attn_rope_aq(
     const float* __restrict__ attn_sink,
     const float* __restrict__ cos_tab, const float* __restrict__ sin_tab,
     const int32_t* __restrict__ pos_ptr,
+    const uint32_t* __restrict__ bail_failed,
     int H, int D, int rope_dim, int start_pos, float scale) {
+  if (supergraph_bailed(bail_failed)) return;
   const int h = blockIdx.x;
   const int t = blockIdx.y;
   const int lane = threadIdx.x; // 0..31 -> dims [lane*16 .. lane*16+15]
@@ -6742,7 +6772,9 @@ void k_mhc_post_proj_nt(
     const float* __restrict__ post,
     const float* __restrict__ comb,
     const uint16_t* __restrict__ hc_fn,
+    const uint32_t* __restrict__ bail_failed,
     int D) {
+  if (supergraph_bailed(bail_failed)) return;
   __shared__ uint16_t s_h[4 * 128]; // 1 KiB LDS (exact for D=5120 / 40 = 128)
   __shared__ float s_ss[8];
 
@@ -6855,7 +6887,9 @@ void k_mhc_post_proj_nt_f32(
     const float* __restrict__ post,
     const float* __restrict__ comb,
     const uint16_t* __restrict__ hc_fn,
+    const uint32_t* __restrict__ bail_failed,
     int D) {
+  if (supergraph_bailed(bail_failed)) return;
   __shared__ uint16_t s_h[4 * 128];
   __shared__ float s_ss[8];
 
@@ -7236,7 +7270,9 @@ void k_mhc_sinkhorn_pre_rmsnorm_aq(
     const float* __restrict__ partial_ss,
     const float* __restrict__ hc_scale,
     const float* __restrict__ hc_base,
+    const uint32_t* __restrict__ bail_failed,
     int n_sk, int D, float rms_eps, float hc_eps, int sinkhorn_iters) {
+  if (supergraph_bailed(bail_failed)) return;
   d_mhc_sinkhorn_pre_rmsnorm_impl<false>(
       out_aq, nullptr, pre_out, post_out, comb_out,
       x_bf16, pre_in, norm_w, partial_mix, partial_ss, hc_scale, hc_base,
@@ -7257,7 +7293,9 @@ void k_mhc_sinkhorn_pre_rmsnorm_dual(
     const float* __restrict__ partial_ss,
     const float* __restrict__ hc_scale,
     const float* __restrict__ hc_base,
+    const uint32_t* __restrict__ bail_failed,
     int n_sk, int D, float rms_eps, float hc_eps, int sinkhorn_iters) {
+  if (supergraph_bailed(bail_failed)) return;
   d_mhc_sinkhorn_pre_rmsnorm_impl<true>(
       out_aq, out_bf16, pre_out, post_out, comb_out,
       x_bf16, pre_in, norm_w, partial_mix, partial_ss, hc_scale, hc_base,
@@ -7618,6 +7656,454 @@ void launch_npu_unpack_y_k128(
   } else {
     k_npu_unpack_y_k128<false, false><<<grid, 256, 0, stream>>>(out, y_i16, x_sc, w_sc, M_actual, N_actual, N_pad, sh_mult);
   }
+}
+
+// ===========================================================================
+// Wave 46A (Brief #6 §2): Adaptive WarmSuperGraph40L + 5x8L Super-Chunk Kernels
+//   1. k_router_topk_and_build_desc_t1  (1 WG, ~2.8 us, hidden behind sh_w2!)
+//   2. k_comp_cr2_step_indirect         (1 WG, indirect b_cur_pos_[0] cr=2 pool!)
+//   3. k_comp_write_kv_idx_indirect     (2 WGs, indirect b_cur_pos_[0] KV+idx_k!)
+//   4. Bailout wrappers for mhc_pre_rmsnorm, rmsnorm, engram_gate, bf16_t1!
+// ===========================================================================
+struct DeviceExpertMetaGpu {
+  uint64_t w1_code_off;
+  uint64_t w1_scale_off;
+  uint64_t w3_code_off;
+  uint64_t w3_scale_off;
+  uint64_t w2_code_off;
+  uint64_t w2_scale_off;
+  uint32_t pal32;
+  int32_t  slot_id;
+  uint32_t state_gen;
+  uint32_t _pad;
+};
+
+struct SuperGraphBailStateGpu {
+  uint32_t failed;
+  uint32_t fail_layer;
+  uint32_t miss_mask;
+  uint32_t layers_done;
+  int32_t  _pad[12];
+};
+
+extern "C" __global__ __launch_bounds__(32, 1)
+void k_router_topk_and_build_desc_t1(
+    uint64_t* __restrict__ desc,
+    int32_t* __restrict__ topk_idx,
+    float* __restrict__ topk_w,
+    int32_t* __restrict__ rank_idx,
+    int32_t* __restrict__ pass_eids,
+    int32_t* __restrict__ pass_credits,
+    SuperGraphBailStateGpu* __restrict__ bail_gpu,
+    SuperGraphBailStateGpu* __restrict__ bail_host,
+    const DeviceExpertMetaGpu* __restrict__ meta,
+    const float* __restrict__ logits,
+    const float* __restrict__ bias,
+    int layer, int E, float route_scale) {
+  if (supergraph_bailed(&bail_gpu->failed)) return;
+
+  __shared__ float s_score[512];
+  __shared__ int32_t s_top_e[12];
+  __shared__ float s_top_w[6];
+  const int lane = threadIdx.x; // 0..31
+
+  // 1. Exact bit-identical copy of k_router_topk (0 ULP diff!)
+  float r_sel[12]; // E=384 = 12 * 32 exact!
+#pragma unroll
+  for (int j = 0; j < 12; ++j) {
+    int i = j * 32 + lane;
+    float x = logits[i];
+    float sp = (x > 20.0f) ? x : (x < -20.0f ? expf(x) : log1pf(expf(x)));
+    float sc = sqrtf(fmaxf(sp, 0.0f));
+    s_score[i] = sc;
+    r_sel[j] = sc + (bias ? bias[i] : 0.0f);
+  }
+  float wsum = 0.0f;
+#pragma unroll 1
+  for (int k = 0; k < 12; ++k) {
+    float my_v = -1e30f;
+    int my_i = 999999;
+#pragma unroll
+    for (int j = 0; j < 12; ++j) {
+      float v = r_sel[j];
+      if (v > my_v) { my_v = v; my_i = j * 32 + lane; }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      float ov = __shfl_xor(my_v, o, 32);
+      int oi = __shfl_xor(my_i, o, 32);
+      if (ov > my_v || (ov == my_v && oi < my_i)) { my_v = ov; my_i = oi; }
+    }
+#pragma unroll
+    for (int j = 0; j < 12; ++j) {
+      if (j * 32 + lane == my_i) r_sel[j] = -1e30f;
+    }
+    if (lane == 0) {
+      s_top_e[k] = my_i;
+      if (k < 6) {
+        float w = s_score[my_i];
+        s_top_w[k] = w;
+        wsum += w;
+      }
+    }
+  }
+  const float inv = __shfl(route_scale * fast_rcp(wsum + 1e-20f), 0, 32);
+
+  // 2. Parallel 12-lane write of router mailbox + 6-lane MALL directory lookup!
+  if (lane < 12) {
+    int le = s_top_e[lane];
+    rank_idx[lane] = le;
+    if (lane >= 6) pass_credits[layer * 6 + (lane - 6)] = layer * E + le;
+  }
+  bool miss = false;
+  DeviceExpertMetaGpu m{};
+  int gid = 0;
+  float rw = 0.0f;
+  if (lane < 6) {
+    int le = s_top_e[lane];
+    gid = layer * E + le;
+    rw = s_top_w[lane] * inv;
+    topk_idx[lane] = le;
+    topk_w[lane] = rw;
+    m = meta[gid];
+    miss = (m.slot_id < 0 || m.state_gen == 0u);
+  }
+  const uint32_t miss_mask = static_cast<uint32_t>(__ballot(miss)) & 0x3fu;
+  if (miss_mask != 0u) {
+    if (lane == 0) {
+      // Write GL2-cached bail_gpu->failed for 0-DRAM-traffic s_load_b32 glc bailout on remaining waves,
+      // AND mirror to MTYPE_UC bail_host for 0-GL2-flush CPU readout!
+      __hip_atomic_store(&bail_gpu->failed, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+      bail_host->fail_layer  = static_cast<uint32_t>(layer);
+      bail_host->miss_mask   = miss_mask;
+      bail_host->layers_done = static_cast<uint32_t>(layer);
+      __hip_atomic_store(&bail_host->failed, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+      asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
+    }
+    return;
+  }
+
+  // 3. ALL 6 HIT! Parallel 6-lane write of exact b_batch_desc_ layout!
+  if (lane < 6) {
+    desc[0   + lane] = m.w1_code_off;
+    desc[32  + lane] = m.w1_scale_off;
+    desc[64  + lane] = m.w3_code_off;
+    desc[96  + lane] = m.w3_scale_off;
+    desc[128 + lane] = m.w2_code_off;
+    desc[160 + lane] = m.w2_scale_off;
+    desc[192 + lane] = (static_cast<uint64_t>(m.pal32) << 32); // tok=0 | (pal32 << 32)
+    desc[224 + lane] = static_cast<uint64_t>(__float_as_uint(rw));
+    pass_eids[layer * 6 + lane] = gid;
+  }
+}
+
+// Indirect cr=2 Compressor Step + Pool2 (1 WG, 256 thr): eliminates copy_gpu + host parity!
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_comp_cr2_step_indirect(
+    uint16_t* __restrict__ comp_lat,
+    float* __restrict__ kv_state,     // [2, D]
+    float* __restrict__ sc_state,     // [2, D]
+    const float* __restrict__ cur_kv, // [D]
+    const float* __restrict__ cur_sc, // [D]
+    const uint16_t* __restrict__ norm_w,
+    const int32_t* __restrict__ pos_ptr,
+    const uint32_t* __restrict__ bail_failed,
+    int D, float eps) {
+  if (supergraph_bailed(bail_failed)) return;
+  __shared__ float s_ss[8];
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int pos = pos_ptr[0];
+  const int slot_in_pair = pos & 1;
+
+  float* dst_kv = kv_state + (size_t)slot_in_pair * D;
+  float* dst_sc = sc_state + (size_t)slot_in_pair * D;
+  for (int d = tid; d < D; d += 256) {
+    dst_kv[d] = cur_kv[d];
+    dst_sc[d] = cur_sc[d];
+  }
+  if (slot_in_pair == 0) return;
+  __syncthreads();
+
+  float ss = 0.0f;
+  for (int d = tid; d < D; d += 256) {
+    float s0 = sc_state[d], s1 = sc_state[D + d];
+    float sm = fmaxf(s0, s1);
+    float e0 = expf(s0 - sm), e1 = expf(s1 - sm);
+    float inv = fast_rcp(e0 + e1);
+    float v = (e0 * kv_state[d] + e1 * kv_state[D + d]) * inv;
+    uint16_t vb = f32_to_bf16_rne(v);
+    comp_lat[d] = vb;
+    float vf = bf16_to_f32(vb);
+    ss = fmaf(vf, vf, ss);
+  }
+  ss = wave32_sum_dpp(ss);
+  if (lane == 0) s_ss[wave] = ss;
+  __syncthreads();
+  float tot = (tid < 8) ? s_ss[tid] : 0.0f;
+  for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor(tot, o, 32);
+  if (tid == 0) s_ss[0] = rsqrtf(tot * fast_rcp(static_cast<float>(D)) + eps);
+  __syncthreads();
+  float rstd = s_ss[0];
+  for (int d = tid; d < D; d += 256) {
+    comp_lat[d] = f32_to_bf16_rne(bf16_to_f32(comp_lat[d]) * rstd * bf16_to_f32(norm_w[d]));
+  }
+}
+
+// Indirect Compressed KV + Indexer K Writer (2 WGs, 256 thr):
+//   WG 0: rmsnorm(idx_k_tmp) + RoPE + FP4-AQ -> dst_idx_k[slot]
+//   WG 1: RoPE(comp_lat) + NVFP4 pack        -> dst_comp_kv[slot]
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_comp_write_kv_idx_indirect(
+    uint8_t* __restrict__ dst_comp_kv,
+    uint16_t* __restrict__ dst_idx_k,
+    const uint16_t* __restrict__ comp_lat,
+    const uint16_t* __restrict__ idx_k_tmp,
+    const uint16_t* __restrict__ idx_k_norm,
+    const float* __restrict__ cos_tab,
+    const float* __restrict__ sin_tab,
+    const int32_t* __restrict__ pos_ptr,
+    const uint32_t* __restrict__ bail_failed,
+    int cr, int HD, int ID, int rope_dim, float eps) {
+  if (supergraph_bailed(bail_failed)) return;
+  const int pos = pos_ptr[0];
+  if (cr == 2 && (pos & 1) == 0) return;
+  const int slot = (cr == 2) ? (pos >> 1) : pos;
+  const int rope_pos = slot * cr;
+  const int half = rope_dim >> 1;
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+
+  if (blockIdx.x == 0) {
+    // WG 0: idx_k (ID = 128) -> RMSNorm + RoPE + FP4 E8M0 block-32 AQ -> dst_idx_k[slot]
+    __shared__ uint16_t s_ik[128];
+    __shared__ float s_ss[4];
+    float ss = 0.0f;
+    if (tid < ID) {
+      float v = bf16_to_f32(idx_k_tmp[tid]);
+      ss = v * v;
+    }
+    ss = wave32_sum_dpp(ss);
+    if (lane == 0 && wave < 4) s_ss[wave] = ss;
+    __syncthreads();
+    float tot = (tid < 4) ? s_ss[tid] : 0.0f;
+    for (int o = 2; o > 0; o >>= 1) tot += __shfl_xor(tot, o, 32);
+    if (tid == 0) s_ss[0] = rsqrtf(tot * fast_rcp(static_cast<float>(ID)) + eps);
+    __syncthreads();
+    if (tid < ID) {
+      float rstd = s_ss[0];
+      s_ik[tid] = f32_to_bf16_rne(bf16_to_f32(idx_k_tmp[tid]) * rstd * bf16_to_f32(idx_k_norm[tid]));
+    }
+    __syncthreads();
+    if (tid < half) {
+      int off = (ID - rope_dim) + 2 * tid;
+      float c = cos_tab[(size_t)rope_pos * half + tid];
+      float s = sin_tab[(size_t)rope_pos * half + tid];
+      float x0 = bf16_to_f32(s_ik[off]);
+      float x1 = bf16_to_f32(s_ik[off + 1]);
+      s_ik[off]     = f32_to_bf16_rne(x0 * c - x1 * s);
+      s_ik[off + 1] = f32_to_bf16_rne(x0 * s + x1 * c);
+    }
+    __syncthreads();
+    if (tid < ID) {
+      float v = bf16_to_f32(s_ik[tid]);
+      float amax = fmaxf(wave32_max_dpp(fabsf(v)), 1e-36f);
+      float t = amax * (1.0f / 6.0f);
+      uint32_t bt = __float_as_uint(t);
+      uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
+      float sc = __uint_as_float(exp_t << 23);
+      float inv_s = __uint_as_float((254u - exp_t) << 23);
+      dst_idx_k[(size_t)slot * ID + tid] = f32_to_bf16_rne(round_fp4_e2m1(v * inv_s) * sc);
+    }
+  } else {
+    // WG 1: comp_kv (HD = 512) -> RoPE + NVFP4 pack -> dst_comp_kv[slot]
+    __shared__ uint16_t s_lat[512];
+    for (int d = tid; d < HD; d += 256) s_lat[d] = comp_lat[d];
+    __syncthreads();
+    if (tid < half) {
+      int off = (HD - rope_dim) + 2 * tid;
+      float c = cos_tab[(size_t)rope_pos * half + tid];
+      float s = sin_tab[(size_t)rope_pos * half + tid];
+      float x0 = bf16_to_f32(s_lat[off]);
+      float x1 = bf16_to_f32(s_lat[off + 1]);
+      s_lat[off]     = f32_to_bf16_rne(x0 * c - x1 * s);
+      s_lat[off + 1] = f32_to_bf16_rne(x0 * s + x1 * c);
+    }
+    __syncthreads();
+    if (tid < 32 && (tid * 16) < HD) {
+      const uint16_t* xb = s_lat + tid * 16;
+      float vals[16];
+      float amax = 0.0f;
+#pragma unroll
+      for (int i = 0; i < 16; ++i) {
+        float v = bf16_to_f32(xb[i]);
+        vals[i] = v;
+        amax = fmaxf(amax, fabsf(v));
+      }
+      amax = fmaxf(amax, 6.0f * (1.0f / 512.0f));
+      float a_sc = fminf(amax * (1.0f / 6.0f), 448.0f);
+      float sc;
+      if (a_sc == 0.0f) {
+        sc = 0.0f;
+      } else {
+        uint32_t u = __float_as_uint(a_sc);
+        int e = static_cast<int>((u >> 23) & 0xffu) - 127;
+        if (e < -6) sc = rintf(a_sc * 512.0f) * (1.0f / 512.0f);
+        else sc = __uint_as_float((u + 0x7ffffu + ((u >> 20) & 1u)) & ~0xfffffu);
+      }
+      uint8_t s_u8 = f32_to_e4m3_u8_pos(sc);
+      float sf = e4m3_u8_to_f32(s_u8);
+      float inv_s = (sf > 0.0f) ? fast_rcp(sf) : 0.0f;
+      const size_t slot_bytes = (size_t)(HD >> 1) + (size_t)(HD >> 4); // 288
+      uint8_t* dst_slot = dst_comp_kv + (size_t)slot * slot_bytes;
+      dst_slot[(HD >> 1) + tid] = s_u8;
+      uint8_t* dp = dst_slot + tid * 8;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        uint32_t n0 = f32_to_e2m1_nib(vals[i * 2 + 0] * inv_s);
+        uint32_t n1 = f32_to_e2m1_nib(vals[i * 2 + 1] * inv_s);
+        dp[i] = static_cast<uint8_t>(n0 | (n1 << 4));
+      }
+    }
+  }
+}
+
+// Tiny bailout-aware extern "C" wrappers for non-extern-C ops used inside SuperGraph!
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_mhc_pre_rmsnorm_bail(
+    uint16_t* __restrict__ out, const uint16_t* __restrict__ x,
+    const float* __restrict__ pre_mix, const uint16_t* __restrict__ norm_w,
+    const uint32_t* __restrict__ bail_failed, int D, float eps) {
+  if (supergraph_bailed(bail_failed)) return;
+  __shared__ float s_ss[8];
+  const int t = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const float p0 = pre_mix[t * 4 + 0], p1 = pre_mix[t * 4 + 1], p2 = pre_mix[t * 4 + 2], p3 = pre_mix[t * 4 + 3];
+  const uint16_t* xb = x + (size_t)t * 4 * D;
+  uint16_t* ob = out + (size_t)t * D;
+  float ss = 0.0f;
+  for (int d = tid; d < D; d += 256) {
+    float v = p0 * bf16_to_f32(xb[d]) + p1 * bf16_to_f32(xb[D + d]) +
+              p2 * bf16_to_f32(xb[2 * D + d]) + p3 * bf16_to_f32(xb[3 * D + d]);
+    uint16_t vb = f32_to_bf16_rne(v);
+    ob[d] = vb;
+    float vf = bf16_to_f32(vb);
+    ss = fmaf(vf, vf, ss);
+  }
+  ss = wave32_sum_dpp(ss);
+  if (lane == 0) s_ss[wave] = ss;
+  __syncthreads();
+  float tot = (tid < 8) ? s_ss[tid] : 0.0f;
+  for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor(tot, o, 32);
+  if (tid == 0) s_ss[0] = rsqrtf(tot * fast_rcp(static_cast<float>(D)) + eps);
+  __syncthreads();
+  float rstd = s_ss[0];
+  for (int d = tid; d < D; d += 256) {
+    ob[d] = f32_to_bf16_rne(bf16_to_f32(ob[d]) * rstd * bf16_to_f32(norm_w[d]));
+  }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_rmsnorm_bail(
+    uint16_t* __restrict__ out, const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ w, const uint32_t* __restrict__ bail_failed,
+    int D, float eps) {
+  if (supergraph_bailed(bail_failed)) return;
+  __shared__ float s_ss[8];
+  const int t = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const uint16_t* xb = x + (size_t)t * D;
+  uint16_t* ob = out + (size_t)t * D;
+  float ss = 0.0f;
+  for (int d = tid; d < D; d += 256) {
+    float v = bf16_to_f32(xb[d]);
+    ss = fmaf(v, v, ss);
+  }
+  ss = wave32_sum_dpp(ss);
+  if (lane == 0) s_ss[wave] = ss;
+  __syncthreads();
+  float tot = (tid < 8) ? s_ss[tid] : 0.0f;
+  for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor(tot, o, 32);
+  if (tid == 0) s_ss[0] = rsqrtf(tot * fast_rcp(static_cast<float>(D)) + eps);
+  __syncthreads();
+  float rstd = s_ss[0];
+  for (int d = tid; d < D; d += 256) {
+    ob[d] = f32_to_bf16_rne(bf16_to_f32(xb[d]) * rstd * bf16_to_f32(w[d]));
+  }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_engram_gate_bail(
+    uint16_t* __restrict__ x_bf16, const uint16_t* __restrict__ kv_bf16,
+    const uint16_t* __restrict__ q_w, const uint16_t* __restrict__ k_w,
+    const uint32_t* __restrict__ bail_failed, int D, float eps) {
+  if (supergraph_bailed(bail_failed)) return;
+  __shared__ float s_buf[3][8];
+  const int hc = blockIdx.x;
+  const int t = blockIdx.y;
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  uint16_t* hx = x_bf16 + ((size_t)t * 4 + hc) * D;
+  const uint16_t* kx = kv_bf16 + ((size_t)t * 5 + hc) * D;
+  const uint16_t* vx = kv_bf16 + ((size_t)t * 5 + 4) * D;
+  const uint16_t* qw = q_w + (size_t)hc * D;
+  const uint16_t* kw = k_w + (size_t)hc * D;
+  float h_ss = 0.0f, k_ss = 0.0f, dot = 0.0f;
+  for (int i = tid; i < D; i += 256) {
+    float hv = bf16_to_f32(hx[i]);
+    float kv = bf16_to_f32(kx[i]);
+    float w = bf16_to_f32(qw[i]) * bf16_to_f32(kw[i]);
+    h_ss = fmaf(hv, hv, h_ss);
+    k_ss = fmaf(kv, kv, k_ss);
+    dot = fmaf(hv * w, kv, dot);
+  }
+  h_ss = wave32_sum_dpp(h_ss);
+  k_ss = wave32_sum_dpp(k_ss);
+  dot = wave32_sum_dpp(dot);
+  if (lane == 0) { s_buf[0][wave] = h_ss; s_buf[1][wave] = k_ss; s_buf[2][wave] = dot; }
+  __syncthreads();
+  if (tid == 0) {
+    float hs = 0.0f, ks = 0.0f, ds = 0.0f;
+    for (int w = 0; w < 8; ++w) { hs += s_buf[0][w]; ks += s_buf[1][w]; ds += s_buf[2][w]; }
+    float invD = fast_rcp(static_cast<float>(D));
+    float rstd = rsqrtf(hs * invD + eps) * rsqrtf(ks * invD + eps);
+    float d = ds * rstd * rsqrtf(static_cast<float>(D));
+    float sd = copysignf(sqrtf(fmaxf(fabsf(d), 1e-6f)), d);
+    s_buf[0][0] = fast_sigmoid(sd);
+  }
+  __syncthreads();
+  float gate = s_buf[0][0];
+  for (int i = tid; i < D; i += 256) {
+    float hv = bf16_to_f32(hx[i]);
+    float vv = bf16_to_f32(vx[i]);
+    hx[i] = f32_to_bf16_rne(fmaf(gate, vv, hv));
+  }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_bf16_gemv_t1_bf16_bail(
+    uint16_t* __restrict__ y, const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ w, const uint32_t* __restrict__ bail_failed,
+    int N, int K) {
+  if (supergraph_bailed(bail_failed)) return;
+  const int lane = threadIdx.x & 31;
+  const int wave = threadIdx.x >> 5;
+  const int row = blockIdx.x * 8 + wave;
+  if (row >= N) return;
+  const uint32_t* x2 = reinterpret_cast<const uint32_t*>(x);
+  const uint32_t* w2 = reinterpret_cast<const uint32_t*>(w + (size_t)row * K);
+  const int k2 = K >> 1;
+  float acc = 0.0f;
+  for (int i = lane; i < k2; i += 32) acc = dot2_bf16(w2[i], x2[i], acc);
+  float sum = wave32_sum_dpp(acc);
+  if (lane == 0) y[row] = f32_to_bf16_rne(sum);
 }
 
 }  // namespace dsv41

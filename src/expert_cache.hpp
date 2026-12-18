@@ -46,6 +46,22 @@ struct DSparkSlabInfo {
   std::vector<uint64_t> meta; // 384 * 8: {w1c, w1s, w3c, w3s, w2c, w2s, pal32, 0}
 };
 
+// Wave 46A (Brief #6 §2): Exact 64-byte (1 cache line) MALL-resident device cache directory entry!
+// Indexed by global routed expert gid = layer * 384 + local_expert (15,360 * 64 B = 960 KiB).
+struct alignas(64) DeviceExpertMeta {
+  uint64_t w1_code_off = 0;   // byte offset from cache_buf_ base
+  uint64_t w1_scale_off = 0;
+  uint64_t w3_code_off = 0;
+  uint64_t w3_scale_off = 0;
+  uint64_t w2_code_off = 0;
+  uint64_t w2_scale_off = 0;
+  uint32_t pal32 = 0;         // 2-bit E8M0 scale palette (0 => raw 8-bit)
+  int32_t  slot_id = -1;      // [0..num_slots-1] if SlotState::Landed; -1 otherwise!
+  uint32_t state_gen = 0;     // 0 = invalid/evicted/loading; >0 = cache_write_gen when landed
+  uint32_t _pad = 0;
+};
+static_assert(sizeof(DeviceExpertMeta) == 64, "DeviceExpertMeta must be 64 B");
+
 struct CacheStats {
   uint64_t demand_hits = 0;
   uint64_t demand_misses = 0;
@@ -132,6 +148,10 @@ class ExpertCache {
   static constexpr int kPrefillRingSlots = 128;
   void begin_prefill_epoch();
   uint64_t write_gen() const { return cache_write_gen_.load(std::memory_order_acquire); }
+  // Wave 46A: Device-visible 960 KiB MALL cache directory + quiescence gate + warm-pass 2Q replay!
+  void attach_device_meta(DeviceExpertMeta* meta_ptr);
+  bool is_quiescent() const;
+  void replay_warm_pass(const int32_t* pass_eids, const int32_t* pass_credits, int start_layer, int n_layers);
   uint8_t* acquire_prefill_ring(size_t& out_bytes, int& out_ring_slots, bool& out_borrowed);
   void release_prefill_ring();
   int prefill_ring_slot_id(int ring_idx) const {
@@ -214,6 +234,8 @@ class ExpertCache {
   int alloc_slot_locked(bool need_raw = false, bool is_prefill = false, bool allow_evict_am = true,
                         int max_evict_layer = -1, bool protect_cur_prompt = false, float new_utility = -1.0f);
   void free_slot_locked(int slot_id);
+  void dev_meta_clear_locked(int expert_id);
+  void dev_meta_landed_locked(int slot_id, int expert_id, uint64_t gen);
   ExpertGpuPtrs make_ptrs(int slot_id, int expert_id) const;
   void io_thread_main();
 
@@ -249,7 +271,9 @@ class ExpertCache {
   std::deque<Piece> bg_q_;
 
   std::atomic<int> demand_pending_pieces_{0};
+  std::atomic<int> io_inflight_{0};
   std::atomic<uint64_t> cache_write_gen_{1};
+  DeviceExpertMeta* dev_meta_ = nullptr; // optional 960 KiB GPU-visible directory (15,360 * 64 B)
   uint64_t lru_clock_ = 1;
   uint32_t cur_prompt_id_ = 0;
   float decay_scale_ = 1.0f;

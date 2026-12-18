@@ -16,6 +16,16 @@ __device__ __forceinline__ float e8m0_to_f32(uint8_t s) {
   return __uint_as_float(static_cast<uint32_t>(s) << 23);
 }
 
+// Wave 46A (Brief #6 §2 Guardrail #68): 0-VGPR K$-bypassing uniform scalar bailout check!
+__device__ __forceinline__ bool supergraph_bailed(const uint32_t* bail_failed) {
+  uint32_t v;
+  asm volatile(
+    "s_load_b32 %0, %1, 0x0 glc\n\t"
+    "s_waitcnt lgkmcnt(0)"
+    : "=s"(v) : "s"(bail_failed) : "memory");
+  return v != 0u;
+}
+
 // #44 compliance: prevent LLVM WMMA operand-clobber/reuse mis-scheduling on gfx1151
 __device__ __forceinline__ f32x8 wmma_bf16_safe_fp8(bf16x16 a, bf16x16 b, f32x8 c) {
   f32x8 r = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
@@ -342,8 +352,7 @@ __device__ __forceinline__ int fp8_chunk_phase(int row, int full_chunks) {
 // FP8 (E4M3FN + 32x32 E8M0 scale) Decode GEMV: 100% coalesced 512B bursts + 2-stage prefetch + VOPD
 // ---------------------------------------------------------------------------
 template <int NT, bool OUT_BF16, bool ACCUM>
-__global__ __launch_bounds__(256, 4)
-void k_fp8_gemv(
+__device__ __forceinline__ void d_fp8_gemv_body(
     void* __restrict__ y_out,
     const uint16_t* __restrict__ x_bf16,
     const uint8_t* __restrict__ w_code,
@@ -431,6 +440,29 @@ void k_fp8_gemv(
       }
     }
   }
+}
+
+template <int NT, bool OUT_BF16, bool ACCUM>
+__global__ __launch_bounds__(256, 4)
+void k_fp8_gemv(
+    void* __restrict__ y_out,
+    const uint16_t* __restrict__ x_bf16,
+    const uint8_t* __restrict__ w_code,
+    const uint8_t* __restrict__ w_scale,
+    int N, int K) {
+  d_fp8_gemv_body<NT, OUT_BF16, ACCUM>(y_out, x_bf16, w_code, w_scale, N, K);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_fp8_gemv_1_bf16_bail(
+    void* __restrict__ y_out,
+    const uint16_t* __restrict__ x_bf16,
+    const uint8_t* __restrict__ w_code,
+    const uint8_t* __restrict__ w_scale,
+    const uint32_t* __restrict__ bail_failed,
+    int N, int K) {
+  if (supergraph_bailed(bail_failed)) return;
+  d_fp8_gemv_body<1, true, false>(y_out, x_bf16, w_code, w_scale, N, K);
 }
 
 // ---------------------------------------------------------------------------
@@ -656,7 +688,9 @@ void k_fp8_dual_asym_gemv_##NT_VAL( \
     uint16_t* __restrict__ y0, uint16_t* __restrict__ y1, const uint16_t* __restrict__ x, \
     const uint8_t* __restrict__ w0c, const uint8_t* __restrict__ w0s, \
     const uint8_t* __restrict__ w1c, const uint8_t* __restrict__ w1s, \
+    const uint32_t* __restrict__ bail_failed, \
     int N0, int N1, int K) { \
+  if (supergraph_bailed(bail_failed)) return; \
   d_fp8_dual_asym_impl<NT_VAL>(y0, y1, x, w0c, w0s, w1c, w1s, N0, N1, K); \
 }
 DEF_FP8_DUAL_ASYM(1)
@@ -819,7 +853,9 @@ extern "C" __global__ __launch_bounds__(256, 4) \
 void k_fp8_grouped_wo_a_aq_##NT_VAL( \
     uint16_t* __restrict__ y, const uint16_t* __restrict__ o, \
     const uint8_t* __restrict__ wc, const uint8_t* __restrict__ ws, \
+    const uint32_t* __restrict__ bail_failed, \
     int groups, int out_per_group, int in_per_group) { \
+  if (supergraph_bailed(bail_failed)) return; \
   d_fp8_grouped_wo_a_aq_impl<NT_VAL>(y, o, wc, ws, groups, out_per_group, in_per_group); \
 }
 DEF_FP8_WOA_AQ(1)
@@ -938,7 +974,9 @@ __device__ __forceinline__ void d_fp8_gemv_k1280_hw16_impl(
 extern "C" __global__ __launch_bounds__(256, 4) \
 void k_fp8_gemv_k1280_hw16_##NT_VAL( \
     uint16_t* __restrict__ y, const uint16_t* __restrict__ x, \
-    const uint8_t* __restrict__ wc, const uint8_t* __restrict__ ws, int N) { \
+    const uint8_t* __restrict__ wc, const uint8_t* __restrict__ ws, \
+    const uint32_t* __restrict__ bail_failed, int N) { \
+  if (supergraph_bailed(bail_failed)) return; \
   d_fp8_gemv_k1280_hw16_impl<NT_VAL>(y, x, wc, ws, N); \
 }
 DEF_FP8_K1280_HW16(1)
@@ -1092,7 +1130,9 @@ DEF_FP8_K2304_HW16_F32(8)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_fp8_gemv_k2304_hw16_f32_prolaq_1(
     float* __restrict__ y, const uint16_t* __restrict__ x,
-    const uint8_t* __restrict__ wc, const uint8_t* __restrict__ ws, int N) {
+    const uint8_t* __restrict__ wc, const uint8_t* __restrict__ ws,
+    const uint32_t* __restrict__ bail_failed, int N) {
+  if (supergraph_bailed(bail_failed)) return;
   d_fp8_gemv_k2304_hw16_f32_impl<1, true>(y, x, wc, ws, N);
 }
 
@@ -1106,7 +1146,9 @@ void k_fp8_dual_swiglu_noaq_1(
     const uint8_t* __restrict__ w1_scale,
     const uint8_t* __restrict__ w3_code,
     const uint8_t* __restrict__ w3_scale,
+    const uint32_t* __restrict__ bail_failed,
     int N, int K, float lim) {
+  if (supergraph_bailed(bail_failed)) return;
   __shared__ uint32_t s_lut[256];
   const int tid = threadIdx.x;
 #pragma unroll
@@ -1959,12 +2001,16 @@ __device__ __forceinline__ void d_fp8_gemv_4r_impl(
 #define DEF_FP8_4R(NT_VAL) \
 extern "C" __global__ __launch_bounds__(256, 4) \
 void k_fp8_gemv_4r_bf16_##NT_VAL(void* __restrict__ y, const uint16_t* __restrict__ x, \
-    const uint8_t* __restrict__ wc, const uint8_t* __restrict__ ws, int N, int K) { \
+    const uint8_t* __restrict__ wc, const uint8_t* __restrict__ ws, \
+    const uint32_t* __restrict__ bail_failed, int N, int K) { \
+  if (supergraph_bailed(bail_failed)) return; \
   d_fp8_gemv_4r_impl<NT_VAL, true>(y, x, wc, ws, N, K); \
 } \
 extern "C" __global__ __launch_bounds__(256, 4) \
 void k_fp8_gemv_4r_f32_##NT_VAL(void* __restrict__ y, const uint16_t* __restrict__ x, \
-    const uint8_t* __restrict__ wc, const uint8_t* __restrict__ ws, int N, int K) { \
+    const uint8_t* __restrict__ wc, const uint8_t* __restrict__ ws, \
+    const uint32_t* __restrict__ bail_failed, int N, int K) { \
+  if (supergraph_bailed(bail_failed)) return; \
   d_fp8_gemv_4r_impl<NT_VAL, false>(y, x, wc, ws, N, K); \
 }
 DEF_FP8_4R(1)
@@ -2623,6 +2669,24 @@ void k_fp8_grouped_wo_a_wmma_128(
 }
 
 __global__ void k_act_quant_fp8_inplace(uint16_t* __restrict__ x, int total_blocks) {
+  int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  int lane = threadIdx.x & 31;
+  if (b >= total_blocks) return;
+  size_t idx = (size_t)b * 32 + lane;
+  float v = __uint_as_float(static_cast<uint32_t>(x[idx]) << 16);
+  float amax = fmaxf(wave32_max_dpp(fabsf(v)), 1e-4f);
+  float t = amax * (1.0f / 448.0f);
+  uint32_t bt = __float_as_uint(t);
+  uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
+  float s = __uint_as_float(exp_t << 23);
+  float inv_s = __uint_as_float((254u - exp_t) << 23);
+  float q = round_e4m3_f32(v * inv_s) * s;
+  x[idx] = f32_to_bf16_rne(q);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_act_quant_fp8_bail(uint16_t* __restrict__ x, const uint32_t* __restrict__ bail_failed, int total_blocks) {
+  if (supergraph_bailed(bail_failed)) return;
   int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   if (b >= total_blocks) return;

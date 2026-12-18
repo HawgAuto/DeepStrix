@@ -422,6 +422,7 @@ void Dsv41EngineFB::alloc_runtime_buffers() {
   b_sub_      = alloc_g((size_t)T * Config::HIDDEN_SIZE * 2);
   b_mid_      = alloc_g((size_t)T * Config::MOE_INTER_SIZE * 2);
   b_eng_in_   = alloc_g((size_t)T * Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM * 2);
+  b_eng_in_l14_ = alloc_g((size_t)T * Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM * 2);
   b_eng_kv_   = alloc_g((size_t)T * (Config::HC_MULT + 1) * Config::HIDDEN_SIZE * 2);
   b_comp_lat_ = alloc_g((size_t)T * Config::HEAD_DIM * 2);
   b_idx_q_    = alloc_g((size_t)T * Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM * 2);
@@ -473,6 +474,18 @@ void Dsv41EngineFB::alloc_runtime_buffers() {
   b_mtp_margins_  = alloc_mb((size_t)Config::DSPARK_BLOCK_SIZE * 4);
   b_mtp_confs_    = alloc_mb((size_t)Config::DSPARK_BLOCK_SIZE * 4);
   b_cur_pos_      = alloc_g(64);
+  // Wave 46A: 960 KiB MALL cache directory + MTYPE_UC bailout & warm-pass replay mailboxes
+  b_cache_meta_   = alloc_g((size_t)Config::TOTAL_ROUTED_EXPERTS * sizeof(DeviceExpertMeta));
+  {
+    auto* dm = static_cast<DeviceExpertMeta*>(b_cache_meta_.host_ptr);
+    for (int i = 0; i < Config::TOTAL_ROUTED_EXPERTS; ++i) dm[i] = DeviceExpertMeta{};
+  }
+  b_bail_gpu_     = alloc_g(sizeof(SuperGraphBailState));
+  b_bail_state_   = alloc_mb(sizeof(SuperGraphBailState));
+  b_pass_eids_    = alloc_mb((size_t)Config::NUM_LAYERS * Config::TOP_K * sizeof(int32_t));
+  b_pass_credits_ = alloc_mb((size_t)Config::NUM_LAYERS * Config::TOP_K * sizeof(int32_t));
+  std::memset(b_bail_gpu_.host_ptr, 0, sizeof(SuperGraphBailState));
+  std::memset(b_bail_state_.host_ptr, 0, sizeof(SuperGraphBailState));
   // Wave 46B-1: 5 MiB reusable scratch for prefill ZipFusion-12 decompress (max(gate_w=3.75M, comp=5.0M)!)
   b_zf12_scratch_ = alloc_g(512ULL * Config::HIDDEN_SIZE * 2ULL);
   // Wave 46B-2: 42 MiB reusable scratch for prefill Huff-8b FP8 WMMA decompress (max(wq_b=40M, wo_b=40M, sh_w1+sh_w3=22.5M)!)
@@ -525,6 +538,14 @@ void Dsv41EngineFB::free_runtime_buffers() {
   for (int k = 0; k < Config::DSPARK_BLOCK_SIZE; ++k) {
     for (int vs = 0; vs < 2; ++vs) {
       if (cmd_dspark_all_[k][vs]) { fb_.release_cmd(cmd_dspark_all_[k][vs]); cmd_dspark_all_[k][vs] = nullptr; }
+    }
+  }
+  for (int wh = 0; wh < 2; ++wh) {
+    if (cmd_super_40L_[wh]) { fb_.release_cmd(cmd_super_40L_[wh]); cmd_super_40L_[wh] = nullptr; }
+    for (int ch = 0; ch < 5; ++ch) {
+      for (int acq = 0; acq < 2; ++acq) {
+        if (cmd_super_8L_[ch][wh][acq]) { fb_.release_cmd(cmd_super_8L_[ch][wh][acq]); cmd_super_8L_[ch][wh][acq] = nullptr; }
+      }
     }
   }
   for (auto& b : rt_bufs_) fb_.free_buf(b);
@@ -812,6 +833,7 @@ void Dsv41EngineFB::init(const Options& opts) {
   copts.register_hip = false; // ZERO HIP! Imported zero-copy into libiree.so via HOST_POINTER!
   copts.packed_dirs = opts_.packed_dirs;
   cache_.init(ckpt_, copts);
+  cache_.attach_device_meta(static_cast<DeviceExpertMeta*>(b_cache_meta_.host_ptr));
   cache_buf_ = fb_.import_host_mmap(cache_.base_ptr(), cache_.cache_bytes());
   std::fprintf(stderr, "[Dsv41EngineFB] ZERO-COPY mmap(NOHUGEPAGE) ExpertCache (%.2f GiB) imported into libiree.so!\n",
                cache_.cache_bytes() / (1024.0 * 1024.0 * 1024.0));
@@ -869,6 +891,7 @@ void Dsv41EngineFB::shutdown() {
   ExpertCache::free_dspark_slab(dspark_slab_);
   dspark_slab_ready_ = false;
   if (cache_buf_.valid()) fb_.free_buf(cache_buf_); // MUST release HOST_POINTER import BEFORE munmap!
+  cache_.attach_device_meta(nullptr);
   cache_.shutdown();
   free_runtime_buffers();
   kern_.free_all();
@@ -1377,74 +1400,82 @@ void Dsv41EngineFB::run_layer_front(int l, int T, int start_pos) {
 }
 
 void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
-                                         bool allow_shed, int* spec_misses) {
+                                         bool allow_shed, int* spec_misses,
+                                         bool from_supergraph_bail) {
   const auto& lw = weights_.layer(l);
   constexpr int D = Config::HIDDEN_SIZE;
   constexpr int INTER = Config::MOE_INTER_SIZE;
 
-  // Drain any Inter-Token Next-Pass Layer 0..2 NPU lookahead (0 us wait: overlapped behind Layer 0 Attn!)
-  if (npu_router_sig_ != 0) {
-    drain_npu_router5(npu_router_T_);
-  }
-  // Fire 32-core AIE2P 5-layer NPU router lookahead for (l+1..l+5) ONLY during cold miss bursts!
-  // Wave 18A: Sliding-window miss-density gate eliminates 0-yield NPU stalls & false-positive evictions during warm decode!
-  if (should_use_npu_lookahead(T) &&
-      (opts_.npu_router_stride <= 1 || (l & 1) == 0) &&
-      l + 1 < Config::NUM_LAYERS) {
-    launch_npu_router5(l + 1, T);
-  }
-
-  // WAVE 6A + 15A ZERO-BUBBLE SCHEDULING:
-  // Reuse the fused signal from cmd_front_fused_ / cmd_post_ (0 separate mark_gpu barrier submits!),
-  // then IMMEDIATELY replay cmd_shared_ while CPU unpacks router_topk & submits cache_.request_layer()!
-  uint64_t rtr_sig = (last_rtr_sig_ != 0) ? last_rtr_sig_ : fb_.mark_gpu();
-  last_rtr_sig_ = 0;
-
-  auto emit_shared = [&]() {
-    static const bool no_dual_swi = (std::getenv("DSV41_NO_DUAL_SWIGLU") != nullptr);
-    static const bool no_prolaq   = (std::getenv("DSV41_NO_SH_PROLAQ") != nullptr);
-    // Wave 42: Prologue-AQ Decoupling for T=1 -> 576 WGs (14.4/CU vs 72!) + exact AQ inside sh_w2 LDS load (0 extra barriers!)
-    if (!no_dual_swi && !no_prolaq && T == 1 && INTER == 2304) {
-      fp8_dual_swiglu_noaq_t1_auto(b_mid_, b_x_aq_, lw.sh_w1, lw.sh_w3, INTER, D, Config::SWIGLU_LIMIT);
-      fp8_k2304_prolaq_t1_auto(b_ffn_acc_, b_mid_, lw.sh_w2, D);
-      return;
-    }
-    // Wave 18D + 41/42: Unified fused sh_w13 + sh_w2 for T=1..8!
-    if (!no_dual_swi && T >= 1 && T <= 8) {
-      fp8_dual_swiglu_aq_auto(b_mid_, b_x_aq_, lw.sh_w1, lw.sh_w3, T, INTER, D, Config::SWIGLU_LIMIT);
-    } else {
-      if (lw.sh_w1.is_compressed() || lw.sh_w3.is_compressed()) {
-        fp8_gemv_auto(b_gate_, 0, b_x_aq_, 0, lw.sh_w1, T, INTER, D, false, false);
-        fp8_gemv_auto(b_up_, 0, b_x_aq_, 0, lw.sh_w3, T, INTER, D, false, false);
-      } else {
-        kern_.fp8_dual_gemv(b_gate_, b_up_, b_x_aq_, lw.sh_w1.w, lw.sh_w1.s, lw.sh_w3.w, lw.sh_w3.s, T, INTER, D);
-      }
-      kern_.swiglu_actquant_bf16(b_mid_, 0, b_gate_, 0, b_up_, 0, T, INTER, Config::SWIGLU_LIMIT);
-    }
-    fp8_gemv_auto(b_ffn_acc_, 0, b_mid_, 0, lw.sh_w2, T, D, INTER, false, false);
-  };
-  const auto tp_sh0 = opts_.enable_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  if (opts_.enable_cmd_graphs && T >= 1 && T <= kMaxDecT) {
-    auto*& cmd = cmd_shared_[l][T - 1];
-    if (!cmd) {
-      cmd = fb_.begin_record(/*acquire_host=*/false);
-      emit_shared();
-      fb_.end_record(cmd, /*release_host=*/false);
-    }
-    fb_.replay_cmd(cmd);
-  } else {
-    emit_shared();
-  }
-  if (opts_.enable_profile) {
-    fb_.sync_gpu();
-    prof_shared_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp_sh0).count();
-  }
-
   static const bool trace_t = (std::getenv("DSV41_TRACE_TIMING") != nullptr);
   const auto tr_w0 = trace_t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  // Wait ONLY for router_topk (returns while GPU is busy crunching cmd_shared_!)
-  fb_.wait_gpu(rtr_sig);
-  std::atomic_thread_fence(std::memory_order_acquire);
+  if (from_supergraph_bail) {
+    // Wave 46A Super-Graph mid-layer bailout resume:
+    // Front + Compressor + Attention + Post + gate_w + sh_w1w3 (b_mid_) + router_topk ALREADY ran!
+    // Re-launch ONLY sh_w2_prolaq (~80 us) in case Stage 2 bailed mid-grid, while CPU queues SSD misses!
+    fp8_k2304_prolaq_t1_auto(b_ffn_acc_, b_mid_, lw.sh_w2, D);
+  } else {
+    // Drain any Inter-Token Next-Pass Layer 0..2 NPU lookahead (0 us wait: overlapped behind Layer 0 Attn!)
+    if (npu_router_sig_ != 0) {
+      drain_npu_router5(npu_router_T_);
+    }
+    // Fire 32-core AIE2P 5-layer NPU router lookahead for (l+1..l+5) ONLY during cold miss bursts!
+    // Wave 18A: Sliding-window miss-density gate eliminates 0-yield NPU stalls & false-positive evictions during warm decode!
+    if (should_use_npu_lookahead(T) &&
+        (opts_.npu_router_stride <= 1 || (l & 1) == 0) &&
+        l + 1 < Config::NUM_LAYERS) {
+      launch_npu_router5(l + 1, T);
+    }
+
+    // WAVE 6A + 15A ZERO-BUBBLE SCHEDULING:
+    // Reuse the fused signal from cmd_front_fused_ / cmd_post_ (0 separate mark_gpu barrier submits!),
+    // then IMMEDIATELY replay cmd_shared_ while CPU unpacks router_topk & submits cache_.request_layer()!
+    uint64_t rtr_sig = (last_rtr_sig_ != 0) ? last_rtr_sig_ : fb_.mark_gpu();
+    last_rtr_sig_ = 0;
+
+    auto emit_shared = [&]() {
+      static const bool no_dual_swi = (std::getenv("DSV41_NO_DUAL_SWIGLU") != nullptr);
+      static const bool no_prolaq   = (std::getenv("DSV41_NO_SH_PROLAQ") != nullptr);
+      // Wave 42: Prologue-AQ Decoupling for T=1 -> 576 WGs (14.4/CU vs 72!) + exact AQ inside sh_w2 LDS load (0 extra barriers!)
+      if (!no_dual_swi && !no_prolaq && T == 1 && INTER == 2304) {
+        fp8_dual_swiglu_noaq_t1_auto(b_mid_, b_x_aq_, lw.sh_w1, lw.sh_w3, INTER, D, Config::SWIGLU_LIMIT);
+        fp8_k2304_prolaq_t1_auto(b_ffn_acc_, b_mid_, lw.sh_w2, D);
+        return;
+      }
+      // Wave 18D + 41/42: Unified fused sh_w13 + sh_w2 for T=1..8!
+      if (!no_dual_swi && T >= 1 && T <= 8) {
+        fp8_dual_swiglu_aq_auto(b_mid_, b_x_aq_, lw.sh_w1, lw.sh_w3, T, INTER, D, Config::SWIGLU_LIMIT);
+      } else {
+        if (lw.sh_w1.is_compressed() || lw.sh_w3.is_compressed()) {
+          fp8_gemv_auto(b_gate_, 0, b_x_aq_, 0, lw.sh_w1, T, INTER, D, false, false);
+          fp8_gemv_auto(b_up_, 0, b_x_aq_, 0, lw.sh_w3, T, INTER, D, false, false);
+        } else {
+          kern_.fp8_dual_gemv(b_gate_, b_up_, b_x_aq_, lw.sh_w1.w, lw.sh_w1.s, lw.sh_w3.w, lw.sh_w3.s, T, INTER, D);
+        }
+        kern_.swiglu_actquant_bf16(b_mid_, 0, b_gate_, 0, b_up_, 0, T, INTER, Config::SWIGLU_LIMIT);
+      }
+      fp8_gemv_auto(b_ffn_acc_, 0, b_mid_, 0, lw.sh_w2, T, D, INTER, false, false);
+    };
+    const auto tp_sh0 = opts_.enable_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (opts_.enable_cmd_graphs && T >= 1 && T <= kMaxDecT) {
+      auto*& cmd = cmd_shared_[l][T - 1];
+      if (!cmd) {
+        cmd = fb_.begin_record(/*acquire_host=*/false);
+        emit_shared();
+        fb_.end_record(cmd, /*release_host=*/false);
+      }
+      fb_.replay_cmd(cmd);
+    } else {
+      emit_shared();
+    }
+    if (opts_.enable_profile) {
+      fb_.sync_gpu();
+      prof_shared_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp_sh0).count();
+    }
+
+    // Wait ONLY for router_topk (returns while GPU is busy crunching cmd_shared_!)
+    fb_.wait_gpu(rtr_sig);
+    std::atomic_thread_fence(std::memory_order_acquire);
+  }
   const auto tr_w1 = trace_t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   if (trace_t) tr_wait_rtr_ms_ += std::chrono::duration<double, std::milli>(tr_w1 - tr_w0).count();
   if (!prev_layer_reqs_.empty()) {
@@ -2041,6 +2072,296 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
   prev_layer_reqs_ = std::move(reqs);
 }
 
+// ---------------------------------------------------------------------------
+// Wave 46A (Brief #6 §2): Adaptive WarmSuperGraph40L (1 submit/pass!) + 5x8L Super-Chunks
+// ---------------------------------------------------------------------------
+void Dsv41EngineFB::emit_super_layer_t1(int l) {
+  const auto& lw = weights_.layer(l);
+  constexpr int D = Config::HIDDEN_SIZE;
+  constexpr int H = Config::NUM_HEADS;
+  constexpr int HD = Config::HEAD_DIM;
+  constexpr int QLR = Config::Q_LORA_RANK;
+  constexpr int OLR = Config::O_LORA_RANK;
+  constexpr int OG = Config::O_GROUPS;
+  constexpr int INTER = Config::MOE_INTER_SIZE;
+  const int cr = Config::compress_ratio(l);
+  const int rope_idx = (cr == 0) ? 0 : 1;
+  const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+
+  // 1. Engram (layers 1 & 14) using separate pre-staged buffers b_eng_in_ / b_eng_in_l14_
+  int ei = Config::engram_idx(l);
+  if (ei >= 0 && lw.has_engram && engram_.ready()) {
+    const FbBuf& eng_in = (ei == 0) ? b_eng_in_ : b_eng_in_l14_;
+    kern_.act_quant_fp8_inplace(eng_in, 0, 1, Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM);
+    kern_.fp8_gemv(b_eng_kv_, 0, eng_in, 0, lw.eng_wkv.w, lw.eng_wkv.s,
+                   1, (Config::HC_MULT + 1) * D, Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM, true, false);
+    kern_.engram_gate(b_h_, b_eng_kv_, lw.eng_q_w, lw.eng_k_w, 1, D, Config::RMS_EPS);
+  }
+
+  // 2. Capture main_hidden for DSpark target layers [37, 38, 39] (overlapped with mHC!)
+  int dspark_ti = -1;
+  for (int ti = 0; ti < 3; ++ti) {
+    if (l == Config::DSPARK_TARGET_LAYERS[ti]) { dspark_ti = ti; break; }
+  }
+  if (dspark_ti >= 0) {
+    kern_.hc_mean_strided(b_main_hiddens_, 0, b_h_, 0, 1, D, dspark_ti);
+    fb_.skip_next_barrier();
+  }
+
+  // 3. Attention Pre (Q/KV proj + concurrent KV-norm-RoPE-win with wq_b)
+  const bool skip_attn_mhc_mix = (l > 0 && Config::engram_idx(l) < 0);
+  if (!skip_attn_mhc_mix) {
+    kern_.mhc_mixes_part_only(b_mhc_pmix_, b_mhc_pss_, b_h_, lw.hc_attn_fn, 1, D);
+  }
+  kern_.mhc_sinkhorn_pre_rmsnorm_aq(b_x_, b_pre_next_, b_post_, b_comb_,
+                                    b_h_, b_pre_, lw.attn_norm,
+                                    b_mhc_pmix_, b_mhc_pss_, lw.hc_attn_scale, lw.hc_attn_base,
+                                    skip_attn_mhc_mix ? 40 : 8, 1, D,
+                                    Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
+  kern_.fp8_dual_asym_gemv(b_qr_, b_kv_, b_x_, lw.wq_a.w, lw.wq_a.s, lw.wkv.w, lw.wkv.s, 1, QLR, HD, D);
+  kern_.rmsnorm_aq(b_qr_, b_qr_, lw.q_norm, 1, QLR, Config::RMS_EPS);
+  kern_.fp8_gemv(b_q_, 0, b_qr_, 0, lw.wq_b.w, lw.wq_b.s, 1, H * HD, QLR, true, false);
+  fb_.skip_next_barrier();
+  kern_.kv_norm_rope_aq_write_win(b_kv_, b_win_kv_[l], lw.kv_norm, b_cos_[rope_idx], b_sin_[rope_idx],
+                                  1, HD, Config::ROPE_DIM, -1, Config::SLIDING_WINDOW, Config::RMS_EPS,
+                                  &b_cur_pos_, 0);
+
+  // 4. Indirect Device-Side Compressed KV & Indexer-K (layers 2, 8, 14, 20; 0 host parity branches!)
+  if (cr > 0 && lw.has_compressor) {
+    const int kv_src = Config::kv_source_idx(l);
+    if (cr == 1) {
+      bf16_lin_auto(b_comp_lat_, 0, b_x_, 0, lw.comp_wkv, lw.comp_wkv_zf12, 1, HD, D, true);
+      kern_.rmsnorm(b_comp_lat_, b_comp_lat_, lw.comp_norm, 1, HD, Config::RMS_EPS);
+    } else {
+      bf16_lin_auto(b_gate_, 0, b_x_, 0, lw.comp_wkv, lw.comp_wkv_zf12, 1, HD, D, false);
+      fb_.skip_next_barrier();
+      bf16_lin_auto(b_up_, 0, b_x_, 0, lw.comp_wgate, lw.comp_wgate_zf12, 1, HD, D, false);
+      kern_.comp_cr2_step_indirect(b_comp_lat_, b_comp_kv_state_[kv_src], b_comp_sc_state_[kv_src],
+                                   b_gate_, b_up_, lw.comp_norm, b_cur_pos_, HD, Config::RMS_EPS);
+    }
+    if (lw.has_indexer && lw.idx_wk.valid()) {
+      kern_.bf16_linear(b_idx_k_tmp_, 0, b_comp_lat_, 0, lw.idx_wk, 0, 1, Config::INDEX_HEAD_DIM, HD, true);
+      kern_.comp_write_kv_idx_indirect(b_comp_kv_[kv_src], b_idx_k_[kv_src],
+                                       b_comp_lat_, b_idx_k_tmp_, lw.idx_k_norm,
+                                       b_cos_[1], b_sin_[1], b_cur_pos_,
+                                       cr, HD, Config::INDEX_HEAD_DIM, Config::ROPE_DIM, Config::RMS_EPS);
+    }
+  }
+
+  // 5. Sparse Attention (short-ctx indirect causal compressed loop via n_comp_sel = -cr!)
+  const FbBuf* ckv = (cr > 0) ? &b_comp_kv_[Config::kv_source_idx(l)] : nullptr;
+  const int ncs = (cr == 0) ? 0 : -cr;
+  kern_.sparse_attn_rope_aq(b_attn_o_, b_q_, b_win_kv_[l], Config::SLIDING_WINDOW, true,
+                            ckv, nullptr, ncs, lw.attn_sink,
+                            b_cos_[rope_idx], b_sin_[rope_idx],
+                            1, H, HD, Config::ROPE_DIM, -1, attn_scale, 0, &b_cur_pos_, 0);
+
+  // 6. Attention Post + FFN Pre-mHC
+  kern_.fp8_grouped_wo_a_aq(b_oa_, b_attn_o_, lw.wo_a.w, lw.wo_a.s, 1, OG, OLR, Config::HEADS_PER_GROUP * HD);
+  kern_.fp8_gemv(b_sub_, 0, b_oa_, 0, lw.wo_b.w, lw.wo_b.s, 1, D, OG * OLR, true, false);
+  kern_.mhc_post_proj_only_nt(b_h_next_, b_mhc_pmix_, b_mhc_pss_,
+                              b_sub_, b_h_, b_post_, b_comb_, lw.hc_ffn_fn, 1, D, false);
+  kern_.mhc_sinkhorn_pre_rmsnorm_dual(b_x_aq_, b_x_, b_pre_, b_post_, b_comb_,
+                                      b_h_next_, b_pre_next_, lw.ffn_norm,
+                                      b_mhc_pmix_, b_mhc_pss_, lw.hc_ffn_scale, lw.hc_ffn_base,
+                                      40, 1, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
+
+  // 7. Concurrent FFN Stage 1: gate_w || sh_w1w3_noaq (100% disjoint inputs/outputs!)
+  bf16_lin_auto(b_rlogits_, 0, b_x_, 0, lw.gate_w, lw.gate_w_zf12, 1, Config::N_ROUTED_EXPERTS, D, false);
+  fb_.skip_next_barrier();
+  kern_.fp8_dual_swiglu_noaq_t1(b_mid_, b_x_aq_, lw.sh_w1.w, lw.sh_w1.s, lw.sh_w3.w, lw.sh_w3.s,
+                                INTER, D, Config::SWIGLU_LIMIT);
+
+  // 8. Concurrent FFN Stage 2: Device-side Router Top-K + MALL Cache Directory Lookup || sh_w2_prolaq!
+  const size_t db_base_bytes = ((l & 1) ? 640ULL : 0ULL) * sizeof(uint64_t);
+  kern_.router_topk_and_build_desc_t1(
+      b_batch_desc_, db_base_bytes, b_topk_idx_, b_topk_w_, b_rank_idx_,
+      b_pass_eids_, b_pass_credits_, b_bail_gpu_, b_bail_state_, b_cache_meta_,
+      b_rlogits_, lw.gate_bias, l, Config::N_ROUTED_EXPERTS, Config::ROUTED_SCALING_FACTOR);
+  fb_.skip_next_barrier();
+  kern_.fp8_gemv_k2304_prolaq_t1(b_ffn_acc_, b_mid_, lw.sh_w2.w, lw.sh_w2.s, D);
+
+  // 9. Routed MoE W1W3 + W2 (both bail in ~10 cycles via s_load_b32 glc if any of 6 experts missed!)
+  kern_.mxfp4_batch_w1w3_swiglu_aq_off(b_mid_batch_, b_x_aq_, cache_buf_, b_batch_desc_,
+                                       Config::TOP_K, INTER, D, Config::SWIGLU_LIMIT, db_base_bytes);
+  kern_.mxfp4_batch_w2_accum_t1_off(b_ffn_acc_, b_mid_batch_, cache_buf_, b_batch_desc_,
+                                    Config::TOP_K, D, INTER, db_base_bytes, /*coh_scales=*/false);
+
+  // 10. FFN Tail (fused mHC post + next-layer projection, or bail-aware mhc_post_f32 at L0/L13/L39!)
+  if (l + 1 < Config::NUM_LAYERS && Config::engram_idx(l + 1) < 0) {
+    const auto& nlw = weights_.layer(l + 1);
+    kern_.mhc_post_proj_only_nt(b_h_, b_mhc_pmix_, b_mhc_pss_,
+                                b_ffn_acc_, b_h_next_, b_post_, b_comb_,
+                                nlw.hc_attn_fn, 1, D, /*sub_is_f32=*/true);
+  } else {
+    kern_.mhc_post_f32(b_h_, b_ffn_acc_, b_h_next_, b_post_, b_comb_, 1, D);
+  }
+}
+
+iree_hal_command_buffer_t* Dsv41EngineFB::build_super_chunk_t1(int l0, int l1, bool with_head, bool acquire_host) {
+  constexpr int D = Config::HIDDEN_SIZE;
+  kern_.set_supergraph_bail(&b_bail_gpu_);
+  iree_hal_command_buffer_t* cmd = fb_.begin_record(acquire_host);
+  // Zero GL2-cached b_bail_gpu_ in 1 us inside the command buffer (100% on-die GL2 hit for all 1.5M waves!)
+  fb_.fill_gpu_u32(b_bail_gpu_, 0, 16, 0u);
+  for (int l = l0; l < l1; ++l) {
+    emit_super_layer_t1(l);
+  }
+  if (with_head && l1 == Config::NUM_LAYERS) {
+    kern_.mhc_pre_rmsnorm(b_x_, b_h_, 0, b_pre_, 0, weights_.final_norm(), 1, D, Config::RMS_EPS);
+    head_argmax_auto(1);
+  }
+  fb_.end_record(cmd, /*release_host=*/!fb_.has_coherent_mailbox());
+  kern_.set_supergraph_bail(nullptr);
+  return cmd;
+}
+
+bool Dsv41EngineFB::run_supergraph_t1(int start_pos, std::vector<int32_t>& out_next_tokens, bool with_head) {
+  static const int sg_mode = []() {
+    const char* e = std::getenv("DSV41_SUPERGRAPH_MODE");
+    if (!e) return 0; // 0 = adaptive (40L when warm, 5x8L when semi-warm, legacy when cold)
+    if (std::string(e) == "40") return 40;
+    if (std::string(e) == "8")  return 8;
+    return 0;
+  }();
+
+  if (!cache_.is_quiescent()) return false;
+  if (sg_mode == 0 && ewma_miss_rate_ >= 0.12f) return false;
+
+  // Release any pins left over from a previous per-layer pass before entering zero-CPU Super-Graph!
+  if (!prev_layer_reqs_.empty()) {
+    cache_.unpin_slots(prev_layer_reqs_);
+    prev_layer_reqs_.clear();
+  }
+  if (npu_router_sig_ != 0) drain_npu_router5(npu_router_T_);
+
+  // Pre-stage both Engram layers (L1 & L14) once before GPU launch (idempotent on bailout!).
+  if (engram_.ready()) {
+    const auto& r0 = engram_.wait_and_get(0);
+    b_eng_in_.write(r0.data(), r0.size() * 2);
+    const auto& r1 = engram_.wait_and_get(1);
+    b_eng_in_l14_.write(r1.data(), r1.size() * 2);
+  }
+
+  auto* bail = static_cast<SuperGraphBailState*>(b_bail_state_.host_ptr);
+  const int32_t* pass_eids = static_cast<const int32_t*>(b_pass_eids_.host_ptr);
+  const int32_t* pass_cred = static_cast<const int32_t*>(b_pass_credits_.host_ptr);
+  static constexpr int kCr2Layers[3] = {2, 8, 14};
+
+  auto sync_completed_range = [&](int l0, int l1, bool bailed, int fail_layer) {
+    const int n_done = bailed ? std::max(0, fail_layer - l0) : (l1 - l0);
+    const int front_end = bailed ? (fail_layer + 1) : l1;
+    for (int cl : kCr2Layers) {
+      if (cl >= l0 && cl < front_end) {
+        comp_partial_len_[Config::kv_source_idx(cl)] = (start_pos + 1) & 1;
+      }
+    }
+    if (n_done > 0) {
+      cache_.replay_warm_pass(pass_eids, pass_cred, l0, n_done);
+      for (int i = 0; i < n_done; ++i) {
+        ewma_miss_rate_ *= 0.85f;
+        recent_miss_sum_ -= static_cast<int>(recent_miss_ring_[recent_miss_pos_]);
+        recent_miss_ring_[recent_miss_pos_] = 0;
+        recent_miss_pos_ = (recent_miss_pos_ + 1) & 15;
+        if (npu_layers_seen_ < 1000000) npu_layers_seen_++;
+      }
+    }
+  };
+
+  const int wh = with_head ? 1 : 0;
+  const bool use_40L = (sg_mode == 40) || (sg_mode == 0 && npu_layers_seen_ >= 40 && ewma_miss_rate_ < 0.004f);
+
+  if (use_40L) {
+    auto*& cmd = cmd_super_40L_[wh];
+    if (!cmd) cmd = build_super_chunk_t1(0, Config::NUM_LAYERS, with_head, /*acquire_host=*/true);
+    *bail = SuperGraphBailState{};
+    const uint64_t cg = cache_.write_gen();
+    std::atomic_thread_fence(std::memory_order_release);
+    uint64_t sig = fb_.replay_cmd_signal(cmd);
+    fb_.wait_gpu(sig);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    gpu_acquired_gen_ = cg;
+
+    if (bail->failed == 0u) {
+      tr_sg40_ok_++;
+      sync_completed_range(0, Config::NUM_LAYERS, false, Config::NUM_LAYERS);
+      if (with_head) {
+        out_next_tokens.resize(1);
+        std::memcpy(out_next_tokens.data(), b_argmax_.host_ptr, 4);
+        return true; // ALL 40 layers + LM head DONE in 1 single submission!
+      }
+      return false; // 40 layers done, caller only runs head (handled via return value check below!)
+    }
+
+    // Rare cold-miss mid-layer bailout at fl = bail->fail_layer:
+    tr_sg40_bail_++;
+    const int fl = static_cast<int>(bail->fail_layer);
+    sync_completed_range(0, Config::NUM_LAYERS, true, fl);
+    int active_T = 1;
+    run_layer_ffn_decode(fl, active_T, start_pos, false, nullptr, /*from_supergraph_bail=*/true);
+    for (int l = fl + 1; l < Config::NUM_LAYERS; ++l) {
+      run_layer_front(l, active_T, start_pos);
+      run_layer_ffn_decode(l, active_T, start_pos, false, nullptr, false);
+    }
+    return false; // Layers 0..39 complete; caller runs LM head!
+  }
+
+  // Tier B: Adaptive 5x8L Super-Chunks (5 submits/pass, early recovery on cold misses!)
+  for (int ch = 0; ch < 5; ++ch) {
+    const int l0 = ch * 8;
+    const int l1 = l0 + 8;
+    const bool last_ch = (ch == 4);
+    const bool ch_head = (with_head && last_ch);
+    const int ch_wh = ch_head ? 1 : 0;
+
+    if (cache_.is_quiescent() && (sg_mode == 8 || ewma_miss_rate_ < 0.12f)) {
+      if (!prev_layer_reqs_.empty()) {
+        cache_.unpin_slots(prev_layer_reqs_);
+        prev_layer_reqs_.clear();
+      }
+      const uint64_t cg = cache_.write_gen();
+      const int need_acq = (ch == 0 || cg != gpu_acquired_gen_) ? 1 : 0;
+      auto*& cmd = cmd_super_8L_[ch][ch_wh][need_acq];
+      if (!cmd) cmd = build_super_chunk_t1(l0, l1, ch_head, /*acquire_host=*/(need_acq != 0));
+
+      *bail = SuperGraphBailState{};
+      std::atomic_thread_fence(std::memory_order_release);
+      uint64_t sig = fb_.replay_cmd_signal(cmd);
+      fb_.wait_gpu(sig);
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (need_acq) gpu_acquired_gen_ = cg;
+
+      if (bail->failed == 0u) {
+        tr_sg8_ok_++;
+        sync_completed_range(l0, l1, false, l1);
+        if (ch_head) {
+          out_next_tokens.resize(1);
+          std::memcpy(out_next_tokens.data(), b_argmax_.host_ptr, 4);
+          return true; // ALL 40 layers + LM head DONE!
+        }
+        continue;
+      }
+
+      tr_sg8_bail_++;
+      const int fl = static_cast<int>(bail->fail_layer);
+      sync_completed_range(l0, l1, true, fl);
+      int active_T = 1;
+      run_layer_ffn_decode(fl, active_T, start_pos, false, nullptr, /*from_supergraph_bail=*/true);
+      for (int l = fl + 1; l < l1; ++l) {
+        run_layer_front(l, active_T, start_pos);
+        run_layer_ffn_decode(l, active_T, start_pos, false, nullptr, false);
+      }
+    } else {
+      int active_T = 1;
+      for (int l = l0; l < l1; ++l) {
+        run_layer_front(l, active_T, start_pos);
+        run_layer_ffn_decode(l, active_T, start_pos, false, nullptr, false);
+      }
+    }
+  }
+  return false; // Layers 0..39 complete; caller runs LM head!
+}
+
 void Dsv41EngineFB::forward_decode(const int32_t* tokens, int T, int start_pos,
                                    std::vector<int32_t>& out_next_tokens,
                                    bool allow_spec_shed) {
@@ -2073,56 +2394,76 @@ void Dsv41EngineFB::forward_decode(const int32_t* tokens, int T, int start_pos,
 
   int active_T = T;
   int spec_misses[kMaxDecT] = {};
-  for (int l = 0; l < Config::NUM_LAYERS; ++l) {
-    if (opts_.enable_profile) {
-      auto t0 = std::chrono::steady_clock::now();
-      run_layer_front(l, active_T, start_pos);
-      fb_.sync_gpu();
-      auto t1 = std::chrono::steady_clock::now();
-      run_layer_ffn_decode(l, active_T, start_pos, allow_spec_shed, spec_misses);
-      fb_.sync_gpu();
-      auto t2 = std::chrono::steady_clock::now();
-      prof_front_ms_ += std::chrono::duration<double, std::milli>(t1 - t0).count();
-      prof_ffn_ms_   += std::chrono::duration<double, std::milli>(t2 - t1).count();
-    } else {
-      const auto tr_f0 = trace_t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-      run_layer_front(l, active_T, start_pos);
-      if (trace_t) tr_front_sub_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr_f0).count();
-      run_layer_ffn_decode(l, active_T, start_pos, allow_spec_shed, spec_misses);
+  const bool use_stochastic = (active_sampling_.temperature > 0.0f);
+  static const bool no_supergraph = (std::getenv("DSV41_NO_SUPERGRAPH") != nullptr);
+  bool supergraph_ran = false;
+  bool supergraph_head_done = false;
+  if (!no_supergraph && T == 1 && !opts_.enable_profile && opts_.enable_cmd_graphs &&
+      (start_pos + 1) <= Config::INDEX_TOPK && !weights_.layer(0).wo_b.is_compressed() &&
+      cache_.is_quiescent()) {
+    const bool sg_with_head = (!use_stochastic && head_screen_ready_);
+    const int sg_mode_env = []() {
+      const char* e = std::getenv("DSV41_SUPERGRAPH_MODE");
+      return (e && (std::string(e) == "40" || std::string(e) == "8")) ? 1 : 0;
+    }();
+    if (sg_mode_env != 0 || ewma_miss_rate_ < 0.12f) {
+      supergraph_head_done = run_supergraph_t1(start_pos, out_next_tokens, sg_with_head);
+      supergraph_ran = true;
+    }
+  }
+  if (!supergraph_ran) {
+    for (int l = 0; l < Config::NUM_LAYERS; ++l) {
+      if (opts_.enable_profile) {
+        auto t0 = std::chrono::steady_clock::now();
+        run_layer_front(l, active_T, start_pos);
+        fb_.sync_gpu();
+        auto t1 = std::chrono::steady_clock::now();
+        run_layer_ffn_decode(l, active_T, start_pos, allow_spec_shed, spec_misses);
+        fb_.sync_gpu();
+        auto t2 = std::chrono::steady_clock::now();
+        prof_front_ms_ += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        prof_ffn_ms_   += std::chrono::duration<double, std::milli>(t2 - t1).count();
+      } else {
+        const auto tr_f0 = trace_t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        run_layer_front(l, active_T, start_pos);
+        if (trace_t) tr_front_sub_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr_f0).count();
+        run_layer_ffn_decode(l, active_T, start_pos, allow_spec_shed, spec_misses);
+      }
     }
   }
   if (npu_router_sig_ != 0) drain_npu_router5(active_T);
 
   auto th0 = std::chrono::steady_clock::now();
-  const bool use_stochastic = (active_sampling_.temperature > 0.0f);
-  out_next_tokens.resize(active_T);
-  if (!use_stochastic && opts_.enable_cmd_graphs && !opts_.enable_profile && head_screen_ready_ && active_T >= 1 && active_T <= kMaxDecT) {
-    auto*& cmd = cmd_head_[active_T - 1];
-    if (!cmd) {
-      cmd = fb_.begin_record(/*acquire_host=*/false);
-      kern_.mhc_pre_rmsnorm(b_x_, b_h_, 0, b_pre_, 0, weights_.final_norm(), active_T, D, Config::RMS_EPS);
-      head_argmax_auto(active_T);
-      fb_.end_record(cmd, /*release_host=*/!fb_.has_coherent_mailbox());
-    }
-    uint64_t h_sig = fb_.replay_cmd_signal(cmd);
-    fb_.wait_gpu(h_sig);
-    std::atomic_thread_fence(std::memory_order_acquire);
-    std::memcpy(out_next_tokens.data(), b_argmax_.host_ptr, (size_t)active_T * 4);
-  } else if (use_stochastic) {
-    kern_.mhc_pre_rmsnorm(b_x_, b_h_, 0, b_pre_, 0, weights_.final_norm(), active_T, D, Config::RMS_EPS);
-    run_certified_stochastic_head(active_T, out_next_tokens);
-  } else {
-    kern_.mhc_pre_rmsnorm(b_x_, b_h_, 0, b_pre_, 0, weights_.final_norm(), active_T, D, Config::RMS_EPS);
-    if (head_screen_ready_ && active_T <= kMaxDecT) {
-      head_argmax_auto(active_T);
-    } else {
-      head_full_linear_auto(b_logits_, 0, b_x_, 0, active_T, Config::VOCAB_SIZE);
-      for (int t = 0; t < active_T; ++t) {
-        kern_.argmax_f32(b_argmax_, (size_t)t * 4, b_logits_, (size_t)t * Config::VOCAB_SIZE * 4, Config::VOCAB_SIZE);
+  if (!supergraph_head_done) {
+    out_next_tokens.resize(active_T);
+    if (!use_stochastic && opts_.enable_cmd_graphs && !opts_.enable_profile && head_screen_ready_ && active_T >= 1 && active_T <= kMaxDecT) {
+      auto*& cmd = cmd_head_[active_T - 1];
+      if (!cmd) {
+        cmd = fb_.begin_record(/*acquire_host=*/false);
+        kern_.mhc_pre_rmsnorm(b_x_, b_h_, 0, b_pre_, 0, weights_.final_norm(), active_T, D, Config::RMS_EPS);
+        head_argmax_auto(active_T);
+        fb_.end_record(cmd, /*release_host=*/!fb_.has_coherent_mailbox());
       }
+      uint64_t h_sig = fb_.replay_cmd_signal(cmd);
+      fb_.wait_gpu(h_sig);
+      std::atomic_thread_fence(std::memory_order_acquire);
+      std::memcpy(out_next_tokens.data(), b_argmax_.host_ptr, (size_t)active_T * 4);
+    } else if (use_stochastic) {
+      kern_.mhc_pre_rmsnorm(b_x_, b_h_, 0, b_pre_, 0, weights_.final_norm(), active_T, D, Config::RMS_EPS);
+      run_certified_stochastic_head(active_T, out_next_tokens);
+    } else {
+      kern_.mhc_pre_rmsnorm(b_x_, b_h_, 0, b_pre_, 0, weights_.final_norm(), active_T, D, Config::RMS_EPS);
+      if (head_screen_ready_ && active_T <= kMaxDecT) {
+        head_argmax_auto(active_T);
+      } else {
+        head_full_linear_auto(b_logits_, 0, b_x_, 0, active_T, Config::VOCAB_SIZE);
+        for (int t = 0; t < active_T; ++t) {
+          kern_.argmax_f32(b_argmax_, (size_t)t * 4, b_logits_, (size_t)t * Config::VOCAB_SIZE * 4, Config::VOCAB_SIZE);
+        }
+      }
+      fb_.sync_gpu();
+      std::memcpy(out_next_tokens.data(), b_argmax_.host_ptr, (size_t)active_T * 4);
     }
-    fb_.sync_gpu();
-    std::memcpy(out_next_tokens.data(), b_argmax_.host_ptr, (size_t)active_T * 4);
   }
   const double head_ms_now = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - th0).count();
   if (trace_t) tr_head_ms_ += head_ms_now;
@@ -5541,6 +5882,7 @@ GenerateStatsFB Dsv41EngineFB::generate(
   tr_emb_ms_ = tr_front_sub_ms_ = tr_wait_rtr_ms_ = tr_cpu_route_ms_ = 0.0;
   tr_moe_sub_ms_ = tr_npu_ms_ = tr_head_ms_ = tr_seed_ms_ = tr_dspark_ms_ = 0.0;
   tr_fused_front_cnt_ = tr_fused_moe_cnt_ = 0;
+  tr_sg40_ok_ = tr_sg40_bail_ = tr_sg8_ok_ = tr_sg8_bail_ = 0;
   for (int l = 0; l < Config::NUM_LAYERS; ++l)
     for (int d = 0; d < 5; ++d) recorded_preds_[l][d].clear();
 
@@ -5567,6 +5909,7 @@ GenerateStatsFB Dsv41EngineFB::generate(
   tr_emb_ms_ = tr_front_sub_ms_ = tr_wait_rtr_ms_ = tr_cpu_route_ms_ = 0.0;
   tr_moe_sub_ms_ = tr_npu_ms_ = tr_head_ms_ = tr_seed_ms_ = tr_dspark_ms_ = 0.0;
   tr_fused_front_cnt_ = tr_fused_moe_cnt_ = 0;
+  tr_sg40_ok_ = tr_sg40_bail_ = tr_sg8_ok_ = tr_sg8_bail_ = 0;
   std::vector<int32_t> verify_in, verify_out;
   // Wave 45A (Brief #5 §0.3 Upgrade A): Exact Block-128 Decode Prefix Snapshotting (99%+ multi-turn KV survival!)
   std::vector<int32_t> all_toks;
@@ -5782,13 +6125,15 @@ GenerateStatsFB Dsv41EngineFB::generate(
   if (st.forward_passes > 0 && std::getenv("DSV41_TRACE_TIMING") != nullptr) {
     double fp = static_cast<double>(st.forward_passes);
     std::fprintf(stderr,
-        "[TRACE %d passes] total=%.2f ms/p | emb=%.2f front_sub=%.2f wait_rtr=%.2f cpu_route=%.2f moe_sub=%.2f npu=%.2f head=%.2f dspark=%.2f | fused_front=%.1f/p fused_moe=%.1f/p\n",
+        "[TRACE %d passes] total=%.2f ms/p | emb=%.2f front_sub=%.2f wait_rtr=%.2f cpu_route=%.2f moe_sub=%.2f npu=%.2f head=%.2f dspark=%.2f | fused_front=%.1f/p fused_moe=%.1f/p | sg40=%llu/%llu sg8=%llu/%llu\n",
         st.forward_passes, (st.decode_s * 1000.0) / fp,
         tr_emb_ms_ / fp, tr_front_sub_ms_ / fp, tr_wait_rtr_ms_ / fp,
         tr_cpu_route_ms_ / fp, tr_moe_sub_ms_ / fp, tr_npu_ms_ / fp, tr_head_ms_ / fp,
         tr_dspark_ms_ / fp,
         static_cast<double>(tr_fused_front_cnt_) / fp,
-        static_cast<double>(tr_fused_moe_cnt_) / fp);
+        static_cast<double>(tr_fused_moe_cnt_) / fp,
+        (unsigned long long)tr_sg40_ok_, (unsigned long long)(tr_sg40_ok_ + tr_sg40_bail_),
+        (unsigned long long)tr_sg8_ok_, (unsigned long long)(tr_sg8_ok_ + tr_sg8_bail_));
   }
   if (opts_.enable_profile && st.forward_passes > 0) {
     double fp = static_cast<double>(st.forward_passes);

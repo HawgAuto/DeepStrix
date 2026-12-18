@@ -17,6 +17,16 @@ __device__ __forceinline__ float e8m0_to_f32(uint8_t s) {
   return __uint_as_float(static_cast<uint32_t>(s) << 23);
 }
 
+// Wave 46A (Brief #6 §2 Guardrail #68): 0-VGPR K$-bypassing uniform scalar bailout check!
+__device__ __forceinline__ bool supergraph_bailed(const uint32_t* bail_failed) {
+  uint32_t v;
+  asm volatile(
+    "s_load_b32 %0, %1, 0x0 glc\n\t"
+    "s_waitcnt lgkmcnt(0)"
+    : "=s"(v) : "s"(bail_failed) : "memory");
+  return v != 0u;
+}
+
 // System-coherent GL2-bypass loads for ExpertCache scales + CPU-written descriptors (LLVM-tracked glc, NEVER stale K$/GL2!)
 __device__ __forceinline__ uint8_t coh_load_u8(const uint8_t* ptr) {
   return __hip_atomic_load(ptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -582,7 +592,9 @@ void k_mxfp4_batch_w1w3_swiglu_aq_off(
     const uint16_t* __restrict__ x_bf16,
     const uint8_t* __restrict__ cache_base,
     const uint64_t* __restrict__ desc,
+    const uint32_t* __restrict__ bail_failed,
     int N, int K, float lim) {
+  if (supergraph_bailed(bail_failed)) return;
   __shared__ float s_mid[32];
   const int tid = threadIdx.x;
   const int lane = tid & 31;
@@ -734,7 +746,9 @@ void k_mxfp4_batch_w2_accum_t1_off(
     const uint16_t* __restrict__ mid_batch_bf16,
     const uint8_t* __restrict__ cache_base,
     const uint64_t* __restrict__ desc,
+    const uint32_t* __restrict__ bail_failed,
     int count, int N, int K) {
+  if (supergraph_bailed(bail_failed)) return;
   const int lane = threadIdx.x & 31;
   const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
   const int row = blockIdx.x * 8 + wave;
@@ -892,7 +906,9 @@ void k_mxfp4_batch_w2_k2304_8l_t1(
     const uint16_t* __restrict__ mid_batch_bf16,
     const uint8_t* __restrict__ cache_base,
     const uint64_t* __restrict__ desc,
+    const uint32_t* __restrict__ bail_failed,
     int count, int N) {
+  if (supergraph_bailed(bail_failed)) return;
   d_mxfp4_batch_w2_k2304_8l_t1_impl<false>(y_acc_f32, mid_batch_bf16, cache_base, desc, count, N);
 }
 
@@ -902,7 +918,9 @@ void k_mxfp4_batch_w2_k2304_8l_t1_coh(
     const uint16_t* __restrict__ mid_batch_bf16,
     const uint8_t* __restrict__ cache_base,
     const uint64_t* __restrict__ desc,
+    const uint32_t* __restrict__ bail_failed,
     int count, int N) {
+  if (supergraph_bailed(bail_failed)) return;
   d_mxfp4_batch_w2_k2304_8l_t1_impl<true>(y_acc_f32, mid_batch_bf16, cache_base, desc, count, N);
 }
 
