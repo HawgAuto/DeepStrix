@@ -47,15 +47,15 @@ $(BUILD)/xdna:
 	mkdir -p $(BUILD)/xdna
 
 $(BUILD)/fp8.hsaco: src/dsv41_kernels_fp8.hip | $(BUILD)
-	TMPDIR=/tmp $(HIPCC) $(GENCO_FLAGS) $< -o $(BUILD)/fp8.co
+	$(HIPCC) $(GENCO_FLAGS) $< -o $(BUILD)/fp8.co
 	$(BUNDLER) -type=o -targets=hipv4-amdgcn-amd-amdhsa--$(GPU_ARCH) -input=$(BUILD)/fp8.co -output=$@ -unbundle
 
 $(BUILD)/ops.hsaco: src/dsv41_kernels_ops.hip | $(BUILD)
-	TMPDIR=/tmp $(HIPCC) $(GENCO_FLAGS) $< -o $(BUILD)/ops.co
+	$(HIPCC) $(GENCO_FLAGS) $< -o $(BUILD)/ops.co
 	$(BUNDLER) -type=o -targets=hipv4-amdgcn-amd-amdhsa--$(GPU_ARCH) -input=$(BUILD)/ops.co -output=$@ -unbundle
 
 $(BUILD)/mxfp4.hsaco: src/dsv41_kernels_mxfp4.hip | $(BUILD)
-	TMPDIR=/tmp $(HIPCC) $(GENCO_FLAGS) $< -o $(BUILD)/mxfp4.co
+	$(HIPCC) $(GENCO_FLAGS) $< -o $(BUILD)/mxfp4.co
 	$(BUNDLER) -type=o -targets=hipv4-amdgcn-amd-amdhsa--$(GPU_ARCH) -input=$(BUILD)/mxfp4.co -output=$@ -unbundle
 
 $(BUILD)/xdna/%.xdna: kernels/xdna/%.loom | $(BUILD)/xdna

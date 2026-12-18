@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DeepStrix OpenAI & Anthropic/Claude-Code Compatible HTTP Serving API (v0.0.1)
+"""DeepStrix OpenAI & Anthropic/Claude-Code Compatible HTTP Serving API (v0.0.2)
 
 Serves 100% lossless full-precision DeepSeek-V4.1-Flash-1214 (763B) via a persistent
 `build/dsv41-fullbox --worker` process (pure libiree.so + XDNA 2 NPU, ZERO PyTorch/HIP/XRT).
@@ -82,6 +82,9 @@ def _load_image_bytes(record: dict[str, Any]) -> bytes:
             if ";base64" not in header:
                 raise ValueError(f"Unsupported data URL encoding: {header}")
             return base64.b64decode(payload)
+        # Never let an untrusted chat request choose a server file or fetch target.
+        if os.environ.get("DSV41_TRUST_IMAGE_LOCATIONS") != "1":
+            raise ValueError("Send inline base64 image data; external image locations are disabled")
         if url.startswith(("http://", "https://")):
             with urlopen(url, timeout=30) as resp:
                 return resp.read()
@@ -2190,7 +2193,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(
         description="DeepStrix OpenAI & Anthropic/Claude-Code Server (DeepSeek-V4.1-Flash-1214, 100% lossless)"
     )
-    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--served-model-name", default="deepseek-ai/DeepSeek-V4.1-Flash-1214")
     ap.add_argument("--default-temperature", type=float, default=1.0, help="DeepSeek-V4.1 official default: 1.0")
