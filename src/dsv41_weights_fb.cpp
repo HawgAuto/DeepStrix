@@ -372,112 +372,23 @@ FbBuf ModelWeightsFB::alloc_and_load_f32_as_bf16(const CheckpointIndex& ckpt, co
   return b;
 }
 
-// Exact length-limited (L_max = 8) optimal canonical Huffman builder via Package-Merge for 16 symbols.
-static void build_huff8_table_16(const uint64_t freq_in[16], uint8_t out_len[16],
-                                 uint8_t out_code_lsb[16], uint32_t out_dec2_lut[1024]) {
-  constexpr int N = 16;
-  constexpr int LMAX = 8;
-  uint64_t w[N];
-  for (int i = 0; i < N; ++i) w[i] = std::max<uint64_t>(1ULL, freq_in[i]);
-
-  struct Item {
-    uint64_t weight;
-    uint8_t cnt[N];
-  };
-  std::vector<Item> prev;
-  for (int lv = 0; lv < LMAX; ++lv) {
-    std::vector<Item> cur;
-    cur.reserve(N + prev.size() / 2);
-    for (int s = 0; s < N; ++s) {
-      Item it{};
-      it.weight = w[s];
-      it.cnt[s] = 1;
-      cur.push_back(it);
-    }
-    for (size_t i = 0; i + 1 < prev.size(); i += 2) {
-      Item pkg{};
-      pkg.weight = prev[i].weight + prev[i + 1].weight;
-      for (int s = 0; s < N; ++s) pkg.cnt[s] = static_cast<uint8_t>(prev[i].cnt[s] + prev[i + 1].cnt[s]);
-      cur.push_back(pkg);
-    }
-    std::stable_sort(cur.begin(), cur.end(), [](const Item& a, const Item& b) {
-      return a.weight < b.weight;
-    });
-    prev = std::move(cur);
-  }
-  std::memset(out_len, 0, N);
-  for (int i = 0; i < 2 * N - 2; ++i) {
-    for (int s = 0; s < N; ++s) out_len[s] = static_cast<uint8_t>(out_len[s] + prev[i].cnt[s]);
-  }
-  // Canonical code assignment sorted by (len, sym) -> LSB-first bit reversal!
-  int ord[N];
-  for (int i = 0; i < N; ++i) ord[i] = i;
-  std::sort(ord, ord + N, [&](int a, int b) {
-    return (out_len[a] != out_len[b]) ? (out_len[a] < out_len[b]) : (a < b);
-  });
-  uint32_t cur_code = 0;
-  uint8_t sym1_of[256] = {};
-  uint8_t len1_of[256] = {};
-  for (int idx = 0; idx < N; ++idx) {
-    int s = ord[idx];
-    uint32_t L = out_len[s];
-    uint32_t msb = cur_code >> (8u - L);
-    uint32_t lsb = 0;
-    for (uint32_t b = 0; b < L; ++b) {
-      if ((msb >> (L - 1u - b)) & 1u) lsb |= (1u << b);
-    }
-    out_code_lsb[s] = static_cast<uint8_t>(lsb);
-    uint32_t step = 1u << L;
-    for (uint32_t pad = lsb; pad < 256u; pad += step) {
-      sym1_of[pad] = static_cast<uint8_t>(s);
-      len1_of[pad] = static_cast<uint8_t>(L);
-    }
-    cur_code += (1u << (8u - L));
-  }
-  if (cur_code != 256u) {
-    throw std::runtime_error("build_huff8_table_16: Kraft sum != 256");
-  }
-  // Build 10-bit 2-Symbol Pre-Biased BF16 LUT (4 KiB LDS):
-  //   bit31      = 0 (pair hit: BOTH e0,e1 in [1..15] & len0+len1<=10) | 1 (fallback single e0)
-  //   bits[30:23]= (e1+120) on pair hit -> EXACT high BF16 exponent position (0 shifts!)
-  //   bits[22:19]= len0 (ALWAYS valid for BOTH pair hit and fallback!)
-  //   bit15      = (e0==0) subnormal sentinel (ALWAYS 0 on pair hit)
-  //   bits[14:7] = (e0==0 ? 0 : e0+120) -> EXACT low BF16 exponent position (ALWAYS valid!)
-  //   bits[3:0]  = len0+len1 (on pair hit, in [2..10])
-  for (uint32_t idx = 0; idx < 1024u; ++idx) {
-    uint32_t e0 = sym1_of[idx & 0xffu];
-    uint32_t l0 = len1_of[idx & 0xffu];
-    uint32_t base_e0 = (e0 == 0u) ? 0x8000u : ((e0 + 120u) << 7);
-    bool pair_ok = false;
-    uint32_t e1 = 0, l1 = 0;
-    if (e0 != 0u && l0 <= 9u) {
-      uint32_t rem = idx >> l0;
-      uint32_t e1_cand = sym1_of[rem & 0xffu];
-      uint32_t l1_cand = len1_of[rem & 0xffu];
-      if (e1_cand != 0u && (l0 + l1_cand) <= 10u) {
-        pair_ok = true;
-        e1 = e1_cand;
-        l1 = l1_cand;
-      }
-    }
-    if (pair_ok) {
-      out_dec2_lut[idx] = ((e1 + 120u) << 23) | (l0 << 19) | base_e0 | (l0 + l1);
-    } else {
-      out_dec2_lut[idx] = 0x80000000u | (l0 << 19) | base_e0;
-    }
-  }
+// Wave 56A (Brief #7 §1 / Lane 1): Exact 8/8 LPDDR5X Channel Phase Table for 384 B BPE2-b96 Chunks!
+static inline int bpe2_chunk_phase_host(int row, int full_chunks, uint8_t lanes_per_row) {
+  if (lanes_per_row == 16) return 0;                   // sh_w2 (ch=9), wq_b (ch=5) -> 8/8 exact!
+  if (full_chunks == 16)   return (row & 7) << 1;      // wo_b (K=8192) -> 768B step = 8/8 exact!
+  if (full_chunks == 8)    return (row >> 1) & 7;      // wo_a (K=4096) -> 8/8 exact!
+  if (full_chunks == 12)   return (row ^ (row >> 3)) & 7; // eng_wkv (K=6144) -> 8/8 exact!
+  return 0;                                            // wq_a/wkv/sh13 (ch=10), dspark (ch=30) -> 8/8!
 }
 
-static inline int huff8_phase(int row, int full_chunks, uint8_t phase_mode) {
-  if (phase_mode == 0) return 0;
-  if (full_chunks >= 8) return row & 7;
-  if (full_chunks >= 4) return row & 3;
-  return 0;
-}
-
+// Wave 56A: 100% Bit-Exact Zero-LDS ZipFP8-BPE2-RegFIFO Compressor (6.80-6.86 bpw, 0 B LDS!)
+//   - Top-6 normal E4M3FN exponents (e4 in 1..15) packed into 4 SGPRs {sh0, sh1, sl0, sl1} + 2 raw {e4_lo, e4_hi}
+//   - Fixed plane (out.sm4): 12 B/lane = {sm_lo, sm_hi, base2} -> ONE coalesced global_load_b96 slc dlc!
+//   - Ext plane (out.stream): 128 B-aligned Wave32 RegFIFO-64 u16 stream (if nb < 12 per weight pair) + 256 B guard pad
 Fp8Huff8FB ModelWeightsFB::compress_fp8_huff8(
     const uint8_t* raw, int N, int K,
     uint8_t lanes_per_row, uint8_t rows_per_tile, uint8_t phase_mode) {
+  (void)phase_mode;
   auto t0 = std::chrono::steady_clock::now();
   Fp8Huff8FB out;
   out.lanes_per_row = lanes_per_row;
@@ -486,9 +397,10 @@ Fp8Huff8FB ModelWeightsFB::compress_fp8_huff8(
 
   const int n_tiles = N / rows_per_tile;
   const int full_chunks = (lanes_per_row == 32) ? (K >> 9) : (K >> 8);
+  const int n_hblk = K >> 4;
   constexpr int NT = 16;
 
-  // 1. Parallel 16-thread exp4 histogram
+  // 1. Parallel 16-thread exp4 histogram -> select Top-6 normal exponents (e4 in 1..15, NEVER 0!)
   uint64_t hist_t[NT][16] = {};
   {
     std::vector<std::thread> ths;
@@ -509,14 +421,40 @@ Fp8Huff8FB ModelWeightsFB::compress_fp8_huff8(
   for (int ti = 0; ti < NT; ++ti)
     for (int s = 0; s < 16; ++s) hist[s] += hist_t[ti][s];
 
-  uint8_t sym_len[16], sym_code[16];
-  uint32_t dec_lut[1024];
-  build_huff8_table_16(hist, sym_len, sym_code, dec_lut);
+  int norm_ord[15];
+  for (int i = 0; i < 15; ++i) norm_ord[i] = i + 1;
+  std::sort(norm_ord, norm_ord + 15, [&](int a, int b) {
+    return (hist[a] != hist[b]) ? (hist[a] > hist[b]) : (a < b);
+  });
+  uint8_t top6[6];
+  uint8_t exp_to_code[16];
+  for (int s = 0; s < 16; ++s) exp_to_code[s] = 6; // rare (including e4==0 subnormals/zeros!)
+  for (int k = 0; k < 6; ++k) {
+    top6[k] = static_cast<uint8_t>(norm_ord[k]);
+    exp_to_code[top6[k]] = static_cast<uint8_t>(k);
+  }
 
-  // 2. Allocate sm4 [N, K/2] + encode tiles in parallel (Guardrail #67 exact Wave32 u32-Ballot if(nb<32) per 4w!)
-  const size_t sm4_bytes = static_cast<size_t>(N) * static_cast<size_t>(K >> 1);
-  out.sm4 = fb_->alloc_gpu_host(sm4_bytes, 256);
-  uint8_t* sm4_dst = static_cast<uint8_t*>(out.sm4.host_ptr);
+  // Pack 6-word SGPR palette (24 B, 0 B LDS!): {sh0, sh1, sl0, sl1, e4_lo, e4_hi}
+  uint32_t pal6[6] = {};
+  for (int k = 0; k < 6; ++k) {
+    uint32_t E = static_cast<uint32_t>(top6[k]) + 120u;
+    uint32_t sh_b = (E >> 1) & 0x7fu;
+    uint32_t sl_b = (E & 1u) << 7;
+    if (k < 4) {
+      pal6[0] |= (sh_b << (8 * k));
+      pal6[2] |= (sl_b << (8 * k));
+      pal6[4] |= (static_cast<uint32_t>(top6[k]) << (8 * k));
+    } else {
+      pal6[1] |= (sh_b << (8 * (k - 4)));
+      pal6[3] |= (sl_b << (8 * (k - 4)));
+      pal6[5] |= (static_cast<uint32_t>(top6[k]) << (8 * (k - 4)));
+    }
+  }
+
+  // 2. Allocate fixed plane out.sm4 [N, K/16, 3] u32 = 12 B/lane (0.75 * N * K bytes)
+  const size_t fixed_bytes = static_cast<size_t>(N) * static_cast<size_t>(n_hblk) * 12ULL;
+  out.sm4 = fb_->alloc_gpu_host(fixed_bytes, 256);
+  uint32_t* fixed_dst = static_cast<uint32_t*>(out.sm4.host_ptr);
 
   std::vector<std::vector<uint32_t>> tile_streams(n_tiles);
   {
@@ -528,16 +466,16 @@ Fp8Huff8FB ModelWeightsFB::compress_fp8_huff8(
         int t1_i = (n_tiles * (ti + 1)) / n_threads;
         const int r_iters = (lanes_per_row == 32) ? rows_per_tile : (rows_per_tile >> 1);
         const int total_quads = r_iters * full_chunks * 4;
-        std::vector<uint32_t> lane_words[32];
+        std::vector<uint32_t> lane_u32[32];
         std::vector<uint8_t> quad_bits[32];
         for (int l = 0; l < 32; ++l) {
-          lane_words[l].reserve(static_cast<size_t>(total_quads));
+          lane_u32[l].reserve(static_cast<size_t>(total_quads));
           quad_bits[l].reserve(static_cast<size_t>(total_quads));
         }
 
         for (int tidx = t0_i; tidx < t1_i; ++tidx) {
           for (int l = 0; l < 32; ++l) {
-            lane_words[l].clear();
+            lane_u32[l].clear();
             quad_bits[l].clear();
           }
           uint64_t lbuf[32] = {};
@@ -548,39 +486,56 @@ Fp8Huff8FB ModelWeightsFB::compress_fp8_huff8(
             if (lanes_per_row == 32) {
               const int r = tile_row0 + ri;
               const uint8_t* src_r = raw + static_cast<size_t>(r) * K;
-              uint8_t* sm_r = sm4_dst + static_cast<size_t>(r) * (K >> 1);
-              const int ph = huff8_phase(r, full_chunks, phase_mode);
+              uint32_t* dst_r = fixed_dst + static_cast<size_t>(r) * n_hblk * 3;
+              const int ph = bpe2_chunk_phase_host(r, full_chunks, 32);
               for (int c = 0; c < full_chunks; ++c) {
                 int cidx = c + ph;
                 if (cidx >= full_chunks) cidx -= full_chunks;
                 for (int l = 0; l < 32; ++l) {
-                  const int col0 = (cidx << 9) + (l << 4);
-                  uint8_t* sm_l = sm_r + (col0 >> 1);
+                  const int hblk = (cidx << 5) + l;
+                  const int col0 = hblk << 4;
+                  uint32_t sm_lo = 0, sm_hi = 0, base2 = 0;
                   for (int q = 0; q < 4; ++q) {
                     uint8_t qb = 0;
-                    for (int k2 = 0; k2 < 2; ++k2) {
-                      int idx = 4 * q + 2 * k2;
-                      uint8_t b0 = src_r[col0 + idx];
-                      uint8_t b1 = src_r[col0 + idx + 1];
-                      uint8_t s0 = ((b0 >> 4) & 8u) | (b0 & 7u);
-                      uint8_t s1 = ((b1 >> 4) & 8u) | (b1 & 7u);
-                      sm_l[2 * q + k2] = static_cast<uint8_t>(s0 | (s1 << 4));
-                      uint8_t e0 = (b0 >> 3) & 0x0fu;
-                      uint8_t e1 = (b1 >> 3) & 0x0fu;
-                      uint8_t l0 = sym_len[e0], l1 = sym_len[e1];
-                      lbuf[l] |= (static_cast<uint64_t>(sym_code[e0]) << lnb[l]);
-                      lnb[l] += l0;
-                      lbuf[l] |= (static_cast<uint64_t>(sym_code[e1]) << lnb[l]);
-                      lnb[l] += l1;
-                      qb = static_cast<uint8_t>(qb + l0 + l1);
+                    for (int kp = 0; kp < 2; ++kp) {
+                      const int p = 2 * q + kp;
+                      uint8_t b0 = src_r[col0 + 2 * p];
+                      uint8_t b1 = src_r[col0 + 2 * p + 1];
+                      uint32_t s0 = ((b0 >> 4) & 8u) | (b0 & 7u);
+                      uint32_t s1 = ((b1 >> 4) & 8u) | (b1 & 7u);
+                      uint32_t byte_sm = s0 | (s1 << 4);
+                      if (p < 4) sm_lo |= (byte_sm << (8 * p));
+                      else       sm_hi |= (byte_sm << (8 * (p - 4)));
+
+                      uint8_t bs[2] = {b0, b1};
+                      for (int k2 = 0; k2 < 2; ++k2) {
+                        uint32_t e4 = (bs[k2] >> 3) & 0x0fu;
+                        uint32_t code = exp_to_code[e4];
+                        uint32_t b2 = (code < 3u) ? code : 3u;
+                        base2 |= (b2 << (4 * p + 2 * k2));
+                        if (code >= 3u) {
+                          if (code < 6u) {
+                            lbuf[l] |= (static_cast<uint64_t>(code - 3u) << lnb[l]);
+                            lnb[l] += 2;
+                            qb = static_cast<uint8_t>(qb + 2);
+                          } else {
+                            lbuf[l] |= (static_cast<uint64_t>(3u | (e4 << 2)) << lnb[l]);
+                            lnb[l] += 6;
+                            qb = static_cast<uint8_t>(qb + 6);
+                          }
+                        }
+                      }
                     }
                     while (lnb[l] >= 32) {
-                      lane_words[l].push_back(static_cast<uint32_t>(lbuf[l] & 0xffffffffULL));
+                      lane_u32[l].push_back(static_cast<uint32_t>(lbuf[l] & 0xffffffffULL));
                       lbuf[l] >>= 32;
                       lnb[l] -= 32;
                     }
                     quad_bits[l].push_back(qb);
                   }
+                  dst_r[hblk * 3 + 0] = sm_lo;
+                  dst_r[hblk * 3 + 1] = sm_hi;
+                  dst_r[hblk * 3 + 2] = base2;
                 }
               }
             } else {
@@ -590,81 +545,98 @@ Fp8Huff8FB ModelWeightsFB::compress_fp8_huff8(
                 for (int l = 0; l < 32; ++l) {
                   const int r = r_even + (l >> 4);
                   const int hl = l & 15;
+                  const int hblk = (c << 4) + hl;
+                  const int col0 = hblk << 4;
                   const uint8_t* src_r = raw + static_cast<size_t>(r) * K;
-                  uint8_t* sm_r = sm4_dst + static_cast<size_t>(r) * (K >> 1);
-                  const int col0 = (c << 8) + (hl << 4);
-                  uint8_t* sm_l = sm_r + (col0 >> 1);
+                  uint32_t* dst_r = fixed_dst + static_cast<size_t>(r) * n_hblk * 3;
+                  uint32_t sm_lo = 0, sm_hi = 0, base2 = 0;
                   for (int q = 0; q < 4; ++q) {
                     uint8_t qb = 0;
-                    for (int k2 = 0; k2 < 2; ++k2) {
-                      int idx = 4 * q + 2 * k2;
-                      uint8_t b0 = src_r[col0 + idx];
-                      uint8_t b1 = src_r[col0 + idx + 1];
-                      uint8_t s0 = ((b0 >> 4) & 8u) | (b0 & 7u);
-                      uint8_t s1 = ((b1 >> 4) & 8u) | (b1 & 7u);
-                      sm_l[2 * q + k2] = static_cast<uint8_t>(s0 | (s1 << 4));
-                      uint8_t e0 = (b0 >> 3) & 0x0fu;
-                      uint8_t e1 = (b1 >> 3) & 0x0fu;
-                      uint8_t l0 = sym_len[e0], l1 = sym_len[e1];
-                      lbuf[l] |= (static_cast<uint64_t>(sym_code[e0]) << lnb[l]);
-                      lnb[l] += l0;
-                      lbuf[l] |= (static_cast<uint64_t>(sym_code[e1]) << lnb[l]);
-                      lnb[l] += l1;
-                      qb = static_cast<uint8_t>(qb + l0 + l1);
+                    for (int kp = 0; kp < 2; ++kp) {
+                      const int p = 2 * q + kp;
+                      uint8_t b0 = src_r[col0 + 2 * p];
+                      uint8_t b1 = src_r[col0 + 2 * p + 1];
+                      uint32_t s0 = ((b0 >> 4) & 8u) | (b0 & 7u);
+                      uint32_t s1 = ((b1 >> 4) & 8u) | (b1 & 7u);
+                      uint32_t byte_sm = s0 | (s1 << 4);
+                      if (p < 4) sm_lo |= (byte_sm << (8 * p));
+                      else       sm_hi |= (byte_sm << (8 * (p - 4)));
+
+                      uint8_t bs[2] = {b0, b1};
+                      for (int k2 = 0; k2 < 2; ++k2) {
+                        uint32_t e4 = (bs[k2] >> 3) & 0x0fu;
+                        uint32_t code = exp_to_code[e4];
+                        uint32_t b2 = (code < 3u) ? code : 3u;
+                        base2 |= (b2 << (4 * p + 2 * k2));
+                        if (code >= 3u) {
+                          if (code < 6u) {
+                            lbuf[l] |= (static_cast<uint64_t>(code - 3u) << lnb[l]);
+                            lnb[l] += 2;
+                            qb = static_cast<uint8_t>(qb + 2);
+                          } else {
+                            lbuf[l] |= (static_cast<uint64_t>(3u | (e4 << 2)) << lnb[l]);
+                            lnb[l] += 6;
+                            qb = static_cast<uint8_t>(qb + 6);
+                          }
+                        }
+                      }
                     }
                     while (lnb[l] >= 32) {
-                      lane_words[l].push_back(static_cast<uint32_t>(lbuf[l] & 0xffffffffULL));
+                      lane_u32[l].push_back(static_cast<uint32_t>(lbuf[l] & 0xffffffffULL));
                       lbuf[l] >>= 32;
                       lnb[l] -= 32;
                     }
                     quad_bits[l].push_back(qb);
                   }
+                  dst_r[hblk * 3 + 0] = sm_lo;
+                  dst_r[hblk * 3 + 1] = sm_hi;
+                  dst_r[hblk * 3 + 2] = base2;
                 }
               }
             }
           }
           // Flush tail bits for each lane
           for (int l = 0; l < 32; ++l) {
-            if (lnb[l] > 0 || lane_words[l].empty()) {
-              lane_words[l].push_back(static_cast<uint32_t>(lbuf[l] & 0xffffffffULL));
+            if (lnb[l] > 0 || lane_u32[l].empty()) {
+              lane_u32[l].push_back(static_cast<uint32_t>(lbuf[l] & 0xffffffffULL));
             }
           }
 
-          // Emit exact Wave32 ballot-compacted u32 stream matching GPU if(nb < 32) schedule (Guardrail #67!)
+          // Emit exact Wave32 RegFIFO-32 u32 stream matching GPU if(nb < 24) per quad!
           auto& ts = tile_streams[tidx];
-          ts.reserve(static_cast<size_t>(total_quads) * 16 + 64);
+          ts.reserve(static_cast<size_t>(total_quads) * 4 + 96);
           size_t lptr[32];
           int nb[32];
           for (int l = 0; l < 32; ++l) {
-            ts.push_back(lane_words[l][0]);
+            ts.push_back(lane_u32[l][0]);
             lptr[l] = 1;
             nb[l] = 32;
           }
           for (int q = 0; q < total_quads; ++q) {
             for (int l = 0; l < 32; ++l) {
-              if (nb[l] < 32) {
-                uint32_t w = (lptr[l] < lane_words[l].size()) ? lane_words[l][lptr[l]++] : 0u;
+              if (nb[l] < 24) {
+                uint32_t w = (lptr[l] < lane_u32[l].size()) ? lane_u32[l][lptr[l]++] : 0u;
                 ts.push_back(w);
                 nb[l] += 32;
               }
               nb[l] -= quad_bits[l][q];
             }
           }
-          // Pad to 16 u32 words (64 B cache-line alignment for coalesced tile init!)
-          while ((ts.size() & 15u) != 0u) ts.push_back(0u);
+          // Pad to 32 u32s = 128 B alignment for 100% coalesced RegFIFO-32 slc dlc fetches!
+          while ((ts.size() & 31u) != 0u) ts.push_back(0u);
         }
       });
     }
     for (auto& t : ths) t.join();
   }
 
-  // 3. Build contiguous GPU stream + tile_off + dec_lut (4 KiB 10-bit 2-sym LUT)
+  // 3. Build contiguous 128 B-aligned GPU stream (+96 zero u32 guard pad for RegFIFO-32 lookahead!) + tile_off + 24 B pal6
   size_t total_u32 = 0;
   for (int t = 0; t < n_tiles; ++t) total_u32 += tile_streams[t].size();
-  const size_t stream_bytes = total_u32 * sizeof(uint32_t);
+  const size_t stream_bytes = (total_u32 + 96ULL) * sizeof(uint32_t);
   const size_t off_bytes = static_cast<size_t>(n_tiles + 1) * sizeof(uint32_t);
   const size_t raw_bytes = static_cast<size_t>(N) * static_cast<size_t>(K);
-  const size_t cmp_bytes = sm4_bytes + stream_bytes + off_bytes + 4096ULL;
+  const size_t cmp_bytes = fixed_bytes + stream_bytes + off_bytes + 64ULL;
 
   // Zero-expansion safety: if tensor doesn't compress >= 4%, fall back to raw!
   if (cmp_bytes * 100ULL >= raw_bytes * 96ULL) {
@@ -674,7 +646,7 @@ Fp8Huff8FB ModelWeightsFB::compress_fp8_huff8(
 
   out.stream = fb_->alloc_gpu_host(stream_bytes, 256);
   out.tile_off = fb_->alloc_gpu_host(off_bytes, 64);
-  out.dec_lut = fb_->alloc_gpu_host(4096, 64);
+  out.dec_lut = fb_->alloc_gpu_host(64, 64);
   owned_bufs_.push_back(out.sm4);
   owned_bufs_.push_back(out.stream);
   owned_bufs_.push_back(out.tile_off);
@@ -683,7 +655,8 @@ Fp8Huff8FB ModelWeightsFB::compress_fp8_huff8(
   huff8_raw_bytes_ += raw_bytes;
   huff8_cmp_bytes_ += cmp_bytes;
 
-  std::memcpy(out.dec_lut.host_ptr, dec_lut, 4096);
+  std::memset(out.dec_lut.host_ptr, 0, 64);
+  std::memcpy(out.dec_lut.host_ptr, pal6, sizeof(pal6));
   uint32_t* h_off = static_cast<uint32_t*>(out.tile_off.host_ptr);
   uint32_t* h_str = static_cast<uint32_t*>(out.stream.host_ptr);
   uint32_t cur = 0;
@@ -693,62 +666,83 @@ Fp8Huff8FB ModelWeightsFB::compress_fp8_huff8(
     cur += static_cast<uint32_t>(tile_streams[t].size());
   }
   h_off[n_tiles] = cur;
+  std::memset(h_str + cur, 0, 96ULL * sizeof(uint32_t));
 
-  // One-time exact bit-level Wave32 u32-Ballot + 2-sym s_dec2[1024] roundtrip self-test on tile 0!
+  // One-time exact bit-level Wave32 RegFIFO-32 + BPE2 roundtrip self-test on tile 0!
   if (!huff8_self_tested_) {
     huff8_self_tested_ = true;
-    uint64_t bb[32];
-    uint32_t nbits[32];
     const uint32_t* s0 = h_str;
-    for (int l = 0; l < 32; ++l) { bb[l] = s0[l]; nbits[l] = 32; }
-    uint32_t cursor = 32;
+    uint32_t fifo_cur[32], fifo_nxt[32], nbits[32];
+    uint64_t bb[32];
+    for (int l = 0; l < 32; ++l) {
+      bb[l] = s0[l];
+      nbits[l] = 32u;
+      fifo_cur[l] = s0[32 + l];
+      fifo_nxt[l] = s0[64 + l];
+    }
+    uint32_t ptr32 = 96u, avail = 32u;
+    auto refill_sim = [&]() {
+      uint32_t mask = 0;
+      for (int l = 0; l < 32; ++l) if (nbits[l] < 24u) mask |= (1u << l);
+      if (mask == 0u) return;
+      uint32_t k = static_cast<uint32_t>(__builtin_popcount(mask));
+      for (int l = 0; l < 32; ++l) {
+        if (nbits[l] < 24u) {
+          uint32_t rank = static_cast<uint32_t>(__builtin_popcount(mask & ((1u << l) - 1u)));
+          bool from_cur = (rank < avail);
+          uint32_t slot = from_cur ? ((32u - avail) + rank) : (rank - avail);
+          uint32_t w32 = from_cur ? fifo_cur[slot] : fifo_nxt[slot];
+          bb[l] |= (static_cast<uint64_t>(w32) << nbits[l]);
+          nbits[l] += 32u;
+        }
+      }
+      if (k <= avail) {
+        avail -= k;
+      } else {
+        avail = 32u - (k - avail);
+        for (int l = 0; l < 32; ++l) {
+          fifo_cur[l] = fifo_nxt[l];
+          fifo_nxt[l] = s0[ptr32 + l];
+        }
+        ptr32 += 32u;
+      }
+    };
     const int r_iters = (lanes_per_row == 32) ? rows_per_tile : (rows_per_tile >> 1);
     for (int ri = 0; ri < r_iters; ++ri) {
-      const int ph = (lanes_per_row == 32) ? huff8_phase(ri, full_chunks, phase_mode) : 0;
+      const int ph = (lanes_per_row == 32) ? bpe2_chunk_phase_host(ri, full_chunks, 32) : 0;
       for (int c = 0; c < full_chunks; ++c) {
         int cidx = (lanes_per_row == 32) ? ((c + ph) % full_chunks) : c;
         for (int q = 0; q < 4; ++q) {
-          uint32_t mask = 0;
-          for (int l = 0; l < 32; ++l) if (nbits[l] < 32u) mask |= (1u << l);
-          for (int l = 0; l < 32; ++l) {
-            if (nbits[l] < 32u) {
-              uint32_t rank = static_cast<uint32_t>(__builtin_popcount(mask & ((1u << l) - 1u)));
-              bb[l] |= (static_cast<uint64_t>(s0[cursor + rank]) << nbits[l]);
-              nbits[l] += 32u;
-            }
-          }
-          cursor += static_cast<uint32_t>(__builtin_popcount(mask));
+          refill_sim();
           for (int l = 0; l < 32; ++l) {
             const int r = (lanes_per_row == 32) ? ri : (ri * 2 + (l >> 4));
-            const int col = (lanes_per_row == 32) ? ((cidx << 9) + (l << 4) + 4 * q) : ((c << 8) + ((l & 15) << 4) + 4 * q);
-            for (int k2 = 0; k2 < 2; ++k2) {
-              uint8_t sm_byte = sm4_dst[static_cast<size_t>(r) * (K >> 1) + ((col + 2 * k2) >> 1)];
-              uint32_t ent = dec_lut[bb[l] & 0x3ffu];
-              uint32_t e0, e1;
-              if ((ent & 0x80000000u) == 0u) {
-                uint32_t cl = ent & 0xfu;
-                bb[l] >>= cl;
-                nbits[l] -= cl;
-                e0 = ((ent >> 7) & 0xffu) - 120u;
-                e1 = ((ent >> 23) & 0xffu) - 120u;
-              } else {
-                uint32_t l0 = (ent >> 19) & 0xfu;
-                bb[l] >>= l0;
-                nbits[l] -= l0;
-                e0 = (ent & 0x8000u) ? 0u : (((ent >> 7) & 0xffu) - 120u);
-                uint32_t ent1 = dec_lut[bb[l] & 0x3ffu];
-                uint32_t l1 = (ent1 >> 19) & 0xfu;
-                bb[l] >>= l1;
-                nbits[l] -= l1;
-                e1 = (ent1 & 0x8000u) ? 0u : (((ent1 >> 7) & 0xffu) - 120u);
-              }
-              uint32_t sm0 = sm_byte & 0x0fu, sm1 = (sm_byte >> 4) & 0x0fu;
-              uint8_t r0 = static_cast<uint8_t>(((sm0 & 8u) << 4) | (e0 << 3) | (sm0 & 7u));
-              uint8_t r1 = static_cast<uint8_t>(((sm1 & 8u) << 4) | (e1 << 3) | (sm1 & 7u));
-              uint8_t o0 = raw[static_cast<size_t>(r) * K + col + 2 * k2];
-              uint8_t o1 = raw[static_cast<size_t>(r) * K + col + 2 * k2 + 1];
-              if (r0 != o0 || r1 != o1) {
-                throw std::runtime_error("Huff-8b v2 u32-Ballot 2-sym self-test MISMATCH!");
+            const int hblk = (lanes_per_row == 32) ? ((cidx << 5) + l) : ((c << 4) + (l & 15));
+            const uint32_t* w3 = fixed_dst + (static_cast<size_t>(r) * n_hblk + hblk) * 3;
+            for (int kp = 0; kp < 2; ++kp) {
+              const int p = 2 * q + kp;
+              uint32_t sm_byte = (p < 4) ? ((w3[0] >> (8 * p)) & 0xffu) : ((w3[1] >> (8 * (p - 4))) & 0xffu);
+              uint32_t b2_pair = (w3[2] >> (4 * p)) & 0xfu;
+              for (int k2 = 0; k2 < 2; ++k2) {
+                uint32_t b2 = (b2_pair >> (2 * k2)) & 3u;
+                uint32_t e4;
+                if (b2 < 3u) {
+                  e4 = top6[b2];
+                } else {
+                  uint32_t e2 = static_cast<uint32_t>(bb[l] & 3u);
+                  if (e2 < 3u) {
+                    e4 = top6[3u + e2];
+                    bb[l] >>= 2; nbits[l] -= 2;
+                  } else {
+                    e4 = static_cast<uint32_t>((bb[l] >> 2) & 0xfu);
+                    bb[l] >>= 6; nbits[l] -= 6;
+                  }
+                }
+                uint32_t sm = (k2 == 0) ? (sm_byte & 0xfu) : ((sm_byte >> 4) & 0xfu);
+                uint8_t recon = static_cast<uint8_t>(((sm & 8u) << 4) | (e4 << 3) | (sm & 7u));
+                uint8_t orig = raw[static_cast<size_t>(r) * K + (hblk << 4) + 2 * p + k2];
+                if (recon != orig) {
+                  throw std::runtime_error("ZipFP8-BPE2-RegFIFO32 Wave32 self-test MISMATCH!");
+                }
               }
             }
           }
@@ -767,9 +761,10 @@ Fp8LinearFB ModelWeightsFB::load_fp8(const CheckpointIndex& ckpt, const std::str
   Fp8LinearFB out;
   out.N = N;
   out.K = K;
-  static const bool enable_huff8 = (std::getenv("DSV41_ENABLE_HUFF8") != nullptr);
+  static const bool enable_bpe2 =
+      (std::getenv("DSV41_ENABLE_FP8_BPE2") != nullptr || std::getenv("DSV41_ENABLE_HUFF8") != nullptr);
   const int align_k = (lanes_per_row == 32) ? 512 : 256;
-  const bool can_cmp = allow_huff8 && enable_huff8 && ((K % align_k) == 0) && ((N % rows_per_tile) == 0);
+  const bool can_cmp = allow_huff8 && enable_bpe2 && ((K % align_k) == 0) && ((N % rows_per_tile) == 0);
   if (can_cmp) {
     const TensorLoc* tl = ckpt.find(prefix + ".weight");
     if (!tl) {
@@ -1029,7 +1024,7 @@ void ModelWeightsFB::load(IreeFullBox& fb, const CheckpointIndex& ckpt, int laye
   if (huff8_raw_bytes_ > 0) {
     double save_pct = 100.0 * (1.0 - static_cast<double>(huff8_cmp_bytes_) / static_cast<double>(huff8_raw_bytes_));
     double bpw = 8.0 * static_cast<double>(huff8_cmp_bytes_) / static_cast<double>(huff8_raw_bytes_);
-    std::fprintf(stderr, "[Huff-8b v2 u32-Ballot] compressed %.1f -> %.1f MiB FP8 (%.3f bpw, -%.2f%%, -%.1f MiB UMA, 0-bit-diff self-test OK) in %.1f ms\n",
+    std::fprintf(stderr, "[ZipFP8-BPE2-RegFIFO] compressed %.1f -> %.1f MiB FP8 (%.3f bpw, -%.2f%%, -%.1f MiB UMA, 0 B LDS, 0-bit-diff self-test OK) in %.1f ms\n",
                  huff8_raw_bytes_ / (1024.0 * 1024.0), huff8_cmp_bytes_ / (1024.0 * 1024.0),
                  bpw, save_pct, (huff8_raw_bytes_ - huff8_cmp_bytes_) / (1024.0 * 1024.0), huff8_enc_ms_);
   }

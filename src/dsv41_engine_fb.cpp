@@ -2295,9 +2295,9 @@ void Dsv41EngineFB::emit_super_layer_t1(int l, bool long_ctx) {
                                     b_mhc_pmix_, b_mhc_pss_, lw.hc_attn_scale, lw.hc_attn_base,
                                     skip_attn_mhc_mix ? 40 : 8, 1, D,
                                     Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
-  kern_.fp8_dual_asym_gemv(b_qr_, b_kv_, b_x_, lw.wq_a.w, lw.wq_a.s, lw.wkv.w, lw.wkv.s, 1, QLR, HD, D);
+  fp8_dual_asym_auto(b_qr_, b_kv_, b_x_, lw.wq_a, lw.wkv, 1, QLR, HD, D);
   kern_.rmsnorm_aq(b_qr_, b_qr_, lw.q_norm, 1, QLR, Config::RMS_EPS);
-  kern_.fp8_gemv(b_q_, 0, b_qr_, 0, lw.wq_b.w, lw.wq_b.s, 1, H * HD, QLR, true, false);
+  fp8_gemv_auto(b_q_, 0, b_qr_, 0, lw.wq_b, 1, H * HD, QLR, true, false);
   fb_.skip_next_barrier();
   kern_.kv_norm_rope_aq_write_win(b_kv_, b_win_kv_[l], lw.kv_norm, b_cos_[rope_idx], b_sin_[rope_idx],
                                   1, HD, Config::ROPE_DIM, -1, Config::SLIDING_WINDOW, Config::RMS_EPS,
@@ -2335,8 +2335,8 @@ void Dsv41EngineFB::emit_super_layer_t1(int l, bool long_ctx) {
                             1, H, HD, Config::ROPE_DIM, -1, attn_scale, 0, &b_cur_pos_, 0);
 
   // 6. Attention Post + FFN Pre-mHC
-  kern_.fp8_grouped_wo_a_aq(b_oa_, b_attn_o_, lw.wo_a.w, lw.wo_a.s, 1, OG, OLR, Config::HEADS_PER_GROUP * HD);
-  kern_.fp8_gemv(b_sub_, 0, b_oa_, 0, lw.wo_b.w, lw.wo_b.s, 1, D, OG * OLR, true, false);
+  fp8_grouped_wo_a_aq_auto(b_oa_, b_attn_o_, lw.wo_a, 1, OG, OLR, Config::HEADS_PER_GROUP * HD);
+  fp8_gemv_auto(b_sub_, 0, b_oa_, 0, lw.wo_b, 1, D, OG * OLR, true, false);
   kern_.mhc_post_proj_only_nt(b_h_next_, b_mhc_pmix_, b_mhc_pss_,
                               b_sub_, b_h_, b_post_, b_comb_, lw.hc_ffn_fn, 1, D, false);
   kern_.mhc_sinkhorn_pre_rmsnorm_dual(b_x_aq_, b_x_, b_pre_, b_post_, b_comb_,
@@ -2347,8 +2347,7 @@ void Dsv41EngineFB::emit_super_layer_t1(int l, bool long_ctx) {
   // 7. Concurrent FFN Stage 1: gate_w || sh_w1w3_noaq (100% disjoint inputs/outputs!)
   bf16_lin_auto(b_rlogits_, 0, b_x_, 0, lw.gate_w, lw.gate_w_zf12, 1, Config::N_ROUTED_EXPERTS, D, false);
   fb_.skip_next_barrier();
-  kern_.fp8_dual_swiglu_noaq_t1(b_mid_, b_x_aq_, lw.sh_w1.w, lw.sh_w1.s, lw.sh_w3.w, lw.sh_w3.s,
-                                INTER, D, Config::SWIGLU_LIMIT);
+  fp8_dual_swiglu_noaq_t1_auto(b_mid_, b_x_aq_, lw.sh_w1, lw.sh_w3, INTER, D, Config::SWIGLU_LIMIT);
 
   // 8. Concurrent FFN Stage 2: Device-side Router Top-K + MALL Cache Directory Lookup || sh_w2_prolaq!
   const size_t db_base_bytes = ((l & 1) ? 640ULL : 0ULL) * sizeof(uint64_t);
@@ -2357,7 +2356,7 @@ void Dsv41EngineFB::emit_super_layer_t1(int l, bool long_ctx) {
       b_pass_eids_, b_pass_credits_, b_bail_gpu_, b_bail_state_, b_cache_meta_,
       b_rlogits_, lw.gate_bias, l, Config::N_ROUTED_EXPERTS, Config::ROUTED_SCALING_FACTOR);
   fb_.skip_next_barrier();
-  kern_.fp8_gemv_k2304_prolaq_t1(b_ffn_acc_, b_mid_, lw.sh_w2.w, lw.sh_w2.s, D);
+  fp8_k2304_prolaq_t1_auto(b_ffn_acc_, b_mid_, lw.sh_w2, D);
 
   // 9. Routed MoE W1W3 + W2 (both bail in ~10 cycles via s_load_b32 glc if any of 6 experts missed!)
   kern_.mxfp4_batch_w1w3_swiglu_aq_off(b_mid_batch_, b_x_aq_, cache_buf_, b_batch_desc_,
@@ -2690,7 +2689,7 @@ void Dsv41EngineFB::forward_decode(const int32_t* tokens, int T, int start_pos,
   bool supergraph_ran = false;
   bool supergraph_head_done = false;
   if (!no_supergraph && T == 1 && !opts_.enable_profile && opts_.enable_cmd_graphs &&
-      !weights_.layer(0).wo_b.is_compressed() && cache_.is_quiescent()) {
+      cache_.is_quiescent()) {
     const bool sg_with_head = (!use_stochastic && head_screen_ready_);
     const int sg_mode_env = []() {
       const char* e = std::getenv("DSV41_SUPERGRAPH_MODE");
