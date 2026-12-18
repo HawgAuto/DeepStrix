@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use DeepStrix code, kernels, or architectural ideas in your project or research, please cite it as below."
 title: "DeepStrix: No-Compromise, 100% Lossless Full-Precision DeepSeek-V4.1-Flash (763B) on AMD Strix Halo"
-version: "0.0.0"
+version: "0.0.1"
 date-released: "2026-12-17"
 license: "MIT"
 url: "https://github.com/HawgAuto/DeepStrix"
@@ -18,3 +18,6 @@ keywords:
   - moe
   - lossless-inference
   - speculative-decoding
+  - openai-api
+  - anthropic-api
+  - tool-calling

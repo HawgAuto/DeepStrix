@@ -22,8 +22,12 @@ See CITATION.cff for BibTeX / CFF citation metadata.
 DeepStrix stands on the shoulders of outstanding open-source work and
 community engineering. We gratefully credit:
 
-- DeepSeek-AI — DeepSeek-V4.1-Flash-1214 (763B MoE, CSA2, mHC, Engram, DSpark):
+- DeepSeek-AI — DeepSeek-V4.1-Flash-1214 (763B MoE, CSA2, mHC, Engram, DSpark,
+  official checkpoint encoding/encoding.py & DSML tool-calling specification)
+  and deepseek-recipe (multi-protocol OpenAI/Anthropic translation,
+  resolve_max_tokens & reasoning_tokens design):
   https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214
+  https://github.com/deepseek-ai/deepseek-recipe
 - joyzhang14-14/STBLarge — Original SSD-streaming DeepSeek-V4.1-Flash runtime
   architecture (decayed-use expert cache, DSpark speculative drafting, and
   reference execution flow) that started this journey:
