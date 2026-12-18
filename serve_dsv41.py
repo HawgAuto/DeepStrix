@@ -1,0 +1,1371 @@
+#!/usr/bin/env python3
+"""DeepStrix OpenAI & Anthropic/Claude-Code Compatible HTTP Serving API (v0.0.1)
+
+Serves 100% lossless full-precision DeepSeek-V4.1-Flash-1214 (763B) via a persistent
+`build/dsv41-fullbox --worker` process (pure libiree.so + XDNA 2 NPU, ZERO PyTorch/HIP/XRT).
+
+Endpoints:
+  - GET  /health
+  - GET  /v1/models
+  - POST /v1/chat/completions   (OpenAI Chat Completions, streaming SSE + non-streaming)
+  - POST /v1/completions        (OpenAI Legacy Completions, streaming SSE + non-streaming)
+  - POST /v1/messages           (Anthropic Messages API / Claude Code drop-in, streaming SSE + non-streaming)
+
+Official DeepSeek-V4.1 & deepseek-recipe Compliance:
+  - Authoritative `<model>/encoding/encoding.py` prompt encoding + `special_spans`-protected
+    `tokenize_prompt()` (ZERO Jinja2 needed! Prevents control-token injection in user/tool text!).
+  - Official recommended sampling defaults: `temperature=1.0`, `top_p=1.0`, `top_k=0`
+    (exact TVD=0 stochastic speculative rejection sampling in C++; pass `temperature=0`
+    for certified lossless greedy argmax).
+  - `deepseek-recipe`-style `resolve_max_tokens` (8,192 chat / 65,536 thinking / 131,072 max effort,
+    up to 262,144+ within the 1M context window) & accurate `completion_tokens_details.reasoning_tokens`.
+  - Full DeepSeek-V4.1 parallel `<｜DSML｜ calls>` tool-call & `<think>` / `reasoning_content`
+    parsing for both streaming SSE and non-streaming responses.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import importlib.util
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+from tokenizers import Tokenizer
+
+
+DSML = "｜DSML｜"
+DSML_CALLS_OPEN = f"<{DSML} calls>"
+DSML_CALLS_CLOSE = f"</{DSML} calls>"
+EOS_TOKEN_STR = "<｜end▁of▁sentence｜>"
+THINK_CLOSE = "</think>"
+
+_OPENAI_EFFORT_TO_BUDGET = {
+    "none": 75,
+    "minimal": 50,
+    "low": 50,
+    "medium": 75,
+    "high": 75,
+    "xhigh": 75,
+    "max": 100,
+}
+
+_RE_INVOKE = re.compile(
+    rf"<{re.escape(DSML)} invoke\s+name=\"([^\"]+)\">\s*(.*?)\s*</{re.escape(DSML)} invoke>",
+    re.DOTALL,
+)
+_RE_PARAM = re.compile(
+    rf"<{re.escape(DSML)} parameter\s+name=\"([^\"]+)\"\s+string=\"(true|false)\">(.*?)</{re.escape(DSML)} parameter>",
+    re.DOTALL,
+)
+
+
+def resolve_thinking_and_effort(
+    thinking_mode: str | None,
+    enable_thinking: bool | None,
+    reasoning_effort: Any,
+) -> tuple[str, int]:
+    """Match official DeepSeek-V4.1 / deepseek-recipe thinking_mode + numeric effort budget."""
+    eff_raw = reasoning_effort
+    if thinking_mode is None:
+        if enable_thinking is not None:
+            thinking_mode = "thinking" if enable_thinking else "chat"
+        else:
+            thinking_mode = "chat" if eff_raw == "none" else "thinking"
+    if thinking_mode not in ("chat", "thinking"):
+        raise ValueError(f"Invalid thinking_mode {thinking_mode!r}, expected 'thinking' or 'chat'")
+
+    if eff_raw is None:
+        budget = 75
+    elif isinstance(eff_raw, bool):
+        raise ValueError("reasoning_effort must be int in [1,100] or string level")
+    elif isinstance(eff_raw, int) and 1 <= eff_raw <= 100:
+        budget = eff_raw
+    elif isinstance(eff_raw, str) and eff_raw in _OPENAI_EFFORT_TO_BUDGET:
+        budget = _OPENAI_EFFORT_TO_BUDGET[eff_raw]
+    else:
+        raise ValueError(f"Invalid reasoning_effort {eff_raw!r}")
+    return thinking_mode, budget
+
+
+def resolve_max_tokens(
+    requested: int | None,
+    thinking_mode: str,
+    effort_budget: int,
+    prompt_len: int,
+    max_seq: int,
+    default_override: int | None = None,
+) -> int:
+    """deepseek-recipe smart output token budget (clamped to remaining context)."""
+    remaining = max(1, max_seq - prompt_len)
+    if requested is not None and requested > 0:
+        return min(int(requested), remaining)
+    if default_override is not None and default_override > 0:
+        return min(int(default_override), remaining)
+    if thinking_mode == "chat":
+        target = 8192
+    elif effort_budget >= 90:
+        target = 131072
+    else:
+        target = 65536
+    return min(target, remaining)
+
+
+def parse_dsml_calls(block: str) -> list[dict[str, Any]]:
+    """Parse DeepSeek-V4.1 `<｜DSML｜ calls>...</｜DSML｜ calls>` into OpenAI tool_calls."""
+    tool_calls: list[dict[str, Any]] = []
+    for idx, m in enumerate(_RE_INVOKE.finditer(block)):
+        name = m.group(1)
+        body = m.group(2)
+        args: dict[str, Any] = {}
+        for pm in _RE_PARAM.finditer(body):
+            pname = pm.group(1)
+            is_str = pm.group(2) == "true"
+            raw_val = pm.group(3)
+            if is_str:
+                args[pname] = raw_val
+            else:
+                try:
+                    args[pname] = json.loads(raw_val)
+                except Exception:
+                    args[pname] = raw_val
+        tool_calls.append(
+            {
+                "id": f"call_{uuid.uuid4().hex[:16]}",
+                "index": idx,
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": json.dumps(args, ensure_ascii=False),
+                },
+            }
+        )
+    return tool_calls
+
+
+def parse_assistant_output(raw_text: str, starts_in_thinking: bool, ds_enc: Any = None) -> dict[str, Any]:
+    """Split raw generated assistant text into reasoning_content, content, and OpenAI tool_calls."""
+    # Prefer authoritative DeepSeek-V4.1 encoding.parse_message_from_completion_text when complete
+    if ds_enc is not None:
+        try:
+            t_in = raw_text if raw_text.endswith(EOS_TOKEN_STR) else (raw_text + EOS_TOKEN_STR)
+            parsed = ds_enc.parse_message_from_completion_text(
+                t_in, "thinking" if starts_in_thinking else "chat"
+            )
+            tcs = []
+            for idx, tc in enumerate(parsed.get("tool_calls") or []):
+                fn = tc.get("function", {})
+                args_v = fn.get("arguments", "{}")
+                if not isinstance(args_v, str):
+                    args_v = json.dumps(args_v, ensure_ascii=False)
+                tcs.append(
+                    {
+                        "id": tc.get("id") or f"call_{uuid.uuid4().hex[:16]}",
+                        "index": idx,
+                        "type": "function",
+                        "function": {"name": fn.get("name", ""), "arguments": args_v},
+                    }
+                )
+            r_str = (parsed.get("reasoning_content") or "").strip()
+            c_str = (parsed.get("content") or "").strip()
+            return {
+                "reasoning_content": r_str if r_str else None,
+                "content": c_str if (c_str or not tcs) else None,
+                "tool_calls": tcs,
+            }
+        except Exception:
+            pass
+
+    text = raw_text.split(EOS_TOKEN_STR, 1)[0]
+    reasoning: str | None = None
+    rest = text
+    if starts_in_thinking:
+        if THINK_CLOSE in rest:
+            r_part, rest = rest.split(THINK_CLOSE, 1)
+            reasoning = r_part.strip()
+        else:
+            return {"reasoning_content": rest.strip(), "content": None, "tool_calls": []}
+
+    tool_calls: list[dict[str, Any]] = []
+    if DSML_CALLS_OPEN in rest:
+        pre, after_open = rest.split(DSML_CALLS_OPEN, 1)
+        calls_body = after_open.split(DSML_CALLS_CLOSE, 1)[0]
+        tool_calls = parse_dsml_calls(calls_body)
+        content_str = pre.strip()
+    else:
+        content_str = rest.strip()
+
+    return {
+        "reasoning_content": reasoning if reasoning else None,
+        "content": content_str if (content_str or not tool_calls) else None,
+        "tool_calls": tool_calls,
+    }
+
+
+def _longest_suffix_prefix_len(buf: str, markers: list[str]) -> int:
+    best = 0
+    for m in markers:
+        max_k = min(len(buf), len(m) - 1)
+        for k in range(max_k, best, -1):
+            if buf.endswith(m[:k]):
+                best = k
+                break
+    return best
+
+
+class StreamingOutputParser:
+    """Incremental parser for DeepSeek-V4.1 `<think>...</think>` + `<｜DSML｜ calls>` + stop strings."""
+
+    def __init__(self, starts_in_thinking: bool, stop_strings: list[str]):
+        self.state = "THINKING" if starts_in_thinking else "CONTENT"
+        self.buf = ""
+        self.dsml_buf = ""
+        self.stop_strings = [s for s in stop_strings if s]
+        self.stopped_by_user = False
+        self.tool_calls: list[dict[str, Any]] = []
+        self.reasoning_chunks: list[str] = []
+
+    def _find_earliest_stop(self, text: str) -> tuple[int, str | None]:
+        best_i = -1
+        best_s = None
+        for s in self.stop_strings:
+            i = text.find(s)
+            if i != -1 and (best_i == -1 or i < best_i):
+                best_i = i
+                best_s = s
+        return best_i, best_s
+
+    def feed(self, piece: str) -> list[dict[str, Any]]:
+        if not piece or self.stopped_by_user:
+            return []
+        deltas: list[dict[str, Any]] = []
+        self.buf += piece
+
+        while self.buf:
+            if self.state == "THINKING":
+                idx = self.buf.find(THINK_CLOSE)
+                if idx != -1:
+                    r_chunk = self.buf[:idx]
+                    if r_chunk:
+                        self.reasoning_chunks.append(r_chunk)
+                        deltas.append({"reasoning_content": r_chunk})
+                    self.buf = self.buf[idx + len(THINK_CLOSE) :]
+                    self.state = "CONTENT"
+                    continue
+                hold = _longest_suffix_prefix_len(self.buf, [THINK_CLOSE, EOS_TOKEN_STR])
+                emit_n = len(self.buf) - hold
+                if emit_n > 0:
+                    r_chunk = self.buf[:emit_n]
+                    self.reasoning_chunks.append(r_chunk)
+                    deltas.append({"reasoning_content": r_chunk})
+                    self.buf = self.buf[emit_n:]
+                break
+
+            elif self.state == "CONTENT":
+                eos_i = self.buf.find(EOS_TOKEN_STR)
+                if eos_i != -1:
+                    self.buf = self.buf[:eos_i]
+                    if self.buf:
+                        deltas.append({"content": self.buf})
+                        self.buf = ""
+                    break
+
+                st_i, _ = self._find_earliest_stop(self.buf)
+                ds_i = self.buf.find(DSML_CALLS_OPEN)
+
+                if st_i != -1 and (ds_i == -1 or st_i < ds_i):
+                    pre = self.buf[:st_i]
+                    if pre:
+                        deltas.append({"content": pre})
+                    self.buf = ""
+                    self.stopped_by_user = True
+                    break
+
+                if ds_i != -1:
+                    pre = self.buf[:ds_i]
+                    if pre:
+                        deltas.append({"content": pre})
+                    self.buf = self.buf[ds_i + len(DSML_CALLS_OPEN) :]
+                    self.state = "DSML"
+                    self.dsml_buf = ""
+                    continue
+
+                markers = [DSML_CALLS_OPEN, EOS_TOKEN_STR] + self.stop_strings
+                hold = _longest_suffix_prefix_len(self.buf, markers)
+                emit_n = len(self.buf) - hold
+                if emit_n > 0:
+                    deltas.append({"content": self.buf[:emit_n]})
+                    self.buf = self.buf[emit_n:]
+                break
+
+            elif self.state == "DSML":
+                self.dsml_buf += self.buf
+                self.buf = ""
+                if DSML_CALLS_CLOSE in self.dsml_buf:
+                    body, tail = self.dsml_buf.split(DSML_CALLS_CLOSE, 1)
+                    parsed = parse_dsml_calls(body)
+                    base_idx = len(self.tool_calls)
+                    for k, tc in enumerate(parsed):
+                        tc["index"] = base_idx + k
+                    self.tool_calls.extend(parsed)
+                    for tc in parsed:
+                        deltas.append({"tool_calls": [tc]})
+                    self.dsml_buf = ""
+                    self.state = "CONTENT"
+                    self.buf = tail
+                    continue
+                break
+
+        return deltas
+
+    def flush(self) -> list[dict[str, Any]]:
+        deltas: list[dict[str, Any]] = []
+        if self.state == "THINKING" and self.buf:
+            clean = self.buf.split(EOS_TOKEN_STR, 1)[0]
+            if clean:
+                self.reasoning_chunks.append(clean)
+                deltas.append({"reasoning_content": clean})
+            self.buf = ""
+        elif self.state == "CONTENT" and self.buf:
+            clean = self.buf.split(EOS_TOKEN_STR, 1)[0]
+            st_i, _ = self._find_earliest_stop(clean)
+            if st_i != -1:
+                clean = clean[:st_i]
+            if clean:
+                deltas.append({"content": clean})
+            self.buf = ""
+        elif self.state == "DSML" and self.dsml_buf:
+            parsed = parse_dsml_calls(self.dsml_buf)
+            if parsed:
+                base_idx = len(self.tool_calls)
+                for k, tc in enumerate(parsed):
+                    tc["index"] = base_idx + k
+                self.tool_calls.extend(parsed)
+                for tc in parsed:
+                    deltas.append({"tool_calls": [tc]})
+            self.dsml_buf = ""
+        return deltas
+
+
+class _BackendTokShim:
+    """Thin shim exposing `.backend_tokenizer` for DeepSeek's `encoding.tokenize_prompt` without PyTorch/transformers."""
+
+    def __init__(self, tok: Tokenizer):
+        self.backend_tokenizer = tok
+
+
+class PromptEncoder:
+    """Uses DeepSeek's authoritative `<model>/encoding/encoding.py` directly (ZERO Jinja2 needed!).
+    Provides exact `encode_messages`, `tools_from_openai_format`, `tool_calls_from_openai_format`,
+    `parse_message_from_completion_text`, and `special_spans`-protected `tokenize_prompt`.
+    """
+
+    def __init__(self, model_dir: str, tok: Tokenizer):
+        self.tok = tok
+        self.tok_shim = _BackendTokShim(tok)
+        enc_path = os.path.join(model_dir, "encoding", "encoding.py")
+        if not os.path.exists(enc_path):
+            raise FileNotFoundError(
+                f"Missing authoritative DeepSeek-V4.1 encoder at {enc_path}. "
+                "Please ensure your checkpoint directory includes encoding/encoding.py."
+            )
+        spec = importlib.util.spec_from_file_location("dsv41_official_encoding", enc_path)
+        if not spec or not spec.loader:
+            raise RuntimeError(f"Failed to load {enc_path}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.ds_enc: Any = mod
+        sys.stderr.write(f"[DeepStrixServer] Loaded authoritative DeepSeek-V4.1 encoder: {enc_path}\n")
+
+    def _normalize_openai_messages(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        response_format: Any,
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for raw_m in messages:
+            m = copy.deepcopy(raw_m)
+            if m.get("role") == "developer":
+                m["role"] = "system"
+            if m.get("role") == "assistant" and m.get("tool_calls"):
+                tcs_norm = []
+                for tc in m["tool_calls"]:
+                    fn = tc.get("function") or {}
+                    args_v = fn.get("arguments", {})
+                    if isinstance(args_v, str):
+                        try:
+                            parsed = json.loads(args_v)
+                            args_v = parsed if isinstance(parsed, dict) else {"arguments": parsed}
+                        except Exception:
+                            args_v = {"raw": args_v}
+                    tcs_norm.append(
+                        {
+                            "id": tc.get("id", ""),
+                            "type": "function",
+                            "function": {"name": fn.get("name", ""), "arguments": json.dumps(args_v, ensure_ascii=False)},
+                        }
+                    )
+                # Leave in OpenAI format: official encoding.py's render_message() calls tool_calls_from_openai_format()!
+                m["tool_calls"] = tcs_norm
+            out.append(m)
+
+        if tools:
+            # Leave in OpenAI format: official encoding.py's render_message() calls tools_from_openai_format()!
+            oai_tools: list[dict[str, Any]] = []
+            for t in tools:
+                if isinstance(t, dict) and "function" in t:
+                    oai_tools.append(t)
+                elif isinstance(t, dict) and "name" in t:
+                    oai_tools.append({"type": "function", "function": t})
+                else:
+                    oai_tools.append(t)
+            if out and out[0].get("role") == "system":
+                out[0].setdefault("tools", oai_tools)
+            else:
+                out.insert(0, {"role": "system", "content": "", "tools": oai_tools})
+
+        if response_format is not None:
+            if out and out[0].get("role") == "system":
+                out[0].setdefault("response_format", response_format)
+            else:
+                out.insert(0, {"role": "system", "content": "", "response_format": response_format})
+        return out
+
+    def encode_chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        thinking_mode: str | None = None,
+        enable_thinking: bool | None = None,
+        reasoning_effort: Any = None,
+        drop_thinking: bool = True,
+        response_format: Any = None,
+    ) -> tuple[list[int], bool, str, int]:
+        """Return `(prompt_ids, starts_in_thinking, thinking_mode, effort_budget)`."""
+        t_mode, budget = resolve_thinking_and_effort(thinking_mode, enable_thinking, reasoning_effort)
+        norm = self._normalize_openai_messages(messages, tools, response_format)
+        # Support OpenAI prefix continuation if caller sends a trailing assistant message with prefix=True
+        if norm and norm[-1].get("role") == "assistant" and norm[-1].get("prefix"):
+            norm[-1]["wo_eos"] = True
+        prompt = self.ds_enc.encode_messages(
+            norm,
+            thinking_mode=t_mode,
+            drop_thinking=drop_thinking,
+            reasoning_effort=budget,
+        )
+        ids = self.ds_enc.tokenize_prompt(prompt, self.tok_shim)
+        starts_in_thinking = str(prompt).endswith("<｜Assistant｜><think>")
+        return ids, starts_in_thinking, t_mode, budget
+
+
+def anthropic_to_openai_messages(body: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+    """Convert Anthropic `/v1/messages` request (Claude Code format!) into OpenAI messages + tools."""
+    messages: list[dict[str, Any]] = []
+    sys_val = body.get("system")
+    if isinstance(sys_val, str) and sys_val:
+        messages.append({"role": "system", "content": sys_val})
+    elif isinstance(sys_val, list):
+        parts = [b.get("text", "") for b in sys_val if isinstance(b, dict) and b.get("type") == "text"]
+        if parts:
+            messages.append({"role": "system", "content": "\n\n".join(parts)})
+
+    for m in body.get("messages") or []:
+        role = m.get("role", "user")
+        content = m.get("content")
+        if isinstance(content, str):
+            messages.append({"role": role, "content": content})
+            continue
+        if not isinstance(content, list):
+            messages.append({"role": role, "content": ""})
+            continue
+
+        if role == "assistant":
+            text_parts: list[str] = []
+            think_parts: list[str] = []
+            tool_calls: list[dict[str, Any]] = []
+            for b in content:
+                bt = b.get("type")
+                if bt == "text":
+                    text_parts.append(b.get("text", ""))
+                elif bt == "thinking":
+                    think_parts.append(b.get("thinking", ""))
+                elif bt == "tool_use":
+                    tool_calls.append(
+                        {
+                            "id": b.get("id") or f"toolu_{uuid.uuid4().hex[:16]}",
+                            "type": "function",
+                            "function": {
+                                "name": b.get("name", ""),
+                                "arguments": json.dumps(b.get("input") or {}, ensure_ascii=False),
+                            },
+                        }
+                    )
+            msg_o: dict[str, Any] = {"role": "assistant", "content": "\n".join(text_parts)}
+            if think_parts:
+                msg_o["reasoning_content"] = "\n".join(think_parts)
+            if tool_calls:
+                msg_o["tool_calls"] = tool_calls
+            messages.append(msg_o)
+        else:
+            # user message may contain text blocks AND tool_result blocks
+            user_texts: list[str] = []
+            for b in content:
+                bt = b.get("type")
+                if bt == "tool_result":
+                    tr_c = b.get("content", "")
+                    if isinstance(tr_c, list):
+                        tr_c = "\n".join(x.get("text", "") for x in tr_c if isinstance(x, dict) and x.get("type") == "text")
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": b.get("tool_use_id", ""),
+                            "content": str(tr_c),
+                        }
+                    )
+                elif bt == "text":
+                    user_texts.append(b.get("text", ""))
+            if user_texts:
+                messages.append({"role": "user", "content": "\n\n".join(user_texts)})
+
+    tools: list[dict[str, Any]] | None = None
+    if body.get("tools"):
+        tools = []
+        for t in body["tools"]:
+            tools.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": t.get("name", ""),
+                        "description": t.get("description", ""),
+                        "parameters": t.get("input_schema") or {"type": "object", "properties": {}},
+                    },
+                }
+            )
+    return messages, tools
+
+
+class DeepStrixWorker:
+    """Thread-safe wrapper around persistent `build/dsv41-fullbox --worker`."""
+
+    def __init__(self, cmd: list[str], model_dir: str):
+        self.tok = Tokenizer.from_file(os.path.join(model_dir, "tokenizer.json"))
+        self.encoder = PromptEncoder(model_dir, self.tok)
+        self.eos_id = self.tok.token_to_id(EOS_TOKEN_STR)
+        if self.eos_id is None:
+            self.eos_id = 1
+        self.lock = threading.Lock()
+        sys.stderr.write(f"[DeepStrixServer] Launching persistent worker: {' '.join(cmd)}\n")
+        sys.stderr.flush()
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=sys.stderr,
+            text=True,
+            bufsize=1,
+        )
+        assert self.proc.stdout is not None and self.proc.stdin is not None
+        ready = self.proc.stdout.readline().strip()
+        if ready != "READY":
+            raise RuntimeError(f"DeepStrix worker failed to start (got {ready!r})")
+        sys.stderr.write("[DeepStrixServer] Worker READY (ExpertCache, DSpark slab & PrefixKV hot)!\n")
+        sys.stderr.flush()
+
+    def close(self) -> None:
+        if self.proc.poll() is None:
+            try:
+                assert self.proc.stdin is not None
+                self.proc.stdin.write("QUIT\n")
+                self.proc.stdin.flush()
+                self.proc.wait(timeout=15)
+            except Exception:
+                self.proc.terminate()
+
+    def count_tokens(self, text: str) -> int:
+        if not text:
+            return 0
+        return len(self.tok.encode(text, add_special_tokens=False).ids)
+
+    def encode_raw(self, prompt: str) -> list[int]:
+        return self.tok.encode(prompt, add_special_tokens=False).ids
+
+    def generate_stream(
+        self,
+        prompt_ids: list[int],
+        max_new: int,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        seed: int = 0,
+    ):
+        """Yield `('TOK', (tid, delta))` followed by `('DONE', stats_dict)`."""
+        with self.lock:
+            assert self.proc.stdin is not None and self.proc.stdout is not None
+            csv = ",".join(str(x) for x in prompt_ids)
+            self.proc.stdin.write(
+                f"REQ {max_new} {self.eos_id} {temperature:.6f} {top_p:.6f} {int(top_k)} {int(seed)} {csv}\n"
+            )
+            self.proc.stdin.flush()
+
+            gen_ids: list[int] = []
+            prev_text = ""
+            while True:
+                line = self.proc.stdout.readline()
+                if not line:
+                    raise RuntimeError("DeepStrix worker exited unexpectedly")
+                line = line.strip()
+                if line.startswith("TOK "):
+                    tid = int(line[4:])
+                    gen_ids.append(tid)
+                    cur_text = self.tok.decode(gen_ids, skip_special_tokens=False)
+                    delta = (
+                        cur_text[len(prev_text) :]
+                        if cur_text.startswith(prev_text)
+                        else self.tok.decode([tid], skip_special_tokens=False)
+                    )
+                    prev_text = cur_text
+                    yield ("TOK", (tid, delta))
+                elif line.startswith("DONE "):
+                    parts = line.split()
+                    stats = {
+                        "prompt_tokens": int(parts[1]),
+                        "prefix_hit_tokens": int(parts[2]),
+                        "generated_tokens": int(parts[3]),
+                        "prefill_s": float(parts[4]),
+                        "decode_s": float(parts[5]),
+                        "avg_tokens_per_pass": float(parts[6]),
+                    }
+                    yield ("DONE", stats)
+                    return
+                elif line.startswith("ERR "):
+                    raise RuntimeError(f"Worker error: {line[4:]}")
+
+
+def make_handler(
+    worker: DeepStrixWorker,
+    served_model: str,
+    max_seq: int,
+    default_temp: float,
+    default_top_p: float,
+    default_max_tokens: int | None,
+):
+    class ApiHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            sys.stderr.write(f"[DeepStrixHTTP] {self.address_string()} - {fmt % args}\n")
+
+        def _send_cors(self) -> None:
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key, anthropic-version")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self._send_cors()
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_error(self, code: int, msg: str, err_type: str = "invalid_request_error") -> None:
+            sys.stderr.write(f"[DeepStrixHTTP] ERROR {code} ({err_type}): {msg}\n")
+            sys.stderr.flush()
+            self._send_json(code, {"error": {"message": msg, "type": err_type, "code": code}})
+
+        def _read_json(self) -> dict[str, Any]:
+            n = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(n) if n > 0 else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
+        def do_OPTIONS(self) -> None:
+            self.send_response(204)
+            self._send_cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
+            if path in ("/health", "/v1/health"):
+                self._send_json(
+                    200,
+                    {
+                        "status": "ok",
+                        "engine": "DeepStrix v0.0.1 (libiree.so + XDNA 2 NPU)",
+                        "model": served_model,
+                        "max_model_len": max_seq,
+                        "encoder": "official encoding/encoding.py",
+                        "default_sampling": {"temperature": default_temp, "top_p": default_top_p},
+                        "endpoints": ["/v1/chat/completions", "/v1/messages", "/v1/completions", "/v1/models"],
+                    },
+                )
+                return
+            if path == "/v1/models":
+                self._send_json(
+                    200,
+                    {
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": served_model,
+                                "object": "model",
+                                "created": int(time.time()),
+                                "owned_by": "HawgAuto/DeepStrix",
+                                "max_model_len": max_seq,
+                            }
+                        ],
+                    },
+                )
+                return
+            self._send_error(404, f"Unknown endpoint: {path}", "not_found_error")
+
+        def do_POST(self) -> None:
+            path = self.path.split("?", 1)[0]
+            try:
+                body = self._read_json()
+            except Exception as ex:
+                self._send_error(400, f"Invalid JSON body: {ex}")
+                return
+
+            if path == "/v1/chat/completions":
+                self._handle_chat_completions(body)
+            elif path == "/v1/messages":
+                self._handle_anthropic_messages(body)
+            elif path == "/v1/completions":
+                self._handle_completions(body)
+            else:
+                self._send_error(404, f"Unknown endpoint: {path}", "not_found_error")
+
+        def _parse_stop(self, stop_val: Any) -> list[str]:
+            if stop_val is None:
+                return []
+            if isinstance(stop_val, str):
+                return [stop_val]
+            if isinstance(stop_val, list):
+                return [str(x) for x in stop_val if x]
+            return []
+
+        def _parse_sampling(self, body: dict[str, Any]) -> tuple[float, float, int, int]:
+            temp = default_temp if body.get("temperature") is None else float(body["temperature"])
+            top_p = default_top_p if body.get("top_p") is None else float(body["top_p"])
+            top_k = 0 if body.get("top_k") is None else int(body["top_k"])
+            seed = 0 if body.get("seed") is None else int(body["seed"])
+            return max(0.0, temp), min(1.0, max(1e-6, top_p)), max(0, top_k), max(0, seed)
+
+        def _make_usage(self, stats: dict[str, Any], reasoning_text: str | None = None) -> dict[str, Any]:
+            pt = stats.get("prompt_tokens", 0)
+            ct = stats.get("generated_tokens", 0)
+            pf_s = stats.get("prefill_s", 0.0)
+            dec_s = stats.get("decode_s", 0.0)
+            pf_tps = (pt / pf_s) if pf_s > 0 else 0.0
+            dec_tps = ((ct - 1) / dec_s) if dec_s > 0 and ct > 1 else 0.0
+            r_toks = worker.count_tokens(reasoning_text) if reasoning_text else 0
+            return {
+                "prompt_tokens": pt,
+                "completion_tokens": ct,
+                "total_tokens": pt + ct,
+                "prompt_tokens_details": {"cached_tokens": stats.get("prefix_hit_tokens", 0)},
+                "completion_tokens_details": {"reasoning_tokens": r_toks},
+                "timings": {
+                    "prefill_s": round(pf_s, 4),
+                    "prefill_tok_s": round(pf_tps, 1),
+                    "decode_s": round(dec_s, 4),
+                    "decode_tok_s": round(dec_tps, 2),
+                    "avg_tokens_per_pass": round(stats.get("avg_tokens_per_pass", 1.0), 2),
+                },
+            }
+
+        def _handle_chat_completions(self, body: dict[str, Any]) -> None:
+            messages = body.get("messages")
+            if not isinstance(messages, list) or not messages:
+                self._send_error(400, "`messages` must be a non-empty list")
+                return
+
+            tools = body.get("tools")
+            ct_kwargs = body.get("chat_template_kwargs") or {}
+            thinking_mode = body.get("thinking_mode", ct_kwargs.get("thinking_mode"))
+            enable_thinking = body.get(
+                "enable_thinking",
+                body.get("thinking", ct_kwargs.get("enable_thinking", ct_kwargs.get("thinking"))),
+            )
+            reasoning_effort = body.get("reasoning_effort", ct_kwargs.get("reasoning_effort"))
+            drop_thinking = body.get("drop_thinking", ct_kwargs.get("drop_thinking", True))
+            response_format = body.get("response_format")
+
+            try:
+                prompt_ids, starts_in_thinking, t_mode, budget = worker.encoder.encode_chat(
+                    messages=messages,
+                    tools=tools,
+                    thinking_mode=thinking_mode,
+                    enable_thinking=enable_thinking,
+                    reasoning_effort=reasoning_effort,
+                    drop_thinking=bool(drop_thinking),
+                    response_format=response_format,
+                )
+            except Exception as ex:
+                self._send_error(400, f"Prompt encoding error: {ex}")
+                return
+
+            req_max = body.get("max_completion_tokens") or body.get("max_tokens")
+            max_tokens = resolve_max_tokens(
+                int(req_max) if req_max is not None else None,
+                t_mode,
+                budget,
+                len(prompt_ids),
+                max_seq,
+                default_max_tokens,
+            )
+            temp, top_p, top_k, seed = self._parse_sampling(body)
+            stop_strings = self._parse_stop(body.get("stop"))
+            stream = bool(body.get("stream", False))
+            req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+            created = int(time.time())
+            model_name = body.get("model") or served_model
+
+            if stream:
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+
+                def send_sse(obj: dict[str, Any]) -> None:
+                    self.wfile.write(f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+
+                send_sse(
+                    {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
+                    }
+                )
+                parser = StreamingOutputParser(starts_in_thinking, stop_strings)
+                stats: dict[str, Any] = {}
+                hit_eos = False
+                for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed):
+                    if kind == "TOK":
+                        tid, text_delta = val
+                        if tid == worker.eos_id:
+                            hit_eos = True
+                            continue
+                        for d in parser.feed(text_delta):
+                            send_sse(
+                                {
+                                    "id": req_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_name,
+                                    "choices": [{"index": 0, "delta": d, "finish_reason": None}],
+                                }
+                            )
+                    elif kind == "DONE":
+                        stats = val
+                for d in parser.flush():
+                    send_sse(
+                        {
+                            "id": req_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{"index": 0, "delta": d, "finish_reason": None}],
+                        }
+                    )
+
+                finish_reason = (
+                    "tool_calls" if parser.tool_calls else ("stop" if (hit_eos or parser.stopped_by_user) else "length")
+                )
+                final_chunk: dict[str, Any] = {
+                    "id": req_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                }
+                stream_opts = body.get("stream_options") or {}
+                if stream_opts.get("include_usage", True) and stats:
+                    final_chunk["usage"] = self._make_usage(stats, "".join(parser.reasoning_chunks))
+                send_sse(final_chunk)
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
+            raw_parts: list[str] = []
+            stats = {}
+            hit_eos = False
+            for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed):
+                if kind == "TOK":
+                    tid, delta = val
+                    if tid == worker.eos_id:
+                        hit_eos = True
+                        continue
+                    raw_parts.append(delta)
+                elif kind == "DONE":
+                    stats = val
+
+            raw_text = "".join(raw_parts)
+            stopped_user = False
+            for s in stop_strings:
+                if s in raw_text:
+                    raw_text = raw_text.split(s, 1)[0]
+                    stopped_user = True
+            parsed = parse_assistant_output(raw_text, starts_in_thinking, worker.encoder.ds_enc)
+
+            msg: dict[str, Any] = {"role": "assistant", "content": parsed["content"]}
+            if parsed["reasoning_content"] is not None:
+                msg["reasoning_content"] = parsed["reasoning_content"]
+            if parsed["tool_calls"]:
+                msg["tool_calls"] = parsed["tool_calls"]
+
+            finish_reason = (
+                "tool_calls" if parsed["tool_calls"] else ("stop" if (hit_eos or stopped_user) else "length")
+            )
+            self._send_json(
+                200,
+                {
+                    "id": req_id,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [{"index": 0, "message": msg, "finish_reason": finish_reason}],
+                    "usage": self._make_usage(stats, parsed["reasoning_content"]),
+                },
+            )
+
+        def _handle_anthropic_messages(self, body: dict[str, Any]) -> None:
+            """Anthropic `/v1/messages` API (Claude Code drop-in via ANTHROPIC_BASE_URL!)."""
+            messages, tools = anthropic_to_openai_messages(body)
+            if not messages:
+                self._send_error(400, "`messages` must be a non-empty list")
+                return
+
+            thinking_cfg = body.get("thinking")
+            enable_thinking: bool | None = None
+            if isinstance(thinking_cfg, dict):
+                enable_thinking = thinking_cfg.get("type") != "disabled"
+            elif isinstance(thinking_cfg, bool):
+                enable_thinking = thinking_cfg
+            reasoning_effort = body.get("reasoning_effort")
+
+            try:
+                prompt_ids, starts_in_thinking, t_mode, budget = worker.encoder.encode_chat(
+                    messages=messages,
+                    tools=tools,
+                    enable_thinking=enable_thinking,
+                    reasoning_effort=reasoning_effort,
+                )
+            except Exception as ex:
+                self._send_error(400, f"Prompt encoding error: {ex}")
+                return
+
+            req_max = body.get("max_tokens")
+            max_tokens = resolve_max_tokens(
+                int(req_max) if req_max is not None else None,
+                t_mode,
+                budget,
+                len(prompt_ids),
+                max_seq,
+                default_max_tokens,
+            )
+            temp, top_p, top_k, seed = self._parse_sampling(body)
+            stop_strings = self._parse_stop(body.get("stop_sequences"))
+            stream = bool(body.get("stream", False))
+            msg_id = f"msg_{uuid.uuid4().hex[:24]}"
+            model_name = body.get("model") or served_model
+
+            if stream:
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+
+                def send_ev(event: str, data: dict[str, Any]) -> None:
+                    self.wfile.write(f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+
+                send_ev(
+                    "message_start",
+                    {
+                        "type": "message_start",
+                        "message": {
+                            "id": msg_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [],
+                            "model": model_name,
+                            "stop_reason": None,
+                            "usage": {"input_tokens": len(prompt_ids), "output_tokens": 0},
+                        },
+                    },
+                )
+                parser = StreamingOutputParser(starts_in_thinking, stop_strings)
+                stats: dict[str, Any] = {}
+                hit_eos = False
+                block_idx = -1
+                open_block_type: str | None = None
+
+                def close_block() -> None:
+                    nonlocal open_block_type
+                    if open_block_type is not None:
+                        send_ev("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+                        open_block_type = None
+
+                def emit_delta(d: dict[str, Any]) -> None:
+                    nonlocal block_idx, open_block_type
+                    if "reasoning_content" in d:
+                        if open_block_type != "thinking":
+                            close_block()
+                            block_idx += 1
+                            open_block_type = "thinking"
+                            send_ev(
+                                "content_block_start",
+                                {"type": "content_block_start", "index": block_idx, "content_block": {"type": "thinking", "thinking": ""}},
+                            )
+                        send_ev(
+                            "content_block_delta",
+                            {"type": "content_block_delta", "index": block_idx, "delta": {"type": "thinking_delta", "thinking": d["reasoning_content"]}},
+                        )
+                    elif "content" in d:
+                        if open_block_type != "text":
+                            close_block()
+                            block_idx += 1
+                            open_block_type = "text"
+                            send_ev(
+                                "content_block_start",
+                                {"type": "content_block_start", "index": block_idx, "content_block": {"type": "text", "text": ""}},
+                            )
+                        send_ev(
+                            "content_block_delta",
+                            {"type": "content_block_delta", "index": block_idx, "delta": {"type": "text_delta", "text": d["content"]}},
+                        )
+                    elif "tool_calls" in d:
+                        close_block()
+                        for tc in d["tool_calls"]:
+                            block_idx += 1
+                            fn = tc["function"]
+                            send_ev(
+                                "content_block_start",
+                                {
+                                    "type": "content_block_start",
+                                    "index": block_idx,
+                                    "content_block": {"type": "tool_use", "id": tc["id"], "name": fn["name"], "input": {}},
+                                },
+                            )
+                            send_ev(
+                                "content_block_delta",
+                                {
+                                    "type": "content_block_delta",
+                                    "index": block_idx,
+                                    "delta": {"type": "input_json_delta", "partial_json": fn["arguments"]},
+                                },
+                            )
+                            send_ev("content_block_stop", {"type": "content_block_stop", "index": block_idx})
+
+                for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed):
+                    if kind == "TOK":
+                        tid, text_delta = val
+                        if tid == worker.eos_id:
+                            hit_eos = True
+                            continue
+                        for d in parser.feed(text_delta):
+                            emit_delta(d)
+                    elif kind == "DONE":
+                        stats = val
+                for d in parser.flush():
+                    emit_delta(d)
+                close_block()
+
+                stop_reason = (
+                    "tool_use" if parser.tool_calls else ("end_turn" if (hit_eos or parser.stopped_by_user) else "max_tokens")
+                )
+                send_ev(
+                    "message_delta",
+                    {
+                        "type": "message_delta",
+                        "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                        "usage": {"output_tokens": stats.get("generated_tokens", 0)},
+                    },
+                )
+                send_ev("message_stop", {"type": "message_stop"})
+                return
+
+            raw_parts: list[str] = []
+            stats = {}
+            hit_eos = False
+            for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed):
+                if kind == "TOK":
+                    tid, delta = val
+                    if tid == worker.eos_id:
+                        hit_eos = True
+                        continue
+                    raw_parts.append(delta)
+                elif kind == "DONE":
+                    stats = val
+
+            raw_text = "".join(raw_parts)
+            stopped_user = False
+            for s in stop_strings:
+                if s in raw_text:
+                    raw_text = raw_text.split(s, 1)[0]
+                    stopped_user = True
+            parsed = parse_assistant_output(raw_text, starts_in_thinking, worker.encoder.ds_enc)
+
+            blocks: list[dict[str, Any]] = []
+            if parsed["reasoning_content"]:
+                blocks.append({"type": "thinking", "thinking": parsed["reasoning_content"]})
+            if parsed["content"]:
+                blocks.append({"type": "text", "text": parsed["content"]})
+            for tc in parsed["tool_calls"]:
+                fn = tc["function"]
+                try:
+                    inp = json.loads(fn["arguments"])
+                except Exception:
+                    inp = {"raw": fn["arguments"]}
+                blocks.append({"type": "tool_use", "id": tc["id"], "name": fn["name"], "input": inp})
+
+            stop_reason = "tool_use" if parsed["tool_calls"] else ("end_turn" if (hit_eos or stopped_user) else "max_tokens")
+            self._send_json(
+                200,
+                {
+                    "id": msg_id,
+                    "type": "message",
+                    "role": "assistant",
+                    "content": blocks,
+                    "model": model_name,
+                    "stop_reason": stop_reason,
+                    "stop_sequence": None,
+                    "usage": {
+                        "input_tokens": stats.get("prompt_tokens", len(prompt_ids)),
+                        "cache_read_input_tokens": stats.get("prefix_hit_tokens", 0),
+                        "output_tokens": stats.get("generated_tokens", 0),
+                    },
+                },
+            )
+
+        def _handle_completions(self, body: dict[str, Any]) -> None:
+            prompt = body.get("prompt")
+            if isinstance(prompt, list):
+                prompt = prompt[0] if prompt else ""
+            if not isinstance(prompt, str) or not prompt:
+                self._send_error(400, "`prompt` must be a non-empty string")
+                return
+
+            prompt_ids = worker.encode_raw(prompt)
+            req_max = body.get("max_tokens")
+            max_tokens = resolve_max_tokens(
+                int(req_max) if req_max is not None else 256, "chat", 75, len(prompt_ids), max_seq, default_max_tokens
+            )
+            temp, top_p, top_k, seed = self._parse_sampling(body)
+            stop_strings = self._parse_stop(body.get("stop"))
+            stream = bool(body.get("stream", False))
+            req_id = f"cmpl-{uuid.uuid4().hex[:24]}"
+            created = int(time.time())
+            model_name = body.get("model") or served_model
+
+            if stream:
+                self.send_response(200)
+                self._send_cors()
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+
+                def send_sse(obj: dict[str, Any]) -> None:
+                    self.wfile.write(f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+
+                stats: dict[str, Any] = {}
+                hit_eos = False
+                for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed):
+                    if kind == "TOK":
+                        tid, delta = val
+                        if tid == worker.eos_id:
+                            hit_eos = True
+                            continue
+                        send_sse(
+                            {
+                                "id": req_id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": model_name,
+                                "choices": [{"index": 0, "text": delta, "finish_reason": None}],
+                            }
+                        )
+                    elif kind == "DONE":
+                        stats = val
+                send_sse(
+                    {
+                        "id": req_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [{"index": 0, "text": "", "finish_reason": "stop" if hit_eos else "length"}],
+                        "usage": self._make_usage(stats),
+                    }
+                )
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
+            raw_parts = []
+            stats = {}
+            hit_eos = False
+            for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed):
+                if kind == "TOK":
+                    tid, delta = val
+                    if tid == worker.eos_id:
+                        hit_eos = True
+                        continue
+                    raw_parts.append(delta)
+                elif kind == "DONE":
+                    stats = val
+            text = "".join(raw_parts)
+            stopped = False
+            for s in stop_strings:
+                if s in text:
+                    text = text.split(s, 1)[0]
+                    stopped = True
+            self._send_json(
+                200,
+                {
+                    "id": req_id,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": model_name,
+                    "choices": [{"index": 0, "text": text, "finish_reason": "stop" if (hit_eos or stopped) else "length"}],
+                    "usage": self._make_usage(stats),
+                },
+            )
+
+    return ApiHandler
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        description="DeepStrix OpenAI & Anthropic/Claude-Code Server (DeepSeek-V4.1-Flash-1214, 100% lossless)"
+    )
+    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--served-model-name", default="deepseek-ai/DeepSeek-V4.1-Flash-1214")
+    ap.add_argument("--default-temperature", type=float, default=1.0, help="DeepSeek-V4.1 official default: 1.0")
+    ap.add_argument("--default-top-p", type=float, default=1.0, help="DeepSeek-V4.1 official default: 1.0")
+    ap.add_argument("--default-max-tokens", type=int, default=0, help="0 = deepseek-recipe smart budget (8K/64K/128K)")
+
+    # Engine flags forwarded to `build/dsv41-fullbox --worker`
+    ap.add_argument("--model", default="./DeepSeek-V4.1-Flash-1214")
+    ap.add_argument("--bin", default="./build/dsv41-fullbox")
+    ap.add_argument("--build-dir", default="build")
+    ap.add_argument("--engram-meta", default="./build/engram_meta.bin")
+    ap.add_argument("--packed-dirs", default="")
+    ap.add_argument("--cache-gib", type=float, default=0.0)
+    ap.add_argument("--headroom-gib", type=float, default=10.0)
+    ap.add_argument("--engram-cache-mb", type=int, default=1024)
+    ap.add_argument("--max-seq", type=int, default=1048576, help="Context window (DeepSeek default: 1M)")
+    ap.add_argument("--prefix-cache-mb", type=int, default=512)
+    ap.add_argument("--kv-cache-dir", default="")
+    ap.add_argument("--prefill-chunk", type=int, default=16384)
+    ap.add_argument("--io-qd", type=int, default=64)
+    ap.add_argument("--load-hot-experts", default="")
+    ap.add_argument("--save-hot-experts", default="")
+    ap.add_argument("--npu-leads", type=int, default=2)
+    ap.add_argument("--dspark-max-k", type=int, default=5)
+    ap.add_argument("--no-dspark", action="store_true")
+    ap.add_argument("--no-dspark-slab", action="store_true")
+    ap.add_argument("--no-sam", action="store_true")
+    ap.add_argument("--no-npu", action="store_true")
+    ap.add_argument("--no-npu-router", action="store_true")
+    ap.add_argument("--no-prefetch", action="store_true")
+    ap.add_argument("--no-prefix-cache", action="store_true")
+    args = ap.parse_args()
+
+    cmd = [
+        args.bin,
+        "--worker",
+        "--model", args.model,
+        "--build-dir", args.build_dir,
+        "--engram-meta", args.engram_meta,
+        "--headroom-gib", str(args.headroom_gib),
+        "--engram-cache-mb", str(args.engram_cache_mb),
+        "--max-seq", str(args.max_seq),
+        "--prefix-cache-mb", str(args.prefix_cache_mb),
+        "--prefill-chunk", str(args.prefill_chunk),
+        "--io-qd", str(args.io_qd),
+        "--npu-leads", str(args.npu_leads),
+        "--dspark-max-k", str(args.dspark_max_k),
+    ]
+    if args.cache_gib > 0:
+        cmd += ["--cache-gib", str(args.cache_gib)]
+    if args.packed_dirs:
+        cmd += ["--packed-dirs", args.packed_dirs]
+    if args.kv_cache_dir:
+        cmd += ["--kv-cache-dir", args.kv_cache_dir]
+    if args.load_hot_experts:
+        cmd += ["--load-hot-experts", args.load_hot_experts]
+    if args.save_hot_experts:
+        cmd += ["--save-hot-experts", args.save_hot_experts]
+    if args.no_dspark:
+        cmd.append("--no-dspark")
+    if args.no_dspark_slab:
+        cmd.append("--no-dspark-slab")
+    if args.no_sam:
+        cmd.append("--no-sam")
+    if args.no_npu:
+        cmd.append("--no-npu")
+    if args.no_npu_router:
+        cmd.append("--no-npu-router")
+    if args.no_prefetch:
+        cmd.append("--no-prefetch")
+    if args.no_prefix_cache:
+        cmd.append("--no-prefix-cache")
+
+    worker = DeepStrixWorker(cmd, args.model)
+    handler = make_handler(
+        worker,
+        args.served_model_name,
+        args.max_seq,
+        args.default_temperature,
+        args.default_top_p,
+        args.default_max_tokens if args.default_max_tokens > 0 else None,
+    )
+    server = ThreadingHTTPServer((args.host, args.port), handler)
+
+    def _shutdown(signum: int, _frame: Any) -> None:
+        sys.stderr.write(f"\n[DeepStrixServer] Signal {signum}, shutting down...\n")
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGINT, _shutdown)
+    signal.signal(signal.SIGTERM, _shutdown)
+
+    sys.stderr.write(
+        f"[DeepStrixServer] Listening on http://{args.host}:{args.port} "
+        f"(OpenAI /v1/chat/completions + Anthropic /v1/messages + /v1/completions + /v1/models | "
+        f"defaults: temp={args.default_temperature}, top_p={args.default_top_p}, max_seq={args.max_seq})\n"
+    )
+    sys.stderr.flush()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        worker.close()
+
+
+if __name__ == "__main__":
+    main()
