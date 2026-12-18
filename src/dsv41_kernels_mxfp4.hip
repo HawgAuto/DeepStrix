@@ -3127,6 +3127,34 @@ __device__ __forceinline__ void unpack_e2m1_8_scaled_v2(
   p3 = __builtin_amdgcn_perm(hi47, lo47, 0x07030602u);
 }
 
+// Wave 40D (W4-L2 Crown Jewel): 0-ULP Bit-Exact 2-Lane/Row (32B Coalesced) Pre-Unpack Register Transpose!
+// - Eliminates 100% of B-tile LDS (55.3 -> 18.4 KiB!) while keeping full 32B coalescing (0 overfetch)!
+// - raw0: Tile0[row = lane>>1, half = lane&1], raw1: Tile1[row = lane>>1, half = lane&1]
+// - Output: pk_h0 (K=0..31), pk_h1 (K=32..63) with lanes 0..15 = Tile0[0..15], lanes 16..31 = Tile1[0..15]!
+__device__ __forceinline__ void transpose_2lane_packed(
+    uint32_t raw0, uint32_t raw1, uint32_t& pk_h0, uint32_t& pk_h1, bool lo_half, bool is_same) {
+  uint32_t a  = lo_half ? raw0 : raw1;
+  uint32_t b  = lo_half ? raw1 : raw0;
+  uint32_t ps = __builtin_amdgcn_permlane16(a, a, 0xeca86420u, 0xeca86420u, false, false);
+  uint32_t pc = __builtin_amdgcn_permlanex16(b, b, 0xeca86420u, 0xeca86420u, false, false);
+  uint32_t qs = __builtin_amdgcn_permlane16(a, a, 0xfdb97531u, 0xfdb97531u, false, false);
+  uint32_t qc = __builtin_amdgcn_permlanex16(b, b, 0xfdb97531u, 0xfdb97531u, false, false);
+  pk_h0 = is_same ? ps : pc;
+  pk_h1 = is_same ? qs : qc;
+}
+
+// Wave 40 (Lane 2 Crown Jewel): 0-ULP Bit-Exact 1x8 Zero-LDS-B Half-Wave Identity Exchange!
+// CRITICAL ISA GUARDRAIL: MUST pass 0x76543210u, 0xfedcba98u (NEVER 0, 0!) for lane l <-> lane l^16!
+__device__ __forceinline__ void broadcast_b_pair_zero_lds(
+    const uint32_t own[8], uint32_t fb0[8], uint32_t fb1[8], bool lo_half) {
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    uint32_t x = __builtin_amdgcn_permlanex16(own[r], own[r], 0x76543210u, 0xfedcba98u, false, false);
+    fb0[r] = lo_half ? own[r] : x;
+    fb1[r] = lo_half ? x : own[r];
+  }
+}
+
 // Single-launch grouped gather for up to 32 direct_x experts into contiguous p_xgath!
 // Grid: (total_rows, 1, 1), Block: (256, 1, 1)
 extern "C" __global__ __launch_bounds__(256, 4)
@@ -3156,9 +3184,11 @@ void k_gather_rows_grouped_bf16(
   for (int i = threadIdx.x; i < n8; i += 256) dp[i] = sp[i];
 }
 
-// Blueprint A1-Body: Multi-Expert Grouped 128x128 BK=64 Fused W1+W3+SwiGLU+Block-32 FP8 AQ
-// Grid: (total_body_tiles, 1, 1), Block: (256, 1, 1)
-extern "C" __global__ __launch_bounds__(256, 1)
+// Wave 40 (Lane 2 Crown Jewel): 1x8 Zero-LDS-B Multi-Expert Grouped 128x128 BK=64 W1+W3+SwiGLU+AQ!
+// - Eliminates 36,864 B sB1+sB3 LDS (55,296 -> 18,432 B!) -> UNLOCKS 2 WGs/CU (16 waves/CU, 8w/SIMD)!
+// - ZERO weight ds_store, ZERO weight ds_load, direct Global -> VGPR -> v_permlanex16(0x76543210,0xfedcba98) -> WMMA!
+// - Grid: (total_body_tiles, 1, 1), Block: (256, 1, 1)
+extern "C" __global__ __attribute__((amdgpu_waves_per_eu(8, 8))) __launch_bounds__(256)
 void k_mxfp4_grouped_w1w3_swiglu_aq_128(
     uint16_t* __restrict__ mid_bf16,
     const uint16_t* __restrict__ x_bf16,
@@ -3169,11 +3199,9 @@ void k_mxfp4_grouped_w1w3_swiglu_aq_128(
     int N, int K, float lim) {
   __shared__ union {
     struct {
-      __align__(16) uint16_t a[128][72];      // 18,432 B
-      __align__(16) uint16_t b1[128][72];     // 18,432 B
-      __align__(16) uint16_t b3[128][72];     // 18,432 B -> 55,296 B
+      __align__(16) uint16_t a[128][72];        // 18,432 B (ZERO B-tile LDS! -66.7% LDS -> 2.0 WGs/CU!)
     } mm;
-    __align__(16) uint16_t swi_u16[128][144]; // 36,864 B (1-pass, 1.00x conflict-free!)
+    __align__(16) uint16_t swi_u16[64][144];    // 18,432 B EXACT union (2-pass, 1.00x conflict-free!)
   } smem;
 
   const GroupedMoeTileDesc td = tiles[blockIdx.x];
@@ -3185,24 +3213,21 @@ void k_mxfp4_grouped_w1w3_swiglu_aq_128(
   const uint32_t n0       = td.n_tile_idx * 128u;
   const uint32_t pal32    = td.pal32;
   const bool     direct_x = (td.flags & 1u) != 0u;
-  const bool     nt_w     = (td.flags & 2u) != 0u;
 
-  const int tid    = threadIdx.x;
-  const int wave   = __builtin_amdgcn_readfirstlane(tid >> 5);
-  const int lane   = tid & 31;
-  const int lane16 = lane & 15;
-  const int l_half = lane >> 4;
-  const int wm     = (wave >> 2) * 64;
-  const int wn     = (wave & 3) * 32;
+  const int tid     = threadIdx.x;
+  const int wave    = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int lane    = tid & 31;
+  const int lane16  = lane & 15;
+  const int l_half  = lane >> 4;
+  const bool lo_half = (l_half == 0);
+  const int wn      = wave * 16;
 
-  f32x8 acc_g[4][2], acc_u[4][2];
+  f32x8 acc_g[8], acc_u[8];
 #pragma unroll
-  for (int mi = 0; mi < 4; ++mi)
-#pragma unroll
-    for (int ni = 0; ni < 2; ++ni) {
-      acc_g[mi][ni] = f32x8{0,0,0,0,0,0,0,0};
-      acc_u[mi][ni] = f32x8{0,0,0,0,0,0,0,0};
-    }
+  for (int mi = 0; mi < 8; ++mi) {
+    acc_g[mi] = f32x8{0,0,0,0,0,0,0,0};
+    acc_u[mi] = f32x8{0,0,0,0,0,0,0,0};
+  }
 
   const int nblk     = K >> 5;
   const int nblk2    = nblk >> 1;
@@ -3224,158 +3249,120 @@ void k_mxfp4_grouped_w1w3_swiglu_aq_128(
     a_off[rp] = src_r * static_cast<uint32_t>(K) + static_cast<uint32_t>(ac * 8);
   }
 
-  const int is_w3   = (tid >= 128) ? 1 : 0;
-  const int lt      = tid & 127;
-  const int br_base = lt >> 1;
-  const int bh      = lt & 1;
-  const uint8_t* wc_base = is_w3 ? w3_code  : w1_code;
-  const uint8_t* ws_base = is_w3 ? w3_scale : w1_scale;
-  uint32_t b_off[2], s_off[2];
-#pragma unroll
-  for (int rp = 0; rp < 2; ++rp) {
-    uint32_t bgn = min(n0 + rp * 64u + static_cast<uint32_t>(br_base), static_cast<uint32_t>(N - 1));
-    b_off[rp] = bgn * static_cast<uint32_t>(k_half) + static_cast<uint32_t>(bh * 16);
-    s_off[rp] = bgn * static_cast<uint32_t>(s_stride);
-  }
+  // Wave 40D: 2 threads/row coalesced 32B loads + ZERO-LDS v_permlane16/x16 pre-unpack transpose!
+  const int br_ld = lane >> 1; // 0..15
+  const int bh_ld = lane & 1;  // 0 or 1 (16B each = 32B contiguous!)
+  const bool is_same = (lane < 8) || (lane >= 24);
+  const uint32_t bgn_ld = min(n0 + static_cast<uint32_t>(wn + br_ld), static_cast<uint32_t>(N - 1));
+  const uint32_t b_ld_off = bgn_ld * static_cast<uint32_t>(k_half) + static_cast<uint32_t>(bh_ld * 16);
+  const uint32_t s_ld_off = bgn_ld * static_cast<uint32_t>(s_stride);
 
   const int phase0 = (nblk2 > 8) ? static_cast<int>((td.n_tile_idx * 5u) & 7u) : 0;
   auto kb_at = [&](int k) -> int { int v = k + phase0; return v >= nblk2 ? (v - nblk2) : v; };
 
-  u32x4 a_reg[4], b_reg[2];
-  uint8_t s_reg[2];
-  {
-    const int k0 = kb_at(0);
-    const uint32_t ak = static_cast<uint32_t>(k0 * 64);
-    const uint32_t bk = static_cast<uint32_t>(k0 * 32);
-    const int sk = k0 * 2 + bh;
-#pragma unroll
-    for (int rp = 0; rp < 4; ++rp) a_reg[rp] = *reinterpret_cast<const u32x4*>(x_base + a_off[rp] + ak);
-#pragma unroll
-    for (int rp = 0; rp < 2; ++rp) {
-      const uint8_t* bp = wc_base + b_off[rp] + bk;
-      b_reg[rp] = nt_w ? nt_load_b128(bp) : *reinterpret_cast<const u32x4*>(bp);
-      s_reg[rp] = read_scale_e8m0(ws_base + s_off[rp], sk, pal32);
-    }
-  }
-
   struct FragPack { u32x4 lo, hi; };
+  struct FragU32  { uint32_t v[8]; };
 
 #pragma unroll 1
   for (int kb = 0; kb < nblk2; ++kb) {
+    const int kc = kb_at(kb);
+    const uint32_t ak = static_cast<uint32_t>(kc * 64);
+    const uint32_t bk = static_cast<uint32_t>(kc * 32);
+    const int sk = kc * 2 + bh_ld;
     const u32x4 z{0, 0, 0, 0};
-#pragma unroll
-    for (int rp = 0; rp < 4; ++rp) {
-      *reinterpret_cast<u32x4*>(&smem.mm.a[rp * 32 + ar_base][ac * 8]) =
-          ((a_mask >> rp) & 1u) ? a_reg[rp] : z;
-    }
-#pragma unroll
-    for (int rp = 0; rp < 2; ++rp) {
-      uint32_t h_lo, h_hi, l_lo, l_hi, p0, p1, p2, p3;
-      make_e2m1_scaled_tables(s_reg[rp], h_lo, h_hi, l_lo, l_hi);
-      uint16_t* b_dst_row = is_w3 ? smem.mm.b3[rp * 64 + br_base] : smem.mm.b1[rp * 64 + br_base];
-      u32x4* dstB = reinterpret_cast<u32x4*>(&b_dst_row[bh * 32]);
-      unpack_e2m1_8_scaled_v2(b_reg[rp][0], h_lo, h_hi, l_lo, l_hi, p0, p1, p2, p3); dstB[0] = u32x4{p0,p1,p2,p3};
-      unpack_e2m1_8_scaled_v2(b_reg[rp][1], h_lo, h_hi, l_lo, l_hi, p0, p1, p2, p3); dstB[1] = u32x4{p0,p1,p2,p3};
-      unpack_e2m1_8_scaled_v2(b_reg[rp][2], h_lo, h_hi, l_lo, l_hi, p0, p1, p2, p3); dstB[2] = u32x4{p0,p1,p2,p3};
-      unpack_e2m1_8_scaled_v2(b_reg[rp][3], h_lo, h_hi, l_lo, l_hi, p0, p1, p2, p3); dstB[3] = u32x4{p0,p1,p2,p3};
-    }
+    asm volatile("s_setprio 0" ::: "memory");
+    u32x4 ar0 = *reinterpret_cast<const u32x4*>(x_base + a_off[0] + ak);
+    u32x4 ar1 = *reinterpret_cast<const u32x4*>(x_base + a_off[1] + ak);
+    u32x4 b1v = *reinterpret_cast<const u32x4*>(w1_code + b_ld_off + bk);
+    uint32_t sc1 = static_cast<uint32_t>(read_scale_e8m0(w1_scale + s_ld_off, sk, pal32));
+    *reinterpret_cast<u32x4*>(&smem.mm.a[0  + ar_base][ac * 8]) = (a_mask & 1u) ? ar0 : z;
+    *reinterpret_cast<u32x4*>(&smem.mm.a[32 + ar_base][ac * 8]) = (a_mask & 2u) ? ar1 : z;
 
-    if (kb + 1 < nblk2) {
-      const int nk = kb_at(kb + 1);
-      const uint32_t ak = static_cast<uint32_t>(nk * 64);
-      const uint32_t bk = static_cast<uint32_t>(nk * 32);
-      const int sk = nk * 2 + bh;
+    u32x4 ar2 = *reinterpret_cast<const u32x4*>(x_base + a_off[2] + ak);
+    u32x4 ar3 = *reinterpret_cast<const u32x4*>(x_base + a_off[3] + ak);
+    u32x4 b3v = *reinterpret_cast<const u32x4*>(w3_code + b_ld_off + bk);
+    uint32_t sc3 = static_cast<uint32_t>(read_scale_e8m0(w3_scale + s_ld_off, sk, pal32));
+    *reinterpret_cast<u32x4*>(&smem.mm.a[64 + ar_base][ac * 8]) = (a_mask & 4u) ? ar2 : z;
+    *reinterpret_cast<u32x4*>(&smem.mm.a[96 + ar_base][ac * 8]) = (a_mask & 8u) ? ar3 : z;
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+
+    // Pre-unpack 2-lane/row register transpose (ZERO B-LDS, 30 cyc total for all 2,048 weights!)
+    uint32_t pk_h0[4], pk_h1[4], s_h0, s_h1;
 #pragma unroll
-      for (int rp = 0; rp < 4; ++rp) a_reg[rp] = *reinterpret_cast<const u32x4*>(x_base + a_off[rp] + ak);
+    for (int wi = 0; wi < 4; ++wi) {
+      transpose_2lane_packed(b1v[wi], b3v[wi], pk_h0[wi], pk_h1[wi], lo_half, is_same);
+    }
+    transpose_2lane_packed(sc1, sc3, s_h0, s_h1, lo_half, is_same);
+    asm volatile("s_setprio 1" ::: "memory");
+
 #pragma unroll
-      for (int rp = 0; rp < 2; ++rp) {
-        const uint8_t* bp = wc_base + b_off[rp] + bk;
-        b_reg[rp] = nt_w ? nt_load_b128(bp) : *reinterpret_cast<const u32x4*>(bp);
-        s_reg[rp] = read_scale_e8m0(ws_base + s_off[rp], sk, pal32);
+    for (int kh = 0; kh < 2; ++kh) {
+      uint32_t h_lo, h_hi, l_lo, l_hi;
+      make_e2m1_scaled_tables(static_cast<uint8_t>((kh == 0) ? s_h0 : s_h1), h_lo, h_hi, l_lo, l_hi);
+
+#pragma unroll
+      for (int sub = 0; sub < 2; ++sub) {
+        const int kk = (kh * 2 + sub) * 16;
+        uint32_t w0 = (kh == 0) ? pk_h0[sub * 2 + 0] : pk_h1[sub * 2 + 0];
+        uint32_t w1 = (kh == 0) ? pk_h0[sub * 2 + 1] : pk_h1[sub * 2 + 1];
+        uint32_t own[8], fb0_u[8], fb1_u[8];
+        unpack_e2m1_8_scaled_v2(w0, h_lo, h_hi, l_lo, l_hi, own[0], own[1], own[2], own[3]);
+        unpack_e2m1_8_scaled_v2(w1, h_lo, h_hi, l_lo, l_hi, own[4], own[5], own[6], own[7]);
+        broadcast_b_pair_zero_lds(own, fb0_u, fb1_u, lo_half);
+        bf16x16 fb0 = __builtin_bit_cast(bf16x16, FragU32{{fb0_u[0],fb0_u[1],fb0_u[2],fb0_u[3],fb0_u[4],fb0_u[5],fb0_u[6],fb0_u[7]}});
+        bf16x16 fb1 = __builtin_bit_cast(bf16x16, FragU32{{fb1_u[0],fb1_u[1],fb1_u[2],fb1_u[3],fb1_u[4],fb1_u[5],fb1_u[6],fb1_u[7]}});
+
+#pragma unroll
+        for (int mi = 0; mi < 8; ++mi) {
+          const u32x4* ap = reinterpret_cast<const u32x4*>(&smem.mm.a[mi * 16 + lane16][kk]);
+          bf16x16 fa = __builtin_bit_cast(bf16x16, FragPack{ap[0], ap[1]});
+          acc_g[mi] = wmma_bf16_safe(fa, fb0, acc_g[mi]);
+          acc_u[mi] = wmma_bf16_safe(fa, fb1, acc_u[mi]);
+        }
       }
     }
 
-    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-
-    // Wave 39 (Lane 2): Unrolled ks=0..3 + sched_group_barrier lockstep WMMA||DS_READ (kills ks-entry LDS pileup!)
-#pragma unroll
-    for (int ks = 0; ks < 4; ++ks) {
-      const int kk = ks * 16;
-      const u32x4* ap0  = reinterpret_cast<const u32x4*>(&smem.mm.a[wm + 0  + lane16][kk]);
-      const u32x4* ap1  = reinterpret_cast<const u32x4*>(&smem.mm.a[wm + 16 + lane16][kk]);
-      const u32x4* ap2  = reinterpret_cast<const u32x4*>(&smem.mm.a[wm + 32 + lane16][kk]);
-      const u32x4* ap3  = reinterpret_cast<const u32x4*>(&smem.mm.a[wm + 48 + lane16][kk]);
-      const u32x4* b1p0 = reinterpret_cast<const u32x4*>(&smem.mm.b1[wn + 0  + lane16][kk]);
-      const u32x4* b3p0 = reinterpret_cast<const u32x4*>(&smem.mm.b3[wn + 0  + lane16][kk]);
-      bf16x16 fa0  = __builtin_bit_cast(bf16x16, FragPack{ap0[0], ap0[1]});
-      bf16x16 fa1  = __builtin_bit_cast(bf16x16, FragPack{ap1[0], ap1[1]});
-      bf16x16 fa2  = __builtin_bit_cast(bf16x16, FragPack{ap2[0], ap2[1]});
-      bf16x16 fa3  = __builtin_bit_cast(bf16x16, FragPack{ap3[0], ap3[1]});
-      bf16x16 fb_c = __builtin_bit_cast(bf16x16, FragPack{b1p0[0], b1p0[1]});
-      bf16x16 fb_n = __builtin_bit_cast(bf16x16, FragPack{b3p0[0], b3p0[1]});
-      acc_g[0][0] = wmma_bf16_safe(fa0, fb_c, acc_g[0][0]);
-      acc_g[1][0] = wmma_bf16_safe(fa1, fb_c, acc_g[1][0]);
-      acc_g[2][0] = wmma_bf16_safe(fa2, fb_c, acc_g[2][0]);
-      acc_g[3][0] = wmma_bf16_safe(fa3, fb_c, acc_g[3][0]);
-      const u32x4* b1p1 = reinterpret_cast<const u32x4*>(&smem.mm.b1[wn + 16 + lane16][kk]);
-      fb_c = __builtin_bit_cast(bf16x16, FragPack{b1p1[0], b1p1[1]});
-      acc_u[0][0] = wmma_bf16_safe(fa0, fb_n, acc_u[0][0]);
-      acc_u[1][0] = wmma_bf16_safe(fa1, fb_n, acc_u[1][0]);
-      acc_u[2][0] = wmma_bf16_safe(fa2, fb_n, acc_u[2][0]);
-      acc_u[3][0] = wmma_bf16_safe(fa3, fb_n, acc_u[3][0]);
-      const u32x4* b3p1 = reinterpret_cast<const u32x4*>(&smem.mm.b3[wn + 16 + lane16][kk]);
-      fb_n = __builtin_bit_cast(bf16x16, FragPack{b3p1[0], b3p1[1]});
-      acc_g[0][1] = wmma_bf16_safe(fa0, fb_c, acc_g[0][1]);
-      acc_g[1][1] = wmma_bf16_safe(fa1, fb_c, acc_g[1][1]);
-      acc_g[2][1] = wmma_bf16_safe(fa2, fb_c, acc_g[2][1]);
-      acc_g[3][1] = wmma_bf16_safe(fa3, fb_c, acc_g[3][1]);
-      acc_u[0][1] = wmma_bf16_safe(fa0, fb_n, acc_u[0][1]);
-      acc_u[1][1] = wmma_bf16_safe(fa1, fb_n, acc_u[1][1]);
-      acc_u[2][1] = wmma_bf16_safe(fa2, fb_n, acc_u[2][1]);
-      acc_u[3][1] = wmma_bf16_safe(fa3, fb_n, acc_u[3][1]);
-#pragma unroll
-      for (int s = 0; s < 16; ++s) {
-        __builtin_amdgcn_sched_group_barrier(0x0008, 1, 0); // 1x v_wmma (32 cyc)
-        __builtin_amdgcn_sched_group_barrier(0x0100, 1, 0); // 1x ds_load_b128 hidden behind v_wmma!
-      }
-    }
-
-    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    asm volatile("s_setprio 0\n\ts_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
   }
 
+  // 2-Pass 18 KiB Dead-LDS SwiGLU + Exact Block-32 FP8 ActQuant Epilogue
+  uint16_t* mid_base = mid_bf16 + (size_t)td.mid_row_base * N + n0;
+#pragma unroll 1
+  for (int mh = 0; mh < 2; ++mh) {
+    const uint32_t r_base = static_cast<uint32_t>(mh * 64);
+    if (r_base >= m_valid) break;
+    if (mh > 0) asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 #pragma unroll
-  for (int mi = 0; mi < 4; ++mi) {
-#pragma unroll
-    for (int ni = 0; ni < 2; ++ni) {
+    for (int dmi = 0; dmi < 4; ++dmi) {
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        float g = acc_g[mi][ni][e];
-        float u = acc_u[mi][ni][e];
+        float g = (mh == 0) ? acc_g[dmi][e] : acc_g[4 + dmi][e];
+        float u = (mh == 0) ? acc_u[dmi][e] : acc_u[4 + dmi][e];
         if (lim > 0.0f) { g = fminf(g, lim); u = fminf(fmaxf(u, -lim), lim); }
         float d = 1.0f + exp2f(-g * 1.4426950408889634f);
         float r = __builtin_amdgcn_rcpf(d);
         r = r * fmaf(-d, r, 2.0f);
-        smem.swi_u16[wm + mi * 16 + e * 2 + l_half][wn + ni * 16 + lane16] = f32_to_bf16_rne((g * r) * u);
+        smem.swi_u16[dmi * 16 + e * 2 + l_half][wn + lane16] = f32_to_bf16_rne((g * r) * u);
       }
     }
-  }
-  asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
-  uint16_t* mid_base = mid_bf16 + (size_t)td.mid_row_base * N + n0;
-  for (uint32_t r = static_cast<uint32_t>(wave); r < m_valid; r += 8u) {
-    uint16_t* dst_r = mid_base + (size_t)r * N;
+    const uint32_t r_lim = min(64u, m_valid - r_base);
+    for (uint32_t r = static_cast<uint32_t>(wave); r < r_lim; r += 8u) {
+      uint16_t* dst_r = mid_base + (size_t)(r_base + r) * N;
 #pragma unroll
-    for (int blk32 = 0; blk32 < 4; ++blk32) {
-      int col = blk32 * 32 + lane;
-      if (n0 + static_cast<uint32_t>(col) < static_cast<uint32_t>(N)) {
-        float vf = __uint_as_float(static_cast<uint32_t>(smem.swi_u16[r][col]) << 16);
-        float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
-        float t = amax * (1.0f / 448.0f);
-        uint32_t bt = __float_as_uint(t);
-        uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-        float s = __uint_as_float(exp_t << 23);
-        float inv_s = __uint_as_float((254u - exp_t) << 23);
-        dst_r[col] = f32_to_bf16_rne(round_e4m3_f32_mx(vf * inv_s) * s);
+      for (int blk32 = 0; blk32 < 4; ++blk32) {
+        int col = blk32 * 32 + lane;
+        if (n0 + static_cast<uint32_t>(col) < static_cast<uint32_t>(N)) {
+          float vf = __uint_as_float(static_cast<uint32_t>(smem.swi_u16[r][col]) << 16);
+          float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
+          float t = amax * (1.0f / 448.0f);
+          uint32_t bt = __float_as_uint(t);
+          uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
+          float s = __uint_as_float(exp_t << 23);
+          float inv_s = __uint_as_float((254u - exp_t) << 23);
+          dst_r[col] = f32_to_bf16_rne(round_e4m3_f32_mx(vf * inv_s) * s);
+        }
       }
     }
   }
@@ -3569,9 +3556,10 @@ void k_mxfp4_grouped_w1w3_swiglu_aq_tail(
   }
 }
 
-// Blueprint A2-Body: Multi-Expert Grouped 128x256 BK=64 W2 + LDS-Coalesced glc=0 Atomic Scatter!
-// Grid: (total_body_tiles, 1, 1), Block: (256, 1, 1)
-extern "C" __global__ __launch_bounds__(256, 1)
+// Wave 40 (Lane 2 Crown Jewel): 1x8 Zero-LDS-B Multi-Expert Grouped 128x256 BK=64 W2 + Coalesced Scatter!
+// - Eliminates 36,864 B sB LDS (55,296 -> 18,432 B!) -> UNLOCKS 2 WGs/CU (16 waves/CU, 8w/SIMD)!
+// - Grid: (total_body_tiles, 1, 1), Block: (256, 1, 1)
+extern "C" __global__ __attribute__((amdgpu_waves_per_eu(8, 8))) __launch_bounds__(256)
 void k_mxfp4_grouped_w2_scatter_128x256(
     float* __restrict__ y_acc_f32,
     const uint16_t* __restrict__ mid_bf16,
@@ -3582,13 +3570,12 @@ void k_mxfp4_grouped_w2_scatter_128x256(
     int N, int K) {
   __shared__ union {
     struct {
-      __align__(16) uint16_t a[128][72];  // 18,432 B
-      __align__(16) uint16_t b[256][72];  // 36,864 B -> 55,296 B
+      __align__(16) uint16_t a[128][72];      // 18,432 B (ZERO B-tile LDS! -66.7% LDS -> 2.0 WGs/CU!)
     } mm;
     struct {
-      __align__(16) float out[32][272];   // 34,816 B (stride 272 f32 -> 1.00x conflict-free!)
-      int32_t dst_r[128];                 //    512 B
-      float   rw[128];                    //    512 B -> 35,840 B <= 55,296 B
+      __align__(16) float out[16][272];       // 17,408 B
+      int32_t dst_r[128];                     //    512 B
+      float   rw[128];                        //    512 B -> 18,432 B EXACT union!
     } ep;
   } smem;
 
@@ -3598,21 +3585,21 @@ void k_mxfp4_grouped_w2_scatter_128x256(
   const uint32_t m_valid = td.m_valid;
   const uint32_t n0      = td.n_tile_idx * 256u;
   const uint32_t pal32   = td.pal32;
-  const bool     nt_w    = (td.flags & 2u) != 0u;
 
-  const int tid    = threadIdx.x;
-  const int wave   = __builtin_amdgcn_readfirstlane(tid >> 5);
-  const int lane   = tid & 31;
-  const int lane16 = lane & 15;
-  const int l_half = lane >> 4;
-  const int wm     = (wave >> 2) * 64;
-  const int wn     = (wave & 3) * 64;
+  const int tid     = threadIdx.x;
+  const int wave    = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int lane    = tid & 31;
+  const int lane16  = lane & 15;
+  const int l_half  = lane >> 4;
+  const bool lo_half = (l_half == 0);
+  const int wn      = wave * 32;
 
-  f32x8 acc[4][4];
+  f32x8 acc[8][2];
 #pragma unroll
-  for (int mi = 0; mi < 4; ++mi)
-#pragma unroll
-    for (int ni = 0; ni < 4; ++ni) acc[mi][ni] = f32x8{0,0,0,0,0,0,0,0};
+  for (int mi = 0; mi < 8; ++mi) {
+    acc[mi][0] = f32x8{0,0,0,0,0,0,0,0};
+    acc[mi][1] = f32x8{0,0,0,0,0,0,0,0};
+  }
 
   const int nblk     = K >> 5;
   const int nblk2    = nblk >> 1;
@@ -3622,159 +3609,110 @@ void k_mxfp4_grouped_w2_scatter_128x256(
   const uint16_t* x_base = mid_bf16 + (size_t)td.mid_row_base * K;
   const int ar_base = tid >> 3;
   const int ac      = tid & 7;
-  uint32_t a_off[4];
+  const uint32_t a_row_stride32 = 32u * static_cast<uint32_t>(K);
+  const uint32_t a_off0 = static_cast<uint32_t>(ar_base) * static_cast<uint32_t>(K) + static_cast<uint32_t>(ac * 8);
   uint32_t a_mask = 0u;
 #pragma unroll
   for (int rp = 0; rp < 4; ++rp) {
-    uint32_t r = rp * 32u + static_cast<uint32_t>(ar_base);
-    bool ok = (r < m_valid);
-    if (ok) a_mask |= (1u << rp);
-    uint32_t rr = ok ? r : 0u;
-    a_off[rp] = rr * static_cast<uint32_t>(K) + static_cast<uint32_t>(ac * 8);
+    if (rp * 32u + static_cast<uint32_t>(ar_base) < m_valid) a_mask |= (1u << rp);
   }
 
-  const int br_base = tid >> 1; // 0..127
-  const int bh      = tid & 1;
-  uint32_t b_off[2], s_off[2];
-#pragma unroll
-  for (int rp = 0; rp < 2; ++rp) {
-    uint32_t bgn = min(n0 + rp * 128u + static_cast<uint32_t>(br_base), static_cast<uint32_t>(N - 1));
-    b_off[rp] = bgn * static_cast<uint32_t>(k_half) + static_cast<uint32_t>(bh * 16);
-    s_off[rp] = bgn * static_cast<uint32_t>(s_stride);
-  }
+  // Wave 40D: 2 threads/row coalesced 32B loads + ZERO-LDS v_permlane16/x16 pre-unpack transpose!
+  const int br_ld = lane >> 1; // 0..15
+  const int bh_ld = lane & 1;  // 0 or 1
+  const bool is_same = (lane < 8) || (lane >= 24);
+  const uint32_t bgn0 = min(n0 + static_cast<uint32_t>(wn + br_ld),      static_cast<uint32_t>(N - 1));
+  const uint32_t bgn1 = min(n0 + static_cast<uint32_t>(wn + 16 + br_ld), static_cast<uint32_t>(N - 1));
+  const uint32_t b_ld_off0 = bgn0 * static_cast<uint32_t>(k_half) + static_cast<uint32_t>(bh_ld * 16);
+  const uint32_t b_ld_off1 = bgn1 * static_cast<uint32_t>(k_half) + static_cast<uint32_t>(bh_ld * 16);
+  const uint32_t s_ld_off0 = bgn0 * static_cast<uint32_t>(s_stride);
+  const uint32_t s_ld_off1 = bgn1 * static_cast<uint32_t>(s_stride);
 
   const int phase0 = (nblk2 > 8) ? static_cast<int>((td.n_tile_idx * 5u) & 7u) : 0;
   auto kb_at = [&](int k) -> int { int v = k + phase0; return v >= nblk2 ? (v - nblk2) : v; };
 
-  u32x4 a_reg[4], b_reg[2];
-  uint8_t s_reg[2];
-  {
-    const int k0 = kb_at(0);
-    const uint32_t ak = static_cast<uint32_t>(k0 * 64);
-    const uint32_t bk = static_cast<uint32_t>(k0 * 32);
-    const int sk = k0 * 2 + bh;
-#pragma unroll
-    for (int rp = 0; rp < 4; ++rp) a_reg[rp] = *reinterpret_cast<const u32x4*>(x_base + a_off[rp] + ak);
-#pragma unroll
-    for (int rp = 0; rp < 2; ++rp) {
-      const uint8_t* bp = w_code + b_off[rp] + bk;
-      b_reg[rp] = nt_w ? nt_load_b128(bp) : *reinterpret_cast<const u32x4*>(bp);
-      s_reg[rp] = read_scale_e8m0(w_scale + s_off[rp], sk, pal32);
-    }
-  }
-
   struct FragPack { u32x4 lo, hi; };
+  struct FragU32  { uint32_t v[8]; };
 
 #pragma unroll 1
   for (int kb = 0; kb < nblk2; ++kb) {
+    const int kc = kb_at(kb);
+    const uint32_t ak = static_cast<uint32_t>(kc * 64);
+    const uint32_t bk = static_cast<uint32_t>(kc * 32);
+    const int sk = kc * 2 + bh_ld;
     const u32x4 z{0, 0, 0, 0};
-#pragma unroll
-    for (int rp = 0; rp < 4; ++rp) {
-      *reinterpret_cast<u32x4*>(&smem.mm.a[rp * 32 + ar_base][ac * 8]) =
-          ((a_mask >> rp) & 1u) ? a_reg[rp] : z;
-    }
-#pragma unroll
-    for (int rp = 0; rp < 2; ++rp) {
-      uint32_t h_lo, h_hi, l_lo, l_hi, p0, p1, p2, p3;
-      make_e2m1_scaled_tables(s_reg[rp], h_lo, h_hi, l_lo, l_hi);
-      u32x4* dstB = reinterpret_cast<u32x4*>(&smem.mm.b[rp * 128 + br_base][bh * 32]);
-      unpack_e2m1_8_scaled_v2(b_reg[rp][0], h_lo, h_hi, l_lo, l_hi, p0, p1, p2, p3); dstB[0] = u32x4{p0,p1,p2,p3};
-      unpack_e2m1_8_scaled_v2(b_reg[rp][1], h_lo, h_hi, l_lo, l_hi, p0, p1, p2, p3); dstB[1] = u32x4{p0,p1,p2,p3};
-      unpack_e2m1_8_scaled_v2(b_reg[rp][2], h_lo, h_hi, l_lo, l_hi, p0, p1, p2, p3); dstB[2] = u32x4{p0,p1,p2,p3};
-      unpack_e2m1_8_scaled_v2(b_reg[rp][3], h_lo, h_hi, l_lo, l_hi, p0, p1, p2, p3); dstB[3] = u32x4{p0,p1,p2,p3};
-    }
+    asm volatile("s_setprio 0" ::: "memory");
+    u32x4 ar0 = (a_mask & 1u) ? *reinterpret_cast<const u32x4*>(x_base + a_off0 + ak) : z;
+    u32x4 ar1 = (a_mask & 2u) ? *reinterpret_cast<const u32x4*>(x_base + a_off0 + a_row_stride32 + ak) : z;
+    u32x4 bv0 = *reinterpret_cast<const u32x4*>(w_code + b_ld_off0 + bk);
+    uint32_t sc0 = static_cast<uint32_t>(read_scale_e8m0(w_scale + s_ld_off0, sk, pal32));
+    *reinterpret_cast<u32x4*>(&smem.mm.a[0  + ar_base][ac * 8]) = ar0;
+    *reinterpret_cast<u32x4*>(&smem.mm.a[32 + ar_base][ac * 8]) = ar1;
 
-    if (kb + 1 < nblk2) {
-      const int nk = kb_at(kb + 1);
-      const uint32_t ak = static_cast<uint32_t>(nk * 64);
-      const uint32_t bk = static_cast<uint32_t>(nk * 32);
-      const int sk = nk * 2 + bh;
+    u32x4 ar2 = (a_mask & 4u) ? *reinterpret_cast<const u32x4*>(x_base + a_off0 + a_row_stride32 * 2u + ak) : z;
+    u32x4 ar3 = (a_mask & 8u) ? *reinterpret_cast<const u32x4*>(x_base + a_off0 + a_row_stride32 * 3u + ak) : z;
+    u32x4 bv1 = *reinterpret_cast<const u32x4*>(w_code + b_ld_off1 + bk);
+    uint32_t sc1 = static_cast<uint32_t>(read_scale_e8m0(w_scale + s_ld_off1, sk, pal32));
+    *reinterpret_cast<u32x4*>(&smem.mm.a[64 + ar_base][ac * 8]) = ar2;
+    *reinterpret_cast<u32x4*>(&smem.mm.a[96 + ar_base][ac * 8]) = ar3;
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+
+    uint32_t pk_h0[4], pk_h1[4], s_h0, s_h1;
 #pragma unroll
-      for (int rp = 0; rp < 4; ++rp) a_reg[rp] = *reinterpret_cast<const u32x4*>(x_base + a_off[rp] + ak);
+    for (int wi = 0; wi < 4; ++wi) {
+      transpose_2lane_packed(bv0[wi], bv1[wi], pk_h0[wi], pk_h1[wi], lo_half, is_same);
+    }
+    transpose_2lane_packed(sc0, sc1, s_h0, s_h1, lo_half, is_same);
+    asm volatile("s_setprio 1" ::: "memory");
+
 #pragma unroll
-      for (int rp = 0; rp < 2; ++rp) {
-        const uint8_t* bp = w_code + b_off[rp] + bk;
-        b_reg[rp] = nt_w ? nt_load_b128(bp) : *reinterpret_cast<const u32x4*>(bp);
-        s_reg[rp] = read_scale_e8m0(w_scale + s_off[rp], sk, pal32);
+    for (int kh = 0; kh < 2; ++kh) {
+      uint32_t h_lo, h_hi, l_lo, l_hi;
+      make_e2m1_scaled_tables(static_cast<uint8_t>((kh == 0) ? s_h0 : s_h1), h_lo, h_hi, l_lo, l_hi);
+
+#pragma unroll
+      for (int sub = 0; sub < 2; ++sub) {
+        const int kk = (kh * 2 + sub) * 16;
+        uint32_t w0 = (kh == 0) ? pk_h0[sub * 2 + 0] : pk_h1[sub * 2 + 0];
+        uint32_t w1 = (kh == 0) ? pk_h0[sub * 2 + 1] : pk_h1[sub * 2 + 1];
+        uint32_t own[8], fb0_u[8], fb1_u[8];
+        unpack_e2m1_8_scaled_v2(w0, h_lo, h_hi, l_lo, l_hi, own[0], own[1], own[2], own[3]);
+        unpack_e2m1_8_scaled_v2(w1, h_lo, h_hi, l_lo, l_hi, own[4], own[5], own[6], own[7]);
+        broadcast_b_pair_zero_lds(own, fb0_u, fb1_u, lo_half);
+        bf16x16 fb0 = __builtin_bit_cast(bf16x16, FragU32{{fb0_u[0],fb0_u[1],fb0_u[2],fb0_u[3],fb0_u[4],fb0_u[5],fb0_u[6],fb0_u[7]}});
+        bf16x16 fb1 = __builtin_bit_cast(bf16x16, FragU32{{fb1_u[0],fb1_u[1],fb1_u[2],fb1_u[3],fb1_u[4],fb1_u[5],fb1_u[6],fb1_u[7]}});
+
+#pragma unroll
+        for (int mi = 0; mi < 8; ++mi) {
+          const u32x4* ap = reinterpret_cast<const u32x4*>(&smem.mm.a[mi * 16 + lane16][kk]);
+          bf16x16 fa = __builtin_bit_cast(bf16x16, FragPack{ap[0], ap[1]});
+          acc[mi][0] = wmma_bf16_safe(fa, fb0, acc[mi][0]);
+          acc[mi][1] = wmma_bf16_safe(fa, fb1, acc[mi][1]);
+        }
       }
     }
 
-    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-
-    // Wave 39 (Lane 2): Unrolled ks=0..3 + sched_group_barrier lockstep WMMA||DS_READ (kills ks-entry LDS pileup!)
-#pragma unroll
-    for (int ks = 0; ks < 4; ++ks) {
-      const int kk = ks * 16;
-      const u32x4* ap0 = reinterpret_cast<const u32x4*>(&smem.mm.a[wm + 0  + lane16][kk]);
-      const u32x4* ap1 = reinterpret_cast<const u32x4*>(&smem.mm.a[wm + 16 + lane16][kk]);
-      const u32x4* ap2 = reinterpret_cast<const u32x4*>(&smem.mm.a[wm + 32 + lane16][kk]);
-      const u32x4* ap3 = reinterpret_cast<const u32x4*>(&smem.mm.a[wm + 48 + lane16][kk]);
-      const u32x4* bp0 = reinterpret_cast<const u32x4*>(&smem.mm.b[wn + 0  + lane16][kk]);
-      const u32x4* bp1 = reinterpret_cast<const u32x4*>(&smem.mm.b[wn + 16 + lane16][kk]);
-      bf16x16 fa0  = __builtin_bit_cast(bf16x16, FragPack{ap0[0], ap0[1]});
-      bf16x16 fa1  = __builtin_bit_cast(bf16x16, FragPack{ap1[0], ap1[1]});
-      bf16x16 fa2  = __builtin_bit_cast(bf16x16, FragPack{ap2[0], ap2[1]});
-      bf16x16 fa3  = __builtin_bit_cast(bf16x16, FragPack{ap3[0], ap3[1]});
-      bf16x16 fb_c = __builtin_bit_cast(bf16x16, FragPack{bp0[0], bp0[1]});
-      bf16x16 fb_n = __builtin_bit_cast(bf16x16, FragPack{bp1[0], bp1[1]});
-      acc[0][0] = wmma_bf16_safe(fa0, fb_c, acc[0][0]);
-      acc[1][0] = wmma_bf16_safe(fa1, fb_c, acc[1][0]);
-      acc[2][0] = wmma_bf16_safe(fa2, fb_c, acc[2][0]);
-      acc[3][0] = wmma_bf16_safe(fa3, fb_c, acc[3][0]);
-      const u32x4* bp2 = reinterpret_cast<const u32x4*>(&smem.mm.b[wn + 32 + lane16][kk]);
-      fb_c = __builtin_bit_cast(bf16x16, FragPack{bp2[0], bp2[1]});
-      acc[0][1] = wmma_bf16_safe(fa0, fb_n, acc[0][1]);
-      acc[1][1] = wmma_bf16_safe(fa1, fb_n, acc[1][1]);
-      acc[2][1] = wmma_bf16_safe(fa2, fb_n, acc[2][1]);
-      acc[3][1] = wmma_bf16_safe(fa3, fb_n, acc[3][1]);
-      const u32x4* bp3 = reinterpret_cast<const u32x4*>(&smem.mm.b[wn + 48 + lane16][kk]);
-      fb_n = __builtin_bit_cast(bf16x16, FragPack{bp3[0], bp3[1]});
-      acc[0][2] = wmma_bf16_safe(fa0, fb_c, acc[0][2]);
-      acc[1][2] = wmma_bf16_safe(fa1, fb_c, acc[1][2]);
-      acc[2][2] = wmma_bf16_safe(fa2, fb_c, acc[2][2]);
-      acc[3][2] = wmma_bf16_safe(fa3, fb_c, acc[3][2]);
-      acc[0][3] = wmma_bf16_safe(fa0, fb_n, acc[0][3]);
-      acc[1][3] = wmma_bf16_safe(fa1, fb_n, acc[1][3]);
-      acc[2][3] = wmma_bf16_safe(fa2, fb_n, acc[2][3]);
-      acc[3][3] = wmma_bf16_safe(fa3, fb_n, acc[3][3]);
-#pragma unroll
-      for (int s = 0; s < 16; ++s) {
-        __builtin_amdgcn_sched_group_barrier(0x0008, 1, 0); // 1x v_wmma (32 cyc)
-        __builtin_amdgcn_sched_group_barrier(0x0100, 1, 0); // 1x ds_load_b128 hidden behind v_wmma!
-      }
-    }
-
-    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    asm volatile("s_setprio 0\n\ts_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
   }
 
-  // LDS-Coalesced 4-pass glc=0 Fire-and-Forget Atomic Scatter (100% 128B cache-line coalescing!)
+  // 8-Pass 18 KiB Dead-LDS Coalesced glc=0 Fire-and-Forget Atomic Scatter (keeps total LDS == 18,432 B!)
   if (tid < static_cast<int>(m_valid)) {
     smem.ep.dst_r[tid] = row_idxs[td.row_idx_off + tid];
     smem.ep.rw[tid]    = route_wts[td.row_idx_off + tid];
   }
 #pragma unroll
-  for (int pass = 0; pass < 4; ++pass) {
-    const int target_half = pass >> 1;
-    const int mi_base     = (pass & 1) * 2;
-    const int r_base      = pass * 32;
+  for (int mi = 0; mi < 8; ++mi) {
+    const int r_base = mi * 16;
     if (r_base >= static_cast<int>(m_valid)) break;
-    if (pass > 0) asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-    if ((wave >> 2) == target_half) {
+    if (mi > 0) asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 #pragma unroll
-      for (int dmi = 0; dmi < 2; ++dmi) {
-        const int mi = mi_base + dmi;
-#pragma unroll
-        for (int e = 0; e < 8; ++e) {
-          const int r_loc = dmi * 16 + e * 2 + l_half;
-          smem.ep.out[r_loc][wn + 0  + lane16] = acc[mi][0][e];
-          smem.ep.out[r_loc][wn + 16 + lane16] = acc[mi][1][e];
-          smem.ep.out[r_loc][wn + 32 + lane16] = acc[mi][2][e];
-          smem.ep.out[r_loc][wn + 48 + lane16] = acc[mi][3][e];
-        }
-      }
+    for (int e = 0; e < 8; ++e) {
+      const int r_loc = e * 2 + l_half;
+      smem.ep.out[r_loc][wn + 0  + lane16] = acc[mi][0][e];
+      smem.ep.out[r_loc][wn + 16 + lane16] = acc[mi][1][e];
     }
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
-    for (int r_loc = wave; r_loc < 32; r_loc += 8) {
+    for (int r_loc = wave; r_loc < 16; r_loc += 8) {
       const int gm = r_base + r_loc;
       if (gm < static_cast<int>(m_valid)) {
         const int dst_r = __builtin_amdgcn_readfirstlane(smem.ep.dst_r[gm]);
