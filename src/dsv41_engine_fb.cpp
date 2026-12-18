@@ -5368,6 +5368,8 @@ GenerateStatsFB Dsv41EngineFB::generate(
   prev_tok2_ = prev_tok1_;
   prev_tok1_ = cur_tok;
   sam_.append(cur_tok);
+  dsml_fsm_.reset();
+  dsml_fsm_.observe(cur_tok);
   st.generated_tokens = 1;
   if (cur_tok == eos_id || max_new_tokens <= 1) {
     st.cache = cache_.stats();
@@ -5409,7 +5411,17 @@ GenerateStatsFB Dsv41EngineFB::generate(
     std::vector<float> step_confs;
     int sam_mlen = 0;
     std::vector<int32_t> sam_drafts;
-    if (opts_.enable_deep_sam && rem > 0) {
+
+    // Wave 45B-3 (Brief #5 §0.4): Zero-Overhead |DSML| TagDispatch Speculative FSM (0.00 ms draft, TVD = 0.0!)
+    if (opts_.enable_deep_sam && rem > 0 && dsml_fsm_.is_active()) {
+      auto fsm_drafts = dsml_fsm_.propose(rem);
+      if (!fsm_drafts.empty()) {
+        for (int32_t ft : fsm_drafts) verify_in.push_back(ft);
+        used_sam = true;
+      }
+    }
+
+    if (!used_sam && opts_.enable_deep_sam && rem > 0) {
       sam_drafts = sam_.propose(rem, &sam_mlen);
       // Wave 35B + 38 (P0-6 Deep-SAM-1M): Confident Deep-SAM (match_len >= 4) skips DSpark (0 ms draft!)
       // Deep-SAM-1M covers all 1,048,576 tokens: match_len >= 6 proposes up to rem=7 tokens (T=8)!
@@ -5559,6 +5571,7 @@ GenerateStatsFB Dsv41EngineFB::generate(
       prev_tok2_ = prev_tok1_;
       prev_tok1_ = tok;
       sam_.append(tok);
+      dsml_fsm_.observe(tok);
       st.generated_tokens++;
       if (on_token) on_token(tok);
       if (tok == eos_id) { hit_eos = true; break; }

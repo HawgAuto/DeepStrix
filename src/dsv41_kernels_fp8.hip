@@ -1438,16 +1438,18 @@ void k_fp8_wmma_gemm(
   const int nblk = K >> 5;
   const int nblk2 = nblk >> 1;
 
-  // Wave 39 (Lane 2): base + uint32_t offset (cuts 12x 64-bit VGPR pointers -> <=216 VGPRs = 6 W/SIMD!)
+  // Wave 39 + Wave 45B-4: x_tile = x_bf16 + m0*x_stride in 2 SGPRs -> 0 extra VGPRs & 0 uint32_t overflow at 1M!
+  const uint16_t* x_tile = x_bf16 + (size_t)m0 * x_stride;
+  const int m_rem_max = max(0, (M - 1) - m0);
   const int ar_base = tid >> 3;
   const int ac = tid & 7;
   uint32_t a_off[4];
   uint32_t a_mask = 0u;
 #pragma unroll
   for (int rp = 0; rp < 4; ++rp) {
-    int gm = m0 + rp * 32 + ar_base;
-    if (gm < M) a_mask |= (1u << rp);
-    a_off[rp] = static_cast<uint32_t>(min(gm, M - 1)) * static_cast<uint32_t>(x_stride) + static_cast<uint32_t>(ac * 8);
+    int lm = rp * 32 + ar_base;
+    if (m0 + lm < M) a_mask |= (1u << rp);
+    a_off[rp] = static_cast<uint32_t>(min(lm, m_rem_max)) * static_cast<uint32_t>(x_stride) + static_cast<uint32_t>(ac * 8);
   }
 
   const int br_base = tid >> 2;
@@ -1483,7 +1485,7 @@ void k_fp8_wmma_gemm(
     const uint32_t s_koff = static_cast<uint32_t>(k0 * 2);
 #pragma unroll
     for (int rp = 0; rp < 4; ++rp) {
-      a_reg[rp] = *reinterpret_cast<const u32x4*>(x_bf16 + static_cast<size_t>(a_off[rp]) + k_off);
+      a_reg[rp] = *reinterpret_cast<const u32x4*>(x_tile + static_cast<size_t>(a_off[rp]) + k_off);
       b_reg[rp] = *reinterpret_cast<const u32x4*>(w_code + static_cast<size_t>(b_off[rp]) + k_off);
       s_reg[rp] = w_scale[static_cast<size_t>(s_off[rp]) + s_koff];
     }
@@ -1513,7 +1515,7 @@ void k_fp8_wmma_gemm(
       const uint32_t s_koff = static_cast<uint32_t>(nk * 2);
 #pragma unroll
       for (int rp = 0; rp < 4; ++rp) {
-        a_reg[rp] = *reinterpret_cast<const u32x4*>(x_bf16 + static_cast<size_t>(a_off[rp]) + k_off);
+        a_reg[rp] = *reinterpret_cast<const u32x4*>(x_tile + static_cast<size_t>(a_off[rp]) + k_off);
         b_reg[rp] = *reinterpret_cast<const u32x4*>(w_code + static_cast<size_t>(b_off[rp]) + k_off);
         s_reg[rp] = w_scale[static_cast<size_t>(s_off[rp]) + s_koff];
       }
@@ -2045,16 +2047,18 @@ void k_fp8_grouped_wo_a_wmma(
   const int m0 = by * 128;
   const int n0 = bx * 256;
 
-  // Wave 39 (Lane 2): base + uint32_t offset (cuts 12x 64-bit VGPR pointers -> <=216 VGPRs = 6 W/SIMD!)
+  // Wave 39 + Wave 45B-4: x_g_tile = x_g + m0*x_stride in 2 SGPRs -> 0 extra VGPRs & 0 uint32_t overflow at 1M!
+  const uint16_t* x_g_tile = x_g + (size_t)m0 * x_stride;
+  const int m_rem_max = max(0, (M - 1) - m0);
   const int ar_base = tid >> 3;
   const int ac = tid & 7;
   uint32_t a_off[4];
   uint32_t a_mask = 0u;
 #pragma unroll
   for (int rp = 0; rp < 4; ++rp) {
-    int gm = m0 + rp * 32 + ar_base;
-    if (gm < M) a_mask |= (1u << rp);
-    a_off[rp] = static_cast<uint32_t>(min(gm, M - 1)) * static_cast<uint32_t>(x_stride) + static_cast<uint32_t>(ac * 8);
+    int lm = rp * 32 + ar_base;
+    if (m0 + lm < M) a_mask |= (1u << rp);
+    a_off[rp] = static_cast<uint32_t>(min(lm, m_rem_max)) * static_cast<uint32_t>(x_stride) + static_cast<uint32_t>(ac * 8);
   }
 
   const int br_base = tid >> 2;
@@ -2090,7 +2094,7 @@ void k_fp8_grouped_wo_a_wmma(
     const uint32_t s_koff = static_cast<uint32_t>(k0 * 2);
 #pragma unroll
     for (int rp = 0; rp < 4; ++rp) {
-      a_reg[rp] = *reinterpret_cast<const u32x4*>(x_g + static_cast<size_t>(a_off[rp]) + k_off);
+      a_reg[rp] = *reinterpret_cast<const u32x4*>(x_g_tile + static_cast<size_t>(a_off[rp]) + k_off);
       b_reg[rp] = *reinterpret_cast<const u32x4*>(wc_g + static_cast<size_t>(b_off[rp]) + k_off);
       s_reg[rp] = ws_g[static_cast<size_t>(s_off[rp]) + s_koff];
     }
@@ -2120,7 +2124,7 @@ void k_fp8_grouped_wo_a_wmma(
       const uint32_t s_koff = static_cast<uint32_t>(nk * 2);
 #pragma unroll
       for (int rp = 0; rp < 4; ++rp) {
-        a_reg[rp] = *reinterpret_cast<const u32x4*>(x_g + static_cast<size_t>(a_off[rp]) + k_off);
+        a_reg[rp] = *reinterpret_cast<const u32x4*>(x_g_tile + static_cast<size_t>(a_off[rp]) + k_off);
         b_reg[rp] = *reinterpret_cast<const u32x4*>(wc_g + static_cast<size_t>(b_off[rp]) + k_off);
         s_reg[rp] = ws_g[static_cast<size_t>(s_off[rp]) + s_koff];
       }
@@ -2890,16 +2894,18 @@ void k_fp8_wmma_w1w3_swiglu_aq_128(
   const int nblk = K >> 5;
   const int nblk2 = nblk >> 1;
 
-  // Wave 39 (Lane 2): base + uint32_t offset (cuts 12x 64-bit VGPR pointers -> <=216 VGPRs = 6 W/SIMD!)
+  // Wave 39 + Wave 45B-4: x_tile = x_bf16 + m0*K in 2 SGPRs -> 0 extra VGPRs & 0 uint32_t overflow at 1M!
+  const uint16_t* x_tile = x_bf16 + (size_t)m0 * K;
+  const int m_rem_max = max(0, (M - 1) - m0);
   const int ar_base = tid >> 3;
   const int ac = tid & 7;
   uint32_t a_off[4];
   uint32_t a_mask = 0u;
 #pragma unroll
   for (int rp = 0; rp < 4; ++rp) {
-    int gm = m0 + rp * 32 + ar_base;
-    if (gm < M) a_mask |= (1u << rp);
-    a_off[rp] = static_cast<uint32_t>(min(gm, M - 1)) * static_cast<uint32_t>(K) + static_cast<uint32_t>(ac * 8);
+    int lm = rp * 32 + ar_base;
+    if (m0 + lm < M) a_mask |= (1u << rp);
+    a_off[rp] = static_cast<uint32_t>(min(lm, m_rem_max)) * static_cast<uint32_t>(K) + static_cast<uint32_t>(ac * 8);
   }
 
   const int is_w3 = (tid >= 128) ? 1 : 0;
@@ -2932,7 +2938,7 @@ void k_fp8_wmma_w1w3_swiglu_aq_128(
     const uint32_t s_koff = static_cast<uint32_t>(k0 * 2);
 #pragma unroll
     for (int rp = 0; rp < 4; ++rp) {
-      a_reg[rp] = *reinterpret_cast<const u32x4*>(x_bf16 + static_cast<size_t>(a_off[rp]) + k_off);
+      a_reg[rp] = *reinterpret_cast<const u32x4*>(x_tile + static_cast<size_t>(a_off[rp]) + k_off);
       b_reg[rp] = *reinterpret_cast<const u32x4*>(wc_base + static_cast<size_t>(b_off[rp]) + k_off);
       s_reg[rp] = ws_base[static_cast<size_t>(s_off[rp]) + s_koff];
     }
@@ -2965,7 +2971,7 @@ void k_fp8_wmma_w1w3_swiglu_aq_128(
       const uint32_t s_koff = static_cast<uint32_t>(nk * 2);
 #pragma unroll
       for (int rp = 0; rp < 4; ++rp) {
-        a_reg[rp] = *reinterpret_cast<const u32x4*>(x_bf16 + static_cast<size_t>(a_off[rp]) + k_off);
+        a_reg[rp] = *reinterpret_cast<const u32x4*>(x_tile + static_cast<size_t>(a_off[rp]) + k_off);
         b_reg[rp] = *reinterpret_cast<const u32x4*>(wc_base + static_cast<size_t>(b_off[rp]) + k_off);
         s_reg[rp] = ws_base[static_cast<size_t>(s_off[rp]) + s_koff];
       }

@@ -725,6 +725,37 @@ class DeepStrixWorker:
     def encode_raw(self, prompt: str) -> list[int]:
         return self.tok.encode(prompt, add_special_tokens=False).ids
 
+    def _compile_dsml_tools_wire(self, tools: list[dict[str, Any]] | None) -> str:
+        """Compile OpenAI/Anthropic tool schemas into compact C++ DsmlTagDispatchFSM token trie wire string."""
+        if not tools:
+            return ""
+        segs: list[str] = []
+        for t in tools:
+            fn = t.get("function") if isinstance(t, dict) and isinstance(t.get("function"), dict) else t
+            if not isinstance(fn, dict):
+                continue
+            name = str(fn.get("name") or "").strip()
+            if not name:
+                continue
+            name_ids = self.tok.encode(name, add_special_tokens=False).ids
+            if not name_ids:
+                continue
+            schema = fn.get("parameters") or fn.get("input_schema") or {}
+            props = schema.get("properties") if isinstance(schema, dict) else {}
+            req_set = set(schema.get("required") or []) if isinstance(schema, dict) else set()
+            psegs: list[str] = []
+            if isinstance(props, dict):
+                for pname, pinfo in props.items():
+                    pids = self.tok.encode(str(pname), add_special_tokens=False).ids
+                    if not pids:
+                        continue
+                    ptype = pinfo.get("type", "string") if isinstance(pinfo, dict) else "string"
+                    is_str = 1 if ptype == "string" else 0
+                    is_req = 1 if pname in req_set else 0
+                    psegs.append(f"{is_str}:{is_req}:{','.join(str(x) for x in pids)}")
+            segs.append(f"{','.join(str(x) for x in name_ids)}|{'/'.join(psegs)}")
+        return ";".join(segs)
+
     def generate_stream(
         self,
         prompt_ids: list[int],
@@ -733,10 +764,19 @@ class DeepStrixWorker:
         top_p: float = 1.0,
         top_k: int = 0,
         seed: int = 0,
+        tools: list[dict[str, Any]] | None = None,
     ):
         """Yield `('TOK', (tid, delta))` followed by `('DONE', stats_dict)`."""
         with self.lock:
             assert self.proc.stdin is not None and self.proc.stdout is not None
+            tools_wire = self._compile_dsml_tools_wire(tools)
+            if tools_wire != getattr(self, "_last_tools_wire", None):
+                self.proc.stdin.write(f"TOOLS {tools_wire}\n" if tools_wire else "TOOLS\n")
+                self.proc.stdin.flush()
+                ack = self.proc.stdout.readline().strip()
+                if ack != "OK_TOOLS":
+                    raise RuntimeError(f"DeepStrix worker TOOLS handshake failed: {ack}")
+                self._last_tools_wire = tools_wire
             csv = ",".join(str(x) for x in prompt_ids)
             self.proc.stdin.write(
                 f"REQ {max_new} {self.eos_id} {temperature:.6f} {top_p:.6f} {int(top_k)} {int(seed)} {csv}\n"
@@ -990,7 +1030,7 @@ def make_handler(
                 )
                 stats: dict[str, Any] = {}
                 hit_eos = False
-                for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed):
+                for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed, tools=tools):
                     if kind == "TOK":
                         tid, text_delta = val
                         if tid == worker.eos_id:
@@ -1044,7 +1084,7 @@ def make_handler(
             raw_parts: list[str] = []
             stats = {}
             hit_eos = False
-            for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed):
+            for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed, tools=tools):
                 if kind == "TOK":
                     tid, delta = val
                     if tid == worker.eos_id:
@@ -1224,7 +1264,7 @@ def make_handler(
                             )
                             send_ev("content_block_stop", {"type": "content_block_stop", "index": block_idx})
 
-                for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed):
+                for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed, tools=tools):
                     if kind == "TOK":
                         tid, text_delta = val
                         if tid == worker.eos_id:
@@ -1259,7 +1299,7 @@ def make_handler(
             raw_parts: list[str] = []
             stats = {}
             hit_eos = False
-            for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed):
+            for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed, tools=tools):
                 if kind == "TOK":
                     tid, delta = val
                     if tid == worker.eos_id:

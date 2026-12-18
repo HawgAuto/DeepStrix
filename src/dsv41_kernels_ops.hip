@@ -1933,13 +1933,15 @@ void k_copy_window_hist(
     const uint16_t* __restrict__ cur_kv,
     int hist_len, int M, int D, int win_base_pos, int win_size) {
   int d = blockIdx.x * blockDim.x + threadIdx.x;
-  int r = blockIdx.y;
-  if (d >= D || r >= hist_len + M) return;
-  if (r < hist_len) {
-    int slot = (win_base_pos + r) & (win_size - 1);
-    dst_whist[(size_t)r * D + d] = win_ring[(size_t)slot * D + d];
-  } else {
-    dst_whist[(size_t)r * D + d] = cur_kv[(size_t)(r - hist_len) * D + d];
+  if (d >= D) return;
+  const int total = hist_len + M;
+  for (int r = blockIdx.y; r < total; r += gridDim.y) {
+    if (r < hist_len) {
+      int slot = (win_base_pos + r) & (win_size - 1);
+      dst_whist[(size_t)r * D + d] = win_ring[(size_t)slot * D + d];
+    } else {
+      dst_whist[(size_t)r * D + d] = cur_kv[(size_t)(r - hist_len) * D + d];
+    }
   }
 }
 
@@ -1947,22 +1949,22 @@ __global__ void k_write_window_kv(
     uint16_t* __restrict__ win_ring, const uint16_t* __restrict__ kv,
     int T, int D, int start_pos, int win_size) {
   int d = blockIdx.x * blockDim.x + threadIdx.x;
-  int t = blockIdx.y;
-  if (d >= D || t >= T) return;
-  int slot = (start_pos + t) & (win_size - 1);
-  win_ring[(size_t)slot * D + d] = kv[(size_t)t * D + d];
+  if (d >= D) return;
+  for (int t = blockIdx.y; t < T; t += gridDim.y) {
+    int slot = (start_pos + t) & (win_size - 1);
+    win_ring[(size_t)slot * D + d] = kv[(size_t)t * D + d];
+  }
 }
 
 // Fast row gather/scatter for layer-wise expert-grouped prefill
 __global__ void k_gather_rows_bf16(
     uint16_t* __restrict__ dst, const uint16_t* __restrict__ src,
     const int32_t* __restrict__ idxs, int n_rows, int D) {
-  int r = blockIdx.y;
   int c = blockIdx.x * 256 + threadIdx.x;
-  if (r >= n_rows) return;
-  int src_r = idxs[r];
   int d4 = D >> 3; // u32x4 = 8 bf16
-  if (c < d4) {
+  if (c >= d4) return;
+  for (int r = blockIdx.y; r < n_rows; r += gridDim.y) {
+    int src_r = idxs[r];
     reinterpret_cast<u32x4*>(dst + (size_t)r * D)[c] =
         reinterpret_cast<const u32x4*>(src + (size_t)src_r * D)[c];
   }
@@ -1972,12 +1974,13 @@ __global__ void k_scatter_add_weighted_f32(
     float* __restrict__ dst, const float* __restrict__ src,
     const int32_t* __restrict__ idxs, const float* __restrict__ weights,
     int n_rows, int D) {
-  int r = blockIdx.y;
   int c = blockIdx.x * 256 + threadIdx.x;
-  if (r >= n_rows || c >= D) return;
-  int dst_r = idxs[r];
-  float w = weights[r];
-  dst[(size_t)dst_r * D + c] = fmaf(w, src[(size_t)r * D + c], dst[(size_t)dst_r * D + c]);
+  if (c >= D) return;
+  for (int r = blockIdx.y; r < n_rows; r += gridDim.y) {
+    int dst_r = idxs[r];
+    float w = weights[r];
+    dst[(size_t)dst_r * D + c] = fmaf(w, src[(size_t)r * D + c], dst[(size_t)dst_r * D + c]);
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -1119,26 +1119,30 @@ void FullBoxKernels::copy_window_hist(const FbBuf& dst_whist, const FbBuf& win_r
                                       int hist_len, int M, int D, int win_base_pos, int win_size) {
   iree_hal_buffer_ref_t refs[3] = { dst_whist.ref(), win_ring.ref(), cur_kv.ref(kv_off) };
   int32_t c[5] = {hist_len, M, D, win_base_pos, win_size};
-  fb_->dispatch_gpu(k_copy_win_hist_, (D + 255) / 256, hist_len + M, 1, 256, 1, 1, refs, 3, c, sizeof(c));
+  const uint32_t gy = static_cast<uint32_t>(std::min(hist_len + M, 32768));
+  fb_->dispatch_gpu(k_copy_win_hist_, (D + 255) / 256, gy, 1, 256, 1, 1, refs, 3, c, sizeof(c));
 }
 
 void FullBoxKernels::write_window_kv(const FbBuf& win_ring, const FbBuf& kv, size_t kv_off, int T, int D, int start_pos, int win_size) {
   iree_hal_buffer_ref_t refs[2] = { win_ring.ref(), kv.ref(kv_off) };
   int32_t c[4] = {T, D, start_pos, win_size};
-  fb_->dispatch_gpu(k_write_win_kv_, (D + 255) / 256, T, 1, 256, 1, 1, refs, 2, c, sizeof(c));
+  const uint32_t gy = static_cast<uint32_t>(std::min(T, 32768));
+  fb_->dispatch_gpu(k_write_win_kv_, (D + 255) / 256, gy, 1, 256, 1, 1, refs, 2, c, sizeof(c));
 }
 
 void FullBoxKernels::gather_rows_bf16(const FbBuf& dst, const FbBuf& src, const FbBuf& idxs, size_t idxs_off, int n_rows, int D) {
   iree_hal_buffer_ref_t refs[3] = { dst.ref(), src.ref(), idxs.ref(idxs_off) };
   int32_t c[2] = {n_rows, D};
-  fb_->dispatch_gpu(k_gather_rows_, ((D >> 3) + 255) / 256, n_rows, 1, 256, 1, 1, refs, 3, c, sizeof(c));
+  const uint32_t gy = static_cast<uint32_t>(std::min(n_rows, 32768));
+  fb_->dispatch_gpu(k_gather_rows_, ((D >> 3) + 255) / 256, gy, 1, 256, 1, 1, refs, 3, c, sizeof(c));
 }
 
 void FullBoxKernels::scatter_add_weighted_f32(const FbBuf& dst, const FbBuf& src, const FbBuf& idxs, size_t idxs_off,
                                               const FbBuf& wts, size_t wts_off, int n_rows, int D) {
   iree_hal_buffer_ref_t refs[4] = { dst.ref(), src.ref(), idxs.ref(idxs_off), wts.ref(wts_off) };
   int32_t c[2] = {n_rows, D};
-  fb_->dispatch_gpu(k_scatter_add_, (D + 255) / 256, n_rows, 1, 256, 1, 1, refs, 4, c, sizeof(c));
+  const uint32_t gy = static_cast<uint32_t>(std::min(n_rows, 32768));
+  fb_->dispatch_gpu(k_scatter_add_, (D + 255) / 256, gy, 1, 256, 1, 1, refs, 4, c, sizeof(c));
 }
 
 void FullBoxKernels::build_head_6bit(const FbBuf& lo4, const FbBuf& hi2, const FbBuf& sc, const FbBuf& err,

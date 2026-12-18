@@ -1,5 +1,6 @@
 #pragma once
 #include "dsv41_config.hpp"
+#include "dsml_fsm.hpp"
 #include "dsv41_kernels_iree.hpp"
 #include "dsv41_weights_fb.hpp"
 #include "engram.hpp"
@@ -256,6 +257,8 @@ class Dsv41EngineFB {
   void reset_kv();
   size_t save_hot_experts(const std::string& path, int max_count = 0) const;
 
+  void set_dsml_tools(std::vector<DsmlToolSpec> tools) { dsml_fsm_.set_tools(std::move(tools)); }
+
   int32_t prefill(const std::vector<int32_t>& prompt_tokens);
   GenerateStatsFB generate(
       const std::vector<int32_t>& prompt_tokens,
@@ -311,6 +314,7 @@ class Dsv41EngineFB {
   DynamicVerifyModelFB dvm_;
   SuffixDrafterFB sam_;
   RecycleTableFB recycle_;
+  DsmlTagDispatchFSM dsml_fsm_;
   int32_t prev_tok2_ = -1;
   int32_t prev_tok1_ = -1;
   uint32_t miss_desc_ring_ = 0;

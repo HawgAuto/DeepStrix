@@ -187,6 +187,41 @@ int main(int argc, char** argv) {
     while (std::getline(std::cin, line)) {
       if (line.empty()) continue;
       if (line == "QUIT") break;
+      if (line.rfind("TOOLS", 0) == 0) {
+        // Wave 45B-3: Compact |DSML| Tool-Schema Token Trie wire format:
+        //   TOOLS <tool0_toks>|<is_str>:<req>:<p0_toks>/<is_str>:<req>:<p1_toks>;<tool1...>
+        std::vector<DsmlToolSpec> tools;
+        if (line.size() > 6) {
+          std::string spec = line.substr(6);
+          std::istringstream tss(spec);
+          std::string tseg;
+          while (std::getline(tss, tseg, ';')) {
+            if (tseg.empty()) continue;
+            DsmlToolSpec ts;
+            auto bar = tseg.find('|');
+            ts.name_toks = parse_ids(bar == std::string::npos ? tseg : tseg.substr(0, bar));
+            if (bar != std::string::npos) {
+              std::istringstream pss(tseg.substr(bar + 1));
+              std::string pseg;
+              while (std::getline(pss, pseg, '/')) {
+                auto c1 = pseg.find(':');
+                auto c2 = (c1 == std::string::npos) ? std::string::npos : pseg.find(':', c1 + 1);
+                if (c2 == std::string::npos) continue;
+                DsmlParamSpec ps;
+                ps.is_string = (pseg.substr(0, c1) != "0");
+                ps.required  = (pseg.substr(c1 + 1, c2 - c1 - 1) != "0");
+                ps.name_toks = parse_ids(pseg.substr(c2 + 1));
+                if (!ps.name_toks.empty()) ts.params.push_back(std::move(ps));
+              }
+            }
+            if (!ts.name_toks.empty()) tools.push_back(std::move(ts));
+          }
+        }
+        engine.set_dsml_tools(std::move(tools));
+        std::printf("OK_TOOLS\n");
+        std::fflush(stdout);
+        continue;
+      }
       if (line.rfind("REQ ", 0) != 0) {
         std::printf("ERR unknown_command\n");
         std::fflush(stdout);
