@@ -6425,7 +6425,7 @@ void Dsv41EngineFB::save_prefix_snapshot(const std::vector<int32_t>& prompt_toke
   if (prefix_len <= 0 || (prefix_len % PrefixRingCacheFB::kBlockTokens) != 0) return;
   // Wave 45A + 50 (B7a): Pre-check RAM budget BEFORE sync_gpu() or any 1.36 GiB allocation!
   const int n_blks = prefix_len / PrefixRingCacheFB::kBlockTokens;
-  const size_t est_leaf_bytes = static_cast<size_t>(n_blks) * 175000ULL + 8ULL * 1024 * 1024;
+  const size_t est_leaf_bytes = static_cast<size_t>(n_blks) * 114688ULL + 8ULL * 1024 * 1024;
   const size_t max_cache_bytes = static_cast<size_t>(std::max<size_t>(1, opts_.prefix_cache_mib)) * 1024ULL * 1024ULL;
   if (est_leaf_bytes > max_cache_bytes) return;
   fb_.sync_gpu();
@@ -6697,7 +6697,7 @@ int32_t Dsv41EngineFB::prefill(const std::vector<int32_t>& prompt_tokens,
   const int snap_base_n = (n >= PrefixRingCacheFB::kBlockTokens + 2 && (n % PrefixRingCacheFB::kBlockTokens) <= 1)
                               ? (n - 2) : n;
   const int aligned_n = (snap_base_n / PrefixRingCacheFB::kBlockTokens) * PrefixRingCacheFB::kBlockTokens;
-  const bool leaf_fits_cache = (static_cast<size_t>(aligned_n / PrefixRingCacheFB::kBlockTokens) * 175000ULL +
+  const bool leaf_fits_cache = (static_cast<size_t>(aligned_n / PrefixRingCacheFB::kBlockTokens) * 114688ULL +
                                 8ULL * 1024 * 1024) <=
                                (static_cast<size_t>(std::max<size_t>(1, opts_.prefix_cache_mib)) * 1024ULL * 1024ULL);
   if (opts_.enable_prefix_cache && leaf_fits_cache && aligned_n > start_offset && aligned_n < n &&

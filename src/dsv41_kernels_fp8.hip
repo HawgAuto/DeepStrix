@@ -187,10 +187,11 @@ __device__ __forceinline__ void unpack_e4m3_4_zero_lds(
       const uint32_t sgn = v0 & 0x80808080u;
       const uint32_t sub01 = __builtin_amdgcn_perm(sh | sgn, sl, 0x05010400u);
       const uint32_t sub23 = __builtin_amdgcn_perm(sh | sgn, sl, 0x07030602u);
-      if (!(ok & 0x00000080u)) p0 = (p0 & 0xffff0000u) | (sub01 & 0x0000ffffu);
-      if (!(ok & 0x00008000u)) p0 = (p0 & 0x0000ffffu) | (sub01 & 0xffff0000u);
-      if (!(ok & 0x00800000u)) p1 = (p1 & 0xffff0000u) | (sub23 & 0x0000ffffu);
-      if (!(ok & 0x80000000u)) p1 = (p1 & 0x0000ffffu) | (sub23 & 0xffff0000u);
+      // Wave 57B (Brief #8 Guardrail #107): Zero-saveexec SWAR masks replace 4 nested ifs!
+      const uint32_t m01 = ((ok & 0x00000080u) ? 0x0000ffffu : 0u) | ((ok & 0x00008000u) ? 0xffff0000u : 0u);
+      const uint32_t m23 = ((ok & 0x00800000u) ? 0x0000ffffu : 0u) | ((ok & 0x80000000u) ? 0xffff0000u : 0u);
+      p0 = (p0 & m01) | (sub01 & ~m01);
+      p1 = (p1 & m23) | (sub23 & ~m23);
     }
   }
 }

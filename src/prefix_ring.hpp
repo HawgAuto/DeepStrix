@@ -92,7 +92,7 @@ class PrefixRingCacheFB {
  public:
   static constexpr int kBlockTokens = 128;
   static constexpr uint32_t kDiskMagic = 0x564B3444u; // "D4KV"
-  static constexpr uint32_t kDiskVersion = 2; // v2: bit-exact NVFP4 (288 B/slot) compressed KV!
+  static constexpr uint32_t kDiskVersion = 3; // v3: NVFP4 (288 B/slot) + FP4 idx_k (68 B/slot) + exact size validation + CRC32C!
 
   explicit PrefixRingCacheFB(size_t max_ram_bytes = 1024ULL << 20);
   ~PrefixRingCacheFB();

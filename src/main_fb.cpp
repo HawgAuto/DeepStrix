@@ -1,17 +1,110 @@
 #include "dsv41_engine_fb.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
 using namespace dsv41;
+
+// Wave 57B (Brief #8 §0.2 Guardrail #105): Request-Scoped amdgpu DPM Boost Guard!
+// Flips power_dpm_force_performance_level auto -> high during active requests, relaxes high -> auto
+// after 8s idle (or immediately on exit). Silently no-ops if sysfs is non-writable (0 syscalls after 1st probe).
+class DpmBoostGuard {
+ public:
+  explicit DpmBoostGuard(int idle_relax_sec = 8)
+      : idle_relax_sec_(idle_relax_sec),
+        enabled_(std::getenv("DSV41_NO_DPM_BOOST") == nullptr) {
+    if (!enabled_) return;
+    // Probe sysfs writability once (tries card0..card3)
+    for (int c = 0; c < 4; ++c) {
+      std::string p = "/sys/class/drm/card" + std::to_string(c) + "/device/power_dpm_force_performance_level";
+      int fd = ::open(p.c_str(), O_WRONLY);
+      if (fd >= 0) {
+        ::close(fd);
+        sysfs_path_ = std::move(p);
+        break;
+      }
+    }
+    if (!sysfs_path_.empty()) {
+      relax_thr_ = std::thread(&DpmBoostGuard::relax_loop, this);
+    }
+  }
+  ~DpmBoostGuard() {
+    if (relax_thr_.joinable()) {
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_ = true;
+      }
+      cv_.notify_all();
+      relax_thr_.join();
+    }
+    if (boosted_) write_level("auto\n");
+  }
+  void begin_request() {
+    if (sysfs_path_.empty()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    active_++;
+    if (!boosted_) {
+      if (write_level("high\n")) boosted_ = true;
+    }
+  }
+  void end_request() {
+    if (sysfs_path_.empty()) return;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (active_ > 0) active_--;
+      last_end_ = std::chrono::steady_clock::now();
+    }
+    cv_.notify_all();
+  }
+
+ private:
+  bool write_level(const char* val) {
+    int fd = ::open(sysfs_path_.c_str(), O_WRONLY);
+    if (fd < 0) return false;
+    ssize_t n = ::write(fd, val, std::strlen(val));
+    ::close(fd);
+    return n > 0;
+  }
+  void relax_loop() {
+    std::unique_lock<std::mutex> lk(mu_);
+    while (!stop_) {
+      if (!boosted_ || active_ > 0) {
+        cv_.wait(lk, [&]() { return stop_ || (boosted_ && active_ == 0); });
+        if (stop_) break;
+      }
+      auto deadline = last_end_ + std::chrono::seconds(idle_relax_sec_);
+      if (cv_.wait_until(lk, deadline, [&]() { return stop_ || active_ > 0; })) continue;
+      if (active_ == 0 && boosted_) {
+        write_level("auto\n");
+        boosted_ = false;
+      }
+    }
+  }
+  int idle_relax_sec_ = 8;
+  bool enabled_ = true;
+  std::string sysfs_path_;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::thread relax_thr_;
+  bool stop_ = false;
+  bool boosted_ = false;
+  int active_ = 0;
+  std::chrono::steady_clock::time_point last_end_{};
+};
 
 static std::vector<std::string> parse_csv(const std::string& csv) {
   std::vector<std::string> out;
@@ -237,6 +330,7 @@ int main(int argc, char** argv) {
   Dsv41EngineFB engine;
   engine.init(opts);
 
+  DpmBoostGuard dpm_guard(8);
   if (worker_mode) {
     // Wave 55A: Install async-signal-safe SIGUSR1 handler for instant client-abort / stop-sequence cancellation!
     struct sigaction sa {};
@@ -354,10 +448,12 @@ int main(int argc, char** argv) {
           continue;
         }
         Dsv41EngineFB::clear_cancel();
+        dpm_guard.begin_request();
         auto st = engine.generate(req_ids, req_max_new, req_eos, [&](int32_t tok) {
           std::printf("TOK %d\n", tok);
           std::fflush(stdout);
         }, sp, req_images.empty() ? nullptr : &req_images);
+        dpm_guard.end_request();
         Dsv41EngineFB::clear_cancel();
         std::printf("DONE %d %d %d %.6f %.6f %.4f\n",
                     st.prompt_tokens, st.prefix_hit_tokens, st.generated_tokens,
@@ -380,12 +476,14 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "[main_fb] Turn %d/%d: prompt (%zu tokens), max_new=%d...\n",
                  turn, turns, prompt_ids.size(), max_new);
     const bool print_toks = (turn == 1) || (std::getenv("DSV41_PRINT_ALL_TURNS") != nullptr);
+    dpm_guard.begin_request();
     auto st = engine.generate(prompt_ids, max_new, Config::EOS_TOKEN_ID, [&](int32_t tok) {
       if (print_toks) {
         std::printf("%d ", tok);
         std::fflush(stdout);
       }
     }, sampling, cli_images.empty() ? nullptr : &cli_images);
+    dpm_guard.end_request();
     if (print_toks) std::printf("\n");
 
     double gen_tps = (st.decode_s > 0.0) ? ((st.generated_tokens - 1) / st.decode_s) : 0.0;
@@ -397,7 +495,7 @@ int main(int argc, char** argv) {
                  "  Prefill:  %d tok in %.4f s (%.1f tok/s, prefix_hit=%d)\n"
                  "  Decode:   %d tok in %.2f s (%.2f tok/s, %.2f tok/pass, %d passes)\n"
                  "  Cache:    hits=%llu (%.1f%%) misses=%llu(raw=%llu,p2=%llu) pred_hits=%llu pred_prom=%llu cancel=%llu abandon=%llu demote=%llu\n"
-                 "  SSD I/O:  demand=%.2f GiB pred=%.2f GiB blocked=%.1f ms\n",
+                 "  SSD I/O:  demand=%.2f GiB pred=%.2f GiB bg=%.2f GiB blocked=%.1f ms\n",
                  turn, turns,
                  st.prompt_tokens, st.prefill_s, pf_tps, st.prefix_hit_tokens,
                  st.generated_tokens - 1, st.decode_s, gen_tps, st.avg_tokens_per_pass, st.forward_passes,
@@ -408,6 +506,7 @@ int main(int argc, char** argv) {
                  (unsigned long long)st.cache.pred_demoted,
                  st.cache.bytes_demand / (1024.0 * 1024.0 * 1024.0),
                  st.cache.bytes_pred / (1024.0 * 1024.0 * 1024.0),
+                 st.cache.bytes_bg / (1024.0 * 1024.0 * 1024.0),
                  st.cache.blocked_ms);
     if (st.forward_passes > 0) {
       double avg_T = static_cast<double>(st.total_verify_T) / st.forward_passes;

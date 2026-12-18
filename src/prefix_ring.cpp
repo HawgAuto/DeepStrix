@@ -380,6 +380,31 @@ std::string PrefixRingCacheFB::disk_path_for(const Blake3Hash128& h) const {
   return disk_dir_ + buf;
 }
 
+static uint32_t crc32c_update(uint32_t crc, const void* data, size_t len) noexcept {
+  const uint8_t* p = static_cast<const uint8_t*>(data);
+  uint32_t c = ~crc;
+#if defined(__SSE4_2__) && defined(__x86_64__)
+  uint64_t c64 = c;
+  while (len >= 8) {
+    uint64_t v = 0;
+    std::memcpy(&v, p, 8);
+    c64 = __builtin_ia32_crc32di(c64, v);
+    p += 8;
+    len -= 8;
+  }
+  c = static_cast<uint32_t>(c64);
+  while (len--) c = __builtin_ia32_crc32qi(c, *p++);
+#else
+  for (size_t i = 0; i < len; ++i) {
+    c ^= p[i];
+    for (int b = 0; b < 8; ++b) {
+      c = (c >> 1) ^ (0x82F63B78u & (0u - (c & 1u)));
+    }
+  }
+#endif
+  return ~c;
+}
+
 bool PrefixRingCacheFB::save_to_disk(const PrefixLeafState& leaf) {
   if (disk_dir_.empty()) return false;
   std::string final_path = disk_path_for(leaf.hash);
@@ -390,15 +415,24 @@ bool PrefixRingCacheFB::save_to_disk(const PrefixLeafState& leaf) {
   std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
   if (!out) return false;
 
-  auto write_u32 = [&](uint32_t v) { out.write(reinterpret_cast<const char*>(&v), 4); };
+  uint32_t crc = 0u;
+  auto write_raw = [&](const void* ptr, size_t n) {
+    if (n > 0) {
+      out.write(reinterpret_cast<const char*>(ptr), static_cast<std::streamsize>(n));
+      crc = crc32c_update(crc, ptr, n);
+    }
+  };
+  auto write_u32 = [&](uint32_t v) { write_raw(&v, 4); };
   auto write_vec = [&](const std::vector<uint8_t>& v) {
     uint32_t n = static_cast<uint32_t>(v.size());
     write_u32(n);
-    if (n > 0) out.write(reinterpret_cast<const char*>(v.data()), n);
+    if (n > 0) write_raw(v.data(), n);
   };
 
   write_u32(kDiskMagic);
   write_u32(kDiskVersion);
+  write_u32(static_cast<uint32_t>(Config::COMP_KV_SLOT_BYTES));
+  write_u32(static_cast<uint32_t>(Config::IDX_K_SLOT_BYTES));
   write_u32(static_cast<uint32_t>(leaf.prefix_len));
   write_u32(static_cast<uint32_t>(leaf.next_tok));
   write_u32(leaf.has_mtp ? 1u : 0u);
@@ -413,10 +447,11 @@ bool PrefixRingCacheFB::save_to_disk(const PrefixLeafState& leaf) {
   uint32_t nb = static_cast<uint32_t>(leaf.blocks.size());
   write_u32(nb);
   for (const auto& blk : leaf.blocks) {
-    out.write(reinterpret_cast<const char*>(blk->tokens.data()), kBlockTokens * sizeof(int32_t));
+    write_raw(blk->tokens.data(), kBlockTokens * sizeof(int32_t));
     for (int s = 0; s < 4; ++s) write_vec(blk->comp_kv[s]);
     for (int s = 0; s < 4; ++s) write_vec(blk->idx_k[s]);
   }
+  out.write(reinterpret_cast<const char*>(&crc), 4);
   out.flush();
   bool ok = static_cast<bool>(out);
   out.close();
@@ -459,21 +494,32 @@ std::shared_ptr<PrefixLeafState> PrefixRingCacheFB::load_from_disk(
   std::ifstream in(path, std::ios::binary);
   if (!in) return nullptr;
 
-  auto read_u32 = [&](uint32_t& v) -> bool {
-    return static_cast<bool>(in.read(reinterpret_cast<char*>(&v), 4));
+  uint32_t crc = 0u;
+  auto read_raw = [&](void* ptr, size_t n) -> bool {
+    if (n == 0) return true;
+    if (!in.read(reinterpret_cast<char*>(ptr), static_cast<std::streamsize>(n))) return false;
+    crc = crc32c_update(crc, ptr, n);
+    return true;
   };
-  auto read_vec = [&](std::vector<uint8_t>& v) -> bool {
+  auto read_u32 = [&](uint32_t& v) -> bool { return read_raw(&v, 4); };
+  auto read_vec = [&](std::vector<uint8_t>& v, size_t max_bytes) -> bool {
     uint32_t n = 0;
-    if (!read_u32(n)) return false;
+    if (!read_u32(n) || n > max_bytes) return false;
     v.resize(n);
-    return n == 0 || static_cast<bool>(in.read(reinterpret_cast<char*>(v.data()), n));
+    return read_raw(v.data(), n);
   };
 
-  uint32_t magic = 0, ver = 0, plen = 0, ntok = 0, hmtp = 0;
-  if (!read_u32(magic) || !read_u32(ver) || !read_u32(plen) || !read_u32(ntok) || !read_u32(hmtp))
+  uint32_t magic = 0, ver = 0, comp_sb = 0, idx_sb = 0, plen = 0, ntok = 0, hmtp = 0;
+  if (!read_u32(magic) || !read_u32(ver) || !read_u32(comp_sb) || !read_u32(idx_sb) ||
+      !read_u32(plen) || !read_u32(ntok) || !read_u32(hmtp))
     return nullptr;
-  if (magic != kDiskMagic || ver != kDiskVersion || static_cast<int>(plen) != prefix_len)
+  // Wave 57B (Guardrail #107): Strict D4KV v3 format & slot-byte guard (prevents 3.76x b_idx_k_ UMA overflow!)
+  if (magic != kDiskMagic || ver != kDiskVersion ||
+      comp_sb != static_cast<uint32_t>(Config::COMP_KV_SLOT_BYTES) ||
+      idx_sb != static_cast<uint32_t>(Config::IDX_K_SLOT_BYTES) ||
+      static_cast<int>(plen) != prefix_len) {
     return nullptr;
+  }
 
   auto leaf = std::make_shared<PrefixLeafState>();
   leaf->hash = h;
@@ -485,9 +531,15 @@ std::shared_ptr<PrefixLeafState> PrefixRingCacheFB::load_from_disk(
     if (!read_u32(pl)) return nullptr;
     leaf->comp_partial_len[s] = static_cast<int32_t>(pl);
   }
-  if (!read_vec(leaf->win_kv) || !read_vec(leaf->mtp_win_kv) ||
-      !read_vec(leaf->comp_kv_state) || !read_vec(leaf->comp_sc_state) ||
-      !read_vec(leaf->last_main_hiddens)) {
+  const size_t exp_win = static_cast<size_t>(Config::NUM_LAYERS) * Config::SLIDING_WINDOW * Config::HEAD_DIM * 2ULL;
+  const size_t exp_mtp = static_cast<size_t>(Config::NUM_DRAFT_LAYERS) * Config::SLIDING_WINDOW * Config::HEAD_DIM * 2ULL;
+  const size_t exp_st  = 3ULL * 2ULL * Config::HEAD_DIM * 4ULL;
+  const size_t exp_mh  = 3ULL * Config::HIDDEN_SIZE * 2ULL;
+  if (!read_vec(leaf->win_kv, exp_win) || leaf->win_kv.size() != exp_win ||
+      !read_vec(leaf->mtp_win_kv, exp_mtp) || (leaf->has_mtp && !leaf->mtp_win_kv.empty() && leaf->mtp_win_kv.size() != exp_mtp) ||
+      !read_vec(leaf->comp_kv_state, exp_st) || leaf->comp_kv_state.size() != exp_st ||
+      !read_vec(leaf->comp_sc_state, exp_st) || leaf->comp_sc_state.size() != exp_st ||
+      !read_vec(leaf->last_main_hiddens, exp_mh) || (!leaf->last_main_hiddens.empty() && leaf->last_main_hiddens.size() != exp_mh)) {
     return nullptr;
   }
 
@@ -501,20 +553,28 @@ std::shared_ptr<PrefixLeafState> PrefixRingCacheFB::load_from_disk(
     blk->hash = bhashes[b];
     blk->block_idx = static_cast<int32_t>(b);
     blk->parent = parent;
-    if (!in.read(reinterpret_cast<char*>(blk->tokens.data()), kBlockTokens * sizeof(int32_t)))
+    if (!read_raw(blk->tokens.data(), kBlockTokens * sizeof(int32_t)))
       return nullptr;
     if (std::memcmp(blk->tokens.data(), tokens.data() + b * kBlockTokens,
                     kBlockTokens * sizeof(int32_t)) != 0) {
       return nullptr; // collision guard!
     }
     for (int s = 0; s < 4; ++s) {
-      if (!read_vec(blk->comp_kv[s])) return nullptr;
+      const size_t slots = (s < 3) ? static_cast<size_t>(kBlockTokens / 2) : static_cast<size_t>(kBlockTokens);
+      const size_t exp_kv = slots * Config::COMP_KV_SLOT_BYTES;
+      if (!read_vec(blk->comp_kv[s], exp_kv) || blk->comp_kv[s].size() != exp_kv) return nullptr;
     }
     for (int s = 0; s < 4; ++s) {
-      if (!read_vec(blk->idx_k[s])) return nullptr;
+      const size_t slots = (s < 3) ? static_cast<size_t>(kBlockTokens / 2) : static_cast<size_t>(kBlockTokens);
+      const size_t exp_ik = slots * Config::IDX_K_SLOT_BYTES;
+      if (!read_vec(blk->idx_k[s], exp_ik) || blk->idx_k[s].size() != exp_ik) return nullptr;
     }
     leaf->blocks[b] = blk;
     parent = blk;
+  }
+  uint32_t file_crc = 0u;
+  if (!in.read(reinterpret_cast<char*>(&file_crc), 4) || file_crc != crc) {
+    return nullptr; // CRC32C integrity guard!
   }
   in.close();
   int fd = ::open(path.c_str(), O_RDONLY);
