@@ -1,10 +1,32 @@
-import subprocess, re, sys, tempfile, os
+import subprocess, re, sys, tempfile, os, shutil, glob
 
 bin_path = sys.argv[1] if len(sys.argv) > 1 else "./build/ops.hsaco"
 dump_pat = sys.argv[2] if len(sys.argv) > 2 else None
-llvm = "/opt/rocm/core-10.0/lib/llvm/bin"
-objdump = f"{llvm}/llvm-objdump"
-readelf = f"{llvm}/llvm-readelf"
+
+# Locate llvm tools: $ROCM_LLVM_BIN override, then common ROCm layouts.
+# The llvm bin dir moved between ROCm releases (10.0: $ROCM_PATH/core-10.0/
+# lib/llvm/bin, 10.1+: $ROCM_PATH/lib/llvm/bin), so hardcoding it breaks
+# `make audit` on newer installs.
+def _find_tool(name):
+    rocm = os.environ.get("ROCM_PATH", "/opt/rocm")
+    candidates = []
+    if os.environ.get("ROCM_LLVM_BIN"):
+        candidates.append(os.path.join(os.environ["ROCM_LLVM_BIN"], name))
+    candidates += [
+        f"{rocm}/lib/llvm/bin/{name}",
+        f"{rocm}/llvm/bin/{name}",
+    ]
+    candidates += sorted(glob.glob(f"{rocm}/core-*/lib/llvm/bin/{name}"), reverse=True)
+    for c in candidates:
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    found = shutil.which(name)
+    if found:
+        return found
+    sys.exit(f"error: {name} not found; set ROCM_LLVM_BIN or ROCM_PATH")
+
+objdump = _find_tool("llvm-objdump")
+readelf = _find_tool("llvm-readelf")
 
 # Extract .hip_fatbin section and find embedded AMDGPU ELF(s)
 with open(bin_path, "rb") as f:
