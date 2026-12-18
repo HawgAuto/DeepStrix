@@ -44,6 +44,12 @@ class EngramReader {
   // Wave 36: Start async SSD reads for a specific span [end_hist_len - n .. end_hist_len) & optional single layer (0 or 1).
   void start_read_span_async(int end_hist_len, int n, int only_li = -1);
 
+  // Wave 59B (Brief #8 §2 / Guardrail #42): Zero-contamination per-branch 4-gram tail Engram reads for Best-of-N!
+  int64_t compress_token(int32_t tid) const;
+  std::array<int64_t, 4> current_tail4() const;
+  // tails[b] = {cur_cid, prev1_cid, prev2_cid, prev3_cid} (-1 = start-of-seq / DEAD)
+  void start_read_batch_tails_async(const std::array<int64_t, 4>* tails, int B);
+
   // Wait ONLY for engram layer index `li` (0 or 1) and return dequantized BF16 rows [n, 24 * 256].
   const std::vector<uint16_t>& wait_and_get(int li);
 
@@ -129,6 +135,7 @@ class EngramReader {
 
   std::vector<int64_t> history_;
   std::vector<int64_t> snap_hist_; // snapshot passed to worker
+  std::vector<std::array<int64_t, 4>> snap_batch_tails_; // Wave 59B: per-branch 4-gram tails
   std::vector<uint16_t> stage_bf16_[2]; // [n * 24 * 256]
 
   // Persistent worker thread with decoupled per-layer completion
@@ -141,6 +148,7 @@ class EngramReader {
   int req_n_ = 0;
   int req_hist_len_ = 0;
   int req_only_li_ = -1;
+  bool req_batch_mode_ = false;
   uint64_t done_gen_[2] = {0, 0};
   std::string worker_err_;
 

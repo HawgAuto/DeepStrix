@@ -4596,6 +4596,191 @@ void k_mxfp4_grouped_w2_scatter_tail(
   }
 }
 
+// Wave 59A (Brief #8 §2 / Guardrail #W8L3-2): Deterministic 0-ULP 6-Slot Grouped W2 WMMA!
+// Exact twin of k_mxfp4_grouped_w2_scatter_tail, replacing atomicAdd with plain coalesced stores
+// into y_slots_f32[dst_slot_row * N + n0 + col] (where row_idxs encodes tok_idx * 6 + router_slot).
+// Zero atomicAdd, 0-ULP bit-exact deterministic across B=1..32!
+extern "C" __global__ __launch_bounds__(256, 2)
+void k_mxfp4_grouped_w2_6slot_tail(
+    float* __restrict__ y_slots_f32,
+    const uint16_t* __restrict__ mid_bf16,
+    const uint8_t* __restrict__ wbuf_base,
+    const int32_t* __restrict__ slot_row_idxs,
+    const float* __restrict__ route_wts,
+    const GroupedMoeTileDesc* __restrict__ tiles,
+    int N, int K) {
+  __shared__ union {
+    struct {
+      __align__(16) uint16_t a[64][72];
+      __align__(16) uint16_t b[128][72];
+    } mm;
+    struct {
+      __align__(16) float out[32][144];
+      int32_t dst_r[64];
+      float   rw[64];
+    } ep;
+  } smem;
+
+  const GroupedMoeTileDesc td = tiles[blockIdx.x];
+  const uint8_t* w_code  = wbuf_base + td.w1_code_off;
+  const uint8_t* w_scale = wbuf_base + td.w1_scale_off;
+  const uint32_t m_valid = td.m_valid;
+  const uint32_t n0      = td.n_tile_idx * 128u;
+  const uint32_t pal32   = td.pal32;
+  const bool     nt_w    = (td.flags & 2u) != 0u;
+  const bool     half_m  = (td.flags & 4u) != 0u;
+
+  const int tid    = threadIdx.x;
+  const int wave   = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int lane   = tid & 31;
+  const int lane16 = lane & 15;
+  const int l_half = lane >> 4;
+  const int wm     = (wave >> 2) * 32;
+  const int wn     = (wave & 3) * 32;
+
+  f32x8 acc[2][2];
+  acc[0][0] = f32x8{0,0,0,0,0,0,0,0}; acc[0][1] = f32x8{0,0,0,0,0,0,0,0};
+  acc[1][0] = f32x8{0,0,0,0,0,0,0,0}; acc[1][1] = f32x8{0,0,0,0,0,0,0,0};
+
+  const int nblk     = K >> 5;
+  const int nblk2    = nblk >> 1;
+  const int s_stride = pal32 ? (nblk >> 2) : nblk;
+  const int k_half   = K >> 1;
+
+  const uint16_t* x_base = mid_bf16 + (size_t)td.mid_row_base * K;
+  const int ar_base = tid >> 3;
+  const int ac      = tid & 7;
+  uint32_t a_off[2];
+  uint32_t a_mask = 0u;
+#pragma unroll
+  for (int rp = 0; rp < 2; ++rp) {
+    uint32_t r = rp * 32u + static_cast<uint32_t>(ar_base);
+    bool ok = (r < m_valid);
+    if (ok) a_mask |= (1u << rp);
+    uint32_t rr = ok ? r : 0u;
+    a_off[rp] = rr * static_cast<uint32_t>(K) + static_cast<uint32_t>(ac * 8);
+  }
+
+  const int br = tid >> 1;
+  const int bh = tid & 1;
+  uint32_t bgn = min(n0 + static_cast<uint32_t>(br), static_cast<uint32_t>(N - 1));
+  uint32_t b_off = bgn * static_cast<uint32_t>(k_half) + static_cast<uint32_t>(bh * 16);
+  uint32_t s_off = bgn * static_cast<uint32_t>(s_stride);
+
+  const int phase0 = (nblk2 > 8) ? static_cast<int>((td.n_tile_idx * 5u) & 7u) : 0;
+  auto kb_at = [&](int k) -> int { int v = k + phase0; return v >= nblk2 ? (v - nblk2) : v; };
+
+  u32x4 a_reg[2], b_reg;
+  uint8_t s_reg;
+  {
+    const int k0 = kb_at(0);
+    const uint32_t ak = static_cast<uint32_t>(k0 * 64);
+    const uint32_t bk = static_cast<uint32_t>(k0 * 32);
+    const int sk = k0 * 2 + bh;
+    a_reg[0] = *reinterpret_cast<const u32x4*>(x_base + a_off[0] + ak);
+    a_reg[1] = (!half_m) ? *reinterpret_cast<const u32x4*>(x_base + a_off[1] + ak) : u32x4{0,0,0,0};
+    const uint8_t* bp = w_code + b_off + bk;
+    b_reg = nt_w ? nt_load_b128(bp) : *reinterpret_cast<const u32x4*>(bp);
+    s_reg = read_scale_e8m0_coh(w_scale + s_off, sk, pal32);
+  }
+
+  struct FragPack { u32x4 lo, hi; };
+
+#pragma unroll 1
+  for (int kb = 0; kb < nblk2; ++kb) {
+    const u32x4 z{0, 0, 0, 0};
+    *reinterpret_cast<u32x4*>(&smem.mm.a[ar_base][ac * 8]) = (a_mask & 1u) ? a_reg[0] : z;
+    if (!half_m) *reinterpret_cast<u32x4*>(&smem.mm.a[32 + ar_base][ac * 8]) = (a_mask & 2u) ? a_reg[1] : z;
+    {
+      uint32_t h_lo, h_hi, l_lo, l_hi, p0, p1, p2, p3;
+      make_e2m1_scaled_tables(s_reg, h_lo, h_hi, l_lo, l_hi);
+      u32x4* dstB = reinterpret_cast<u32x4*>(&smem.mm.b[br][bh * 32]);
+      unpack_e2m1_8_scaled_v2(b_reg[0], h_lo, h_hi, l_lo, l_hi, p0, p1, p2, p3); dstB[0] = u32x4{p0,p1,p2,p3};
+      unpack_e2m1_8_scaled_v2(b_reg[1], h_lo, h_hi, l_lo, l_hi, p0, p1, p2, p3); dstB[1] = u32x4{p0,p1,p2,p3};
+      unpack_e2m1_8_scaled_v2(b_reg[2], h_lo, h_hi, l_lo, l_hi, p0, p1, p2, p3); dstB[2] = u32x4{p0,p1,p2,p3};
+      unpack_e2m1_8_scaled_v2(b_reg[3], h_lo, h_hi, l_lo, l_hi, p0, p1, p2, p3); dstB[3] = u32x4{p0,p1,p2,p3};
+    }
+
+    if (kb + 1 < nblk2) {
+      const int nk = kb_at(kb + 1);
+      const uint32_t ak = static_cast<uint32_t>(nk * 64);
+      const uint32_t bk = static_cast<uint32_t>(nk * 32);
+      const int sk = nk * 2 + bh;
+      a_reg[0] = *reinterpret_cast<const u32x4*>(x_base + a_off[0] + ak);
+      if (!half_m) a_reg[1] = *reinterpret_cast<const u32x4*>(x_base + a_off[1] + ak);
+      const uint8_t* bp = w_code + b_off + bk;
+      b_reg = nt_w ? nt_load_b128(bp) : *reinterpret_cast<const u32x4*>(bp);
+      s_reg = read_scale_e8m0_coh(w_scale + s_off, sk, pal32);
+    }
+
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+
+    if (!half_m || wm == 0) {
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        const int kk = ks * 16;
+        const u32x4* ap0 = reinterpret_cast<const u32x4*>(&smem.mm.a[wm + 0  + lane16][kk]);
+        const u32x4* ap1 = reinterpret_cast<const u32x4*>(&smem.mm.a[wm + 16 + lane16][kk]);
+        const u32x4* bp0 = reinterpret_cast<const u32x4*>(&smem.mm.b[wn + 0  + lane16][kk]);
+        const u32x4* bp1 = reinterpret_cast<const u32x4*>(&smem.mm.b[wn + 16 + lane16][kk]);
+        bf16x16 fa0  = __builtin_bit_cast(bf16x16, FragPack{ap0[0], ap0[1]});
+        bf16x16 fa1  = __builtin_bit_cast(bf16x16, FragPack{ap1[0], ap1[1]});
+        bf16x16 fb_c = __builtin_bit_cast(bf16x16, FragPack{bp0[0], bp0[1]});
+        bf16x16 fb_n = __builtin_bit_cast(bf16x16, FragPack{bp1[0], bp1[1]});
+        __builtin_amdgcn_sched_barrier(0);
+        acc[0][0] = wmma_bf16_safe(fa0, fb_c, acc[0][0]);
+        acc[1][0] = wmma_bf16_safe(fa1, fb_c, acc[1][0]);
+        __builtin_amdgcn_sched_barrier(0);
+        acc[0][1] = wmma_bf16_safe(fa0, fb_n, acc[0][1]);
+        acc[1][1] = wmma_bf16_safe(fa1, fb_n, acc[1][1]);
+      }
+    }
+
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+  }
+
+  if (tid < static_cast<int>(m_valid)) {
+    smem.ep.dst_r[tid] = static_cast<int32_t>(
+        coh_load_u32(reinterpret_cast<const uint32_t*>(&slot_row_idxs[td.row_idx_off + tid])));
+    uint32_t rw_u = coh_load_u32(reinterpret_cast<const uint32_t*>(&route_wts[td.row_idx_off + tid]));
+    smem.ep.rw[tid] = __uint_as_float(rw_u);
+  }
+#pragma unroll
+  for (int pass = 0; pass < 2; ++pass) {
+    const int r_base = pass * 32;
+    if (r_base >= static_cast<int>(m_valid)) break;
+    if (pass > 0) asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    if ((wave >> 2) == pass) {
+#pragma unroll
+      for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int r_loc = mi * 16 + e * 2 + l_half;
+          smem.ep.out[r_loc][wn + 0  + lane16] = acc[mi][0][e];
+          smem.ep.out[r_loc][wn + 16 + lane16] = acc[mi][1][e];
+        }
+      }
+    }
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+    for (int r_loc = wave; r_loc < 32; r_loc += 8) {
+      const int gm = r_base + r_loc;
+      if (gm < static_cast<int>(m_valid)) {
+        const int dst_slot = __builtin_amdgcn_readfirstlane(smem.ep.dst_r[gm]);
+        const float rw     = __uint_as_float(__builtin_amdgcn_readfirstlane(__float_as_uint(smem.ep.rw[gm])));
+        float* dst_row     = y_slots_f32 + (size_t)dst_slot * N + n0;
+        const float* src_lds = &smem.ep.out[r_loc][0];
+#pragma unroll
+        for (int c = 0; c < 128; c += 32) {
+          const int col = c + lane;
+          if (n0 + static_cast<uint32_t>(col) < static_cast<uint32_t>(N)) {
+            dst_row[col] = rw * src_lds[col];
+          }
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 void launch_mxfp4_gemv(

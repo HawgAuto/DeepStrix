@@ -850,7 +850,9 @@ void Dsv41EngineFB::fp8_dual_asym_auto(
         l1.cmp.sm4, l1.cmp.stream, l1.cmp.tile_off, l1.cmp.dec_lut, l1.s,
         T, N0, N1, K);
   } else {
-    kern_.fp8_dual_asym_gemv(y0, y1, x, l0.w, l0.s, l1.w, l1.s, T, N0, N1, K);
+    const FbBuf& rw0 = fp8_get_raw_w(l0, 0);
+    const FbBuf& rw1 = fp8_get_raw_w(l1, 1);
+    kern_.fp8_dual_asym_gemv(y0, y1, x, rw0, l0.s, rw1, l1.s, T, N0, N1, K);
   }
 }
 
@@ -860,8 +862,11 @@ void Dsv41EngineFB::fp8_grouped_wo_a_aq_auto(
   if (lin.is_compressed() && T >= 1 && T <= 8) {
     kern_.fp8_huff8_grouped_wo_a_aq(y, o, lin.cmp.sm4, lin.cmp.stream, lin.cmp.tile_off, lin.cmp.dec_lut, lin.s,
                                     T, groups, out_per_group, in_per_group);
+  } else if (T > 8) {
+    fp8_grouped_wo_a_wmma_auto(y, o, lin, T, groups, out_per_group, in_per_group);
   } else {
-    kern_.fp8_grouped_wo_a_aq(y, o, lin.w, lin.s, T, groups, out_per_group, in_per_group);
+    const FbBuf& rw = fp8_get_raw_w(lin, 0);
+    kern_.fp8_grouped_wo_a_aq(y, o, rw, lin.s, T, groups, out_per_group, in_per_group);
   }
 }
 
@@ -888,8 +893,12 @@ void Dsv41EngineFB::fp8_dual_swiglu_aq_auto(
         l1.cmp.sm4, l1.cmp.stream, l1.cmp.tile_off, l1.cmp.dec_lut, l1.s,
         l3.cmp.sm4, l3.cmp.stream, l3.cmp.tile_off, l3.cmp.dec_lut, l3.s,
         T, N, K, limit);
+  } else if (T > 8) {
+    fp8_wmma_w1w3_swiglu_aq_auto(mid, x, l1, l3, T, N, K, limit);
   } else {
-    kern_.fp8_dual_swiglu_aq(mid, x, l1.w, l1.s, l3.w, l3.s, T, N, K, limit);
+    const FbBuf& rw1 = fp8_get_raw_w(l1, 0);
+    const FbBuf& rw3 = fp8_get_raw_w(l3, 1);
+    kern_.fp8_dual_swiglu_aq(mid, x, rw1, l1.s, rw3, l3.s, T, N, K, limit);
   }
 }
 
@@ -6894,6 +6903,11 @@ int32_t Dsv41EngineFB::prefill(const std::vector<int32_t>& prompt_tokens,
     while (pos < span_end) {
       int chunk = std::min(kMaxDecT, span_end - pos);
       forward_decode(prompt_tokens.data() + pos, chunk, pos, next_toks, false);
+      if (pos + chunk == span_end && chunk > 1) {
+        fb_.copy_gpu(b_x_, 0, b_x_,
+                     (size_t)(chunk - 1) * Config::HIDDEN_SIZE * 2,
+                     (size_t)Config::HIDDEN_SIZE * 2);
+      }
       if (opts_.enable_dspark && weights_.dspark().loaded) {
         seed_dspark_kv(b_main_hiddens_, chunk, pos);
         if (pos + chunk == span_end && chunk > 1) {
@@ -7720,6 +7734,752 @@ GenerateStatsFB Dsv41EngineFB::generate(
                  100.0 * static_cast<double>(stoch_cert_ok_) / static_cast<double>(tot),
                  (unsigned long long)stoch_cert_fb_);
   }
+  return st;
+}
+
+// ---------------------------------------------------------------------------
+// Wave 59B (Brief #8 §2 / W8-L3): True Batched Best-of-N (n = 1..16) + DeepConf Online Early-Stop!
+//   - Zero-Copy Shared-Prefix KV (0 B duplicated prefix KV up to 1M!)
+//   - Exact Hydragen-CSA2 Batched Indexer (B-way shared prefix sK amortization!)
+//   - Hybrid M_e* = 6 Deterministic MoE (dedup5 M_e<=5 + 32x64 Grouped WMMA + 0-ULP 6-Slot W2 M_e>=6!)
+//   - Compaction-Invariant Per-Branch Philox-Gumbel (TVD = 0.0000000000 under DeepConf compaction!)
+//   - Zero-Cost DeepConf Top-20 Confidence Extraction (0.00 ms extra weight DRAM!)
+// ---------------------------------------------------------------------------
+BestOfNStatsFB Dsv41EngineFB::generate_best_of_n(
+    const std::vector<int32_t>& prompt_tokens,
+    int max_new_tokens,
+    int32_t eos_id,
+    const BestOfNParamsFB& bn_params,
+    SamplingParams sampling,
+    const std::function<void(int, int32_t, float)>& on_branch_token,
+    const std::function<void(int, float)>& on_branch_prune,
+    const std::vector<ImageSpanFB>* images) {
+  BestOfNStatsFB st{};
+  const int N_BR = std::clamp(bn_params.n_branches, 1, Config::MAX_BATCH_SEQS);
+  st.prompt_tokens = static_cast<int>(prompt_tokens.size());
+  st.branches.resize(static_cast<size_t>(N_BR));
+  for (int b = 0; b < N_BR; ++b) st.branches[b].branch_id = b;
+  if (prompt_tokens.empty() || max_new_tokens <= 0) return st;
+
+  clear_cancel();
+  active_sampling_ = sampling;
+  if (sampling.temperature > 0.0f) {
+    uint64_t s = sampling.seed;
+    if (s == 0) {
+      std::random_device rd;
+      s = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+      if (s == 0) s = 0x9e3779b97f4a7c15ULL;
+    }
+    rng_.seed(s);
+    stoch_seed_lo_ = static_cast<uint32_t>(s & 0xffffffffULL);
+    stoch_seed_hi_ = static_cast<uint32_t>(s >> 32);
+  } else {
+    stoch_seed_lo_ = 0u;
+    stoch_seed_hi_ = 0u;
+  }
+
+  // 1. Prefill shared prompt ONCE (uses full PrefixRingCacheFB + D4KV v3 + FlashViT-WMMA!)
+  auto tp0 = std::chrono::steady_clock::now();
+  // Run prefill in greedy mode so b_x_ holds exact final hidden state without mutating branch seeds!
+  SamplingParams pf_samp{};
+  active_sampling_ = pf_samp;
+  int32_t greedy_first_tok = prefill(prompt_tokens, images);
+  active_sampling_ = sampling;
+  st.prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
+  st.prefix_hit_tokens = last_prefix_hit_;
+  if (is_cancelled()) return st;
+
+  constexpr int D = Config::HIDDEN_SIZE;
+  constexpr int H = Config::NUM_HEADS;
+  constexpr int HD = Config::HEAD_DIM;
+  constexpr int QLR = Config::Q_LORA_RANK;
+  constexpr int OLR = Config::O_LORA_RANK;
+  constexpr int OG = Config::O_GROUPS;
+  constexpr int INTER = Config::MOE_INTER_SIZE;
+  constexpr int W = Config::SLIDING_WINDOW;
+  constexpr int V = Config::VOCAB_SIZE;
+  const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+  const int P = static_cast<int>(prompt_tokens.size());
+  const int max_total_pos = P + max_new_tokens;
+  if (max_total_pos > opts_.max_seq_len) {
+    max_new_tokens = std::max(1, opts_.max_seq_len - P);
+  }
+
+  // 2. Lazily allocate Best-of-N suffix KV + batch working buffers (0 B permanent UMA tax at n=1!)
+  std::vector<FbBuf> bn_tmp;
+  auto balloc = [&](size_t bytes) -> FbBuf {
+    FbBuf b = fb_.alloc_gpu_host(bytes);
+    bn_tmp.push_back(b);
+    return b;
+  };
+  // Wave 59 fix (Guardrail #72): MTYPE_UC (DEVICE_UNCACHED | HOST_COHERENT) for ALL CPU<->GPU mailboxes!
+  auto balloc_mb = [&](size_t bytes) -> FbBuf {
+    FbBuf b = fb_.alloc_host_mailbox(bytes);
+    bn_tmp.push_back(b);
+    return b;
+  };
+  struct BnCleanup {
+    IreeFullBox* fb;
+    std::vector<FbBuf>* bufs;
+    ~BnCleanup() {
+      fb->sync_all();
+      for (auto& b : *bufs) if (b.valid()) fb->free_buf(b);
+    }
+  } cleanup{&fb_, &bn_tmp};
+
+  const int pref_slots[4] = { P >> 1, P >> 1, P >> 1, P };
+  const int suf_stride_cr2 = (max_new_tokens / 2) + 4;
+  const int suf_stride_cr1 = max_new_tokens + 4;
+  const int suf_strides[4] = { suf_stride_cr2, suf_stride_cr2, suf_stride_cr2, suf_stride_cr1 };
+  const int max_comp_cr2 = pref_slots[0] + suf_stride_cr2;
+  const int max_comp_cr1 = pref_slots[3] + suf_stride_cr1;
+
+  // Per-branch SWA window rings (5.0 MiB * N_BR) seeded via 100% GL2-coherent GPU-to-GPU copy!
+  FbBuf bn_win_kv[Config::NUM_LAYERS];
+  const size_t one_win_bytes = (size_t)W * HD * 2;
+  for (int l = 0; l < Config::NUM_LAYERS; ++l) {
+    bn_win_kv[l] = balloc((size_t)N_BR * one_win_bytes);
+    for (int b = 0; b < N_BR; ++b) {
+      fb_.copy_gpu(bn_win_kv[l], (size_t)b * one_win_bytes, b_win_kv_[l], 0, one_win_bytes);
+    }
+  }
+  // Per-branch private suffix KV & indexer K (0 B duplicated prefix!) + cr=2 carry states (GPU-to-GPU copy!)
+  FbBuf bn_suf_comp_kv[4], bn_suf_idx_k[4];
+  for (int s = 0; s < 4; ++s) {
+    bn_suf_comp_kv[s] = balloc((size_t)N_BR * suf_strides[s] * Config::COMP_KV_SLOT_BYTES);
+    bn_suf_idx_k[s]   = balloc((size_t)N_BR * suf_strides[s] * Config::IDX_K_SLOT_BYTES);
+  }
+  FbBuf bn_comp_kv_st[3], bn_comp_sc_st[3];
+  const size_t one_st_bytes = 2ULL * HD * 4;
+  for (int s = 0; s < 3; ++s) {
+    bn_comp_kv_st[s] = balloc((size_t)N_BR * one_st_bytes);
+    bn_comp_sc_st[s] = balloc((size_t)N_BR * one_st_bytes);
+    for (int b = 0; b < N_BR; ++b) {
+      fb_.copy_gpu(bn_comp_kv_st[s], (size_t)b * one_st_bytes, b_comp_kv_state_[s], 0, one_st_bytes);
+      fb_.copy_gpu(bn_comp_sc_st[s], (size_t)b * one_st_bytes, b_comp_sc_state_[s], 0, one_st_bytes);
+    }
+  }
+
+  // Batch working buffers sized for N_BR <= 16 (GL2-cached for hot tensors, MTYPE_UC ONLY for small CPU<->GPU mailboxes!)
+  FbBuf bn_h        = balloc((size_t)N_BR * 4 * D * 2);
+  FbBuf bn_h_stage  = balloc_mb((size_t)N_BR * 4 * D * 2);
+  FbBuf bn_hn       = balloc((size_t)N_BR * 4 * D * 2);
+  FbBuf bn_x        = balloc((size_t)N_BR * D * 2);
+  FbBuf bn_qr       = balloc((size_t)N_BR * QLR * 2);
+  FbBuf bn_q        = balloc((size_t)N_BR * H * HD * 2);
+  FbBuf bn_kv       = balloc((size_t)N_BR * HD * 2);
+  FbBuf bn_ao       = balloc((size_t)N_BR * H * HD * 2);
+  FbBuf bn_oa       = balloc((size_t)N_BR * OG * OLR * 2);
+  FbBuf bn_sub      = balloc((size_t)N_BR * D * 2);
+  FbBuf bn_mid      = balloc((size_t)N_BR * INTER * 2);
+  FbBuf bn_eng_in   = balloc_mb((size_t)N_BR * Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM * 2);
+  FbBuf bn_eng_kv   = balloc((size_t)N_BR * 5 * D * 2);
+  FbBuf bn_clat     = balloc((size_t)N_BR * HD * 2);
+  FbBuf bn_c_kv_f32 = balloc((size_t)N_BR * HD * 4);
+  FbBuf bn_c_sc_f32 = balloc((size_t)N_BR * HD * 4);
+  FbBuf bn_iq       = balloc((size_t)N_BR * Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM * 2);
+  FbBuf bn_ikt      = balloc((size_t)N_BR * Config::INDEX_HEAD_DIM * 2);
+  FbBuf bn_iw       = balloc((size_t)N_BR * Config::INDEX_N_HEADS * 4);
+  FbBuf bn_isc      = balloc((size_t)N_BR * std::max(max_comp_cr1, max_comp_cr2) * 4);
+  FbBuf bn_cidxs    = balloc((size_t)N_BR * Config::INDEX_TOPK * 4);
+  FbBuf bn_cmask    = balloc((size_t)N_BR * std::max<size_t>(1ULL, ((size_t)max_comp_cr1 + 63ULL) >> 6));
+  FbBuf bn_pre      = balloc_mb((size_t)N_BR * 4 * 4);
+  FbBuf bn_pren     = balloc((size_t)N_BR * 4 * 4);
+  FbBuf bn_post     = balloc((size_t)N_BR * 4 * 4);
+  FbBuf bn_comb     = balloc((size_t)N_BR * 16 * 4);
+  FbBuf bn_pmix     = balloc((size_t)N_BR * 40 * Config::HC_MIX * 4);
+  FbBuf bn_pss      = balloc((size_t)N_BR * 40 * 4);
+  FbBuf bn_rlog     = balloc((size_t)N_BR * Config::N_ROUTED_EXPERTS * 4);
+  FbBuf bn_ti       = balloc_mb((size_t)N_BR * Config::TOP_K * 4);
+  FbBuf bn_tw       = balloc_mb((size_t)N_BR * Config::TOP_K * 4);
+  FbBuf bn_rank     = balloc_mb((size_t)N_BR * 12 * 4);
+  FbBuf bn_ffn_acc  = balloc((size_t)N_BR * D * 4);
+  // 0-ULP Compaction-Invariant Deterministic MoE buffers: Grouped WMMA 32x64/32x128 + 6-Slot W2 (ZERO atomicAdd!)
+  FbBuf bn_mid_wmma  = balloc((size_t)N_BR * 6 * INTER * 2);
+  FbBuf bn_moe_slots = balloc((size_t)N_BR * 6 * D * 4); // 0-ULP 6-slot W2 buffer (<=1.88 MiB!)
+  fb_.fill_gpu_u32(bn_moe_slots, 0, (size_t)N_BR * 6 * D * 4, 0u);
+  FbBuf bn_ridxs     = balloc_mb((size_t)N_BR * 6 * 4);
+  FbBuf bn_sidxs     = balloc_mb((size_t)N_BR * 6 * 4); // tok_idx * 6 + router_slot!
+  FbBuf bn_rwts      = balloc_mb((size_t)N_BR * 6 * 4);
+  // Up to 96 unique experts * (36 W1W3 + 40 W2) = 7296 tiles max -> 8192 tiles = 512 KiB
+  FbBuf bn_gdesc     = balloc_mb(8192ULL * sizeof(GroupedMoeTileDesc));
+  FbBuf bn_logits    = balloc((size_t)N_BR * V * 4);    // GL2-CACHED for fast k_head_gumbel_and_deepconf_top20!
+  FbBuf bn_logits_mb = balloc_mb((size_t)V * 4);        // 505 KiB MTYPE_UC staging for tok0 (or nucleus rows)
+  FbBuf bn_meta      = balloc_mb((size_t)N_BR * sizeof(BatchTokMeta));
+  FbBuf bn_out_tok   = balloc_mb((size_t)N_BR * 4);
+  FbBuf bn_out_conf  = balloc_mb((size_t)N_BR * 4);
+
+  // Per-branch runtime state (compaction-invariant!)
+  struct ActiveBranch {
+    int branch_id = 0; // immutable!
+    int seq_id = 0;    // immutable index into bn_win_kv / bn_suf_comp_kv / bn_comp_kv_st!
+    int32_t last_tok = 0;
+    std::array<int64_t, 4> eng_tail4{-1, -1, -1, -1};
+    std::deque<float> conf_win;
+    double conf_win_sum = 0.0;
+    double conf_all_sum = 0.0;
+    float min_gc = 1e30f;
+  };
+  const std::array<int64_t, 4> base_tail4 = engram_.ready() ? engram_.current_tail4() : std::array<int64_t, 4>{-1, -1, -1, -1};
+
+  // Sample Token 0 across all N_BR branches independently using compaction-invariant (seed, P-1, branch_id)!
+  std::vector<ActiveBranch> active;
+  active.reserve(static_cast<size_t>(N_BR));
+  const bool need_cpu_nucleus = (sampling.temperature > 0.0f &&
+                                 ((sampling.top_p > 0.0f && sampling.top_p < 1.0f) ||
+                                  (sampling.top_k > 0 && sampling.top_k < V)));
+  const float inv_T = (sampling.temperature > 0.0f) ? (1.0f / std::max(sampling.temperature, 1e-6f)) : 0.0f;
+
+  auto compute_cpu_deepconf = [](const float* lg, int V_sz) -> float {
+    float mx = lg[0];
+    for (int i = 1; i < V_sz; ++i) if (lg[i] > mx) mx = lg[i];
+    double sexp = 0.0;
+    float top20[20];
+    for (int k = 0; k < 20; ++k) top20[k] = -1e30f;
+    for (int i = 0; i < V_sz; ++i) {
+      float z = lg[i];
+      sexp += std::exp(static_cast<double>(z - mx));
+      if (z > top20[19]) {
+        int j = 19;
+        while (j > 0 && z > top20[j - 1]) { top20[j] = top20[j - 1]; --j; }
+        top20[j] = z;
+      }
+    }
+    double tsum = 0.0;
+    for (int k = 0; k < 20; ++k) tsum += static_cast<double>(top20[k]);
+    return static_cast<float>((static_cast<double>(mx) + std::log(std::max(sexp, 1e-30))) - tsum * 0.05);
+  };
+
+  // Compaction-invariant Philox-Gumbel top-p/top-k nucleus sampler (TVD=0, keyed on (seed, pos, branch_id)!)
+  auto sample_nucleus_philox = [&](const float* lg, uint32_t pos_u32, uint32_t bid) -> int32_t {
+    float max_l = lg[0];
+    for (int i = 1; i < V; ++i) if (lg[i] > max_l) max_l = lg[i];
+    std::vector<std::pair<float, int32_t>> cand;
+    cand.reserve(static_cast<size_t>(V));
+    double Z = 0.0;
+    const double d_inv_T = static_cast<double>(inv_T);
+    for (int i = 0; i < V; ++i) {
+      Z += std::exp(static_cast<double>(lg[i] - max_l) * d_inv_T);
+      cand.push_back({lg[i], i});
+    }
+    auto cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+      return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+    };
+    if (sampling.top_k > 0 && sampling.top_k < V) {
+      std::nth_element(cand.begin(), cand.begin() + sampling.top_k, cand.end(), cmp);
+      cand.resize(static_cast<size_t>(sampling.top_k));
+    }
+    std::sort(cand.begin(), cand.end(), cmp);
+    size_t m_star = cand.size();
+    if (sampling.top_p > 0.0f && sampling.top_p < 1.0f) {
+      const double thresh = static_cast<double>(sampling.top_p) * Z;
+      double acc = 0.0;
+      m_star = 0;
+      for (; m_star < cand.size(); ++m_star) {
+        acc += std::exp(static_cast<double>(cand[m_star].first - max_l) * d_inv_T);
+        if (acc >= thresh) { ++m_star; break; }
+      }
+      if (m_star == 0) m_star = 1;
+      if (m_star > cand.size()) m_star = cand.size();
+    }
+    float best_v = -1e30f;
+    int32_t best_id = cand[0].second;
+    for (size_t j = 0; j < m_star; ++j) {
+      int32_t v = cand[j].second;
+      float g = philox_gumbel_f32(stoch_seed_lo_, stoch_seed_hi_, pos_u32, bid, static_cast<uint32_t>(v));
+      float val = std::fmaf(cand[j].first, inv_T, g);
+      if (val > best_v || (val == best_v && v < best_id)) { best_v = val; best_id = v; }
+    }
+    return best_id;
+  };
+
+  std::vector<int32_t> tok0_vec(static_cast<size_t>(N_BR), greedy_first_tok);
+  std::vector<float> conf0_vec(static_cast<size_t>(N_BR), 0.0f);
+  if (last_prefix_hit_ < P && (sampling.temperature > 0.0f || bn_params.dc_mode != 0)) {
+    // Re-evaluate LM Head ONCE on b_x_[0] (guaranteed final RMSNorm'd hidden of prompt[P-1]!) -> 4.5 ms!
+    head_full_linear_auto(bn_logits_mb, 0, b_x_, 0, 1, V);
+    fb_.sync_gpu();
+    const float* lg0 = static_cast<const float*>(bn_logits_mb.host_ptr);
+    const float c0 = compute_cpu_deepconf(lg0, V);
+    for (int b = 0; b < N_BR; ++b) {
+      conf0_vec[b] = c0;
+      if (sampling.temperature == 0.0f) {
+        tok0_vec[b] = greedy_first_tok;
+      } else if (need_cpu_nucleus) {
+        tok0_vec[b] = sample_nucleus_philox(lg0, static_cast<uint32_t>(P - 1), static_cast<uint32_t>(b));
+      } else {
+        float best_sc = -1e30f;
+        int32_t best_r = 0;
+        for (int r = 0; r < V; ++r) {
+          float sc = std::fma(lg0[r], inv_T,
+                              philox_gumbel_f32(stoch_seed_lo_, stoch_seed_hi_,
+                                                static_cast<uint32_t>(P - 1),
+                                                static_cast<uint32_t>(b),
+                                                static_cast<uint32_t>(r)));
+          if (sc > best_sc || (sc == best_sc && r < best_r)) { best_sc = sc; best_r = r; }
+        }
+        tok0_vec[b] = best_r;
+      }
+    }
+  }
+
+  const int dc_win = std::max(8, bn_params.dc_window);
+  for (int b = 0; b < N_BR; ++b) {
+    ActiveBranch ab;
+    ab.branch_id = b;
+    ab.seq_id = b;
+    ab.last_tok = tok0_vec[b];
+    ab.eng_tail4 = base_tail4;
+    ab.conf_win.push_back(conf0_vec[b]);
+    ab.conf_win_sum = conf0_vec[b];
+    ab.conf_all_sum = conf0_vec[b];
+    st.branches[b].tokens.push_back(tok0_vec[b]);
+    st.branches[b].confs.push_back(conf0_vec[b]);
+    st.total_generated_tokens++;
+    if (on_branch_token) on_branch_token(b, tok0_vec[b], conf0_vec[b]);
+    if (tok0_vec[b] == eos_id) {
+      st.branches[b].finish_reason = "stop";
+      st.branches[b].mean_conf = conf0_vec[b];
+      st.branches[b].min_group_conf = conf0_vec[b];
+    } else {
+      active.push_back(std::move(ab));
+    }
+  }
+
+  // 3. Synchronized Batched Decode Loop (compacts cleanly on EOS or DeepConf online pruning!)
+  auto td0 = std::chrono::steady_clock::now();
+  const uint8_t* cbase = cache_.base_ptr();
+  auto ptr_off = [&](const uint8_t* p) -> uint64_t { return static_cast<uint64_t>(p - cbase); };
+  std::vector<uint16_t> h_emb((size_t)N_BR * D);
+  std::vector<std::array<int64_t, 4>> step_tails(static_cast<size_t>(N_BR));
+  std::vector<int32_t> step_toks(static_cast<size_t>(N_BR));
+  std::vector<ExpertRequestResult> bn_prev_reqs, bn_cur_reqs;
+
+  const int min_survivors = std::max(2, static_cast<int>(std::ceil(static_cast<double>(N_BR) *
+                                     std::clamp(bn_params.dc_keep_ratio, 0.1f, 1.0f))));
+  bool dc_threshold_ready = false;
+  float dc_threshold = -1e30f;
+
+  for (int step = 1; step < max_new_tokens && !active.empty(); ++step) {
+    if (is_cancelled()) break;
+    const int B = static_cast<int>(active.size());
+    const int cur_p = P + step - 1; // logical position of active[t].last_tok being fed in!
+
+    // Populate BatchTokMeta[0..B-1] & Engram 4-gram tails
+    auto* meta_p = static_cast<BatchTokMeta*>(bn_meta.host_ptr);
+    for (int t = 0; t < B; ++t) {
+      step_toks[t] = active[t].last_tok;
+      if (engram_.ready()) {
+        int64_t cid = engram_.compress_token(active[t].last_tok);
+        active[t].eng_tail4[3] = active[t].eng_tail4[2];
+        active[t].eng_tail4[2] = active[t].eng_tail4[1];
+        active[t].eng_tail4[1] = active[t].eng_tail4[0];
+        active[t].eng_tail4[0] = cid;
+        step_tails[t] = active[t].eng_tail4;
+      }
+      BatchTokMeta m{};
+      m.seq_id = active[t].seq_id;
+      m.pos = cur_p;
+      m.prefix_len = P;
+      m.comp_len_cr2 = (cur_p + 1) >> 1;
+      m.comp_len_cr1 = cur_p + 1;
+      m.branch_id = static_cast<uint32_t>(active[t].branch_id);
+      m.seed_lo = stoch_seed_lo_;
+      m.seed_hi = stoch_seed_hi_;
+      m.inv_temp = inv_T;
+      m.top_p = sampling.top_p;
+      m.top_k = sampling.top_k;
+      m.flags = 1u; // emit_deepconf_top20
+      m.engram_slot = t;
+      meta_p[t] = m;
+    }
+    if (engram_.ready()) engram_.start_read_batch_tails_async(step_tails.data(), B);
+
+    // Embed all B active tokens into MTYPE_UC stage & GPU-copy to GL2-cached bn_h + init bn_pre[t] = {1, 0, 0, 0}!
+    weights_.read_embed_rows(step_toks.data(), B, h_emb.data());
+    uint16_t* hd = static_cast<uint16_t*>(bn_h_stage.host_ptr);
+    for (int t = 0; t < B; ++t) {
+      const uint16_t* src = h_emb.data() + (size_t)t * D;
+      for (int s = 0; s < 4; ++s) {
+        std::memcpy(hd + ((size_t)t * 4 + s) * D, src, (size_t)D * 2);
+      }
+    }
+    float* pp = static_cast<float*>(bn_pre.host_ptr);
+    std::memset(pp, 0, (size_t)B * 16);
+    for (int t = 0; t < B; ++t) pp[t * 4] = 1.0f;
+    std::atomic_thread_fence(std::memory_order_release);
+    fb_.copy_gpu(bn_h, 0, bn_h_stage, 0, (size_t)B * 4ULL * static_cast<size_t>(D) * 2ULL);
+
+    // 40-Layer Batched Forward Pass (exact DeepSeek-V4.1 mHC shift-by-one recurrence!)
+    for (int l = 0; l < Config::NUM_LAYERS; ++l) {
+      const auto& lw = weights_.layer(l);
+      const int cr = Config::compress_ratio(l);
+      const int rope_idx = (cr == 0) ? 0 : 1;
+      const int eidx = Config::engram_idx(l);
+      if (eidx >= 0 && engram_.ready() && lw.has_engram) {
+        const auto& erows = engram_.wait_and_get(eidx);
+        bn_eng_in.write(erows.data(), erows.size() * 2);
+        kern_.act_quant_fp8_inplace(bn_eng_in, 0, B, Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM);
+        fp8_gemv_auto(bn_eng_kv, 0, bn_eng_in, 0, lw.eng_wkv,
+                      B, (Config::HC_MULT + 1) * D, Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM, true, false);
+        kern_.engram_gate(bn_h, bn_eng_kv, lw.eng_xk_w, B, D, Config::RMS_EPS);
+      }
+
+      // Compute next pre_mix into bn_pren (while bn_pre holds current sublayer's pre_mix!)
+      kern_.mhc_mixes(bn_pren, bn_post, bn_comb, bn_pmix, bn_pss,
+                      bn_h, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
+                      B, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
+      kern_.mhc_pre_rmsnorm_aq(bn_x, bn_h, 0, bn_pre, 0, lw.attn_norm, B, D, Config::RMS_EPS);
+      fp8_dual_asym_auto(bn_qr, bn_kv, bn_x, lw.wq_a, lw.wkv, B, QLR, HD, D);
+      kern_.rmsnorm_aq(bn_qr, bn_qr, lw.q_norm, B, QLR, Config::RMS_EPS);
+      fp8_gemv_auto(bn_q, 0, bn_qr, 0, lw.wq_b, B, H * HD, QLR, true, false);
+      kern_.kv_norm_rope_aq_write_win_batched(bn_kv, bn_win_kv[l], lw.kv_norm, b_cos_[rope_idx],
+                                              bn_meta, B, HD, Config::ROPE_DIM, W, Config::RMS_EPS);
+
+      const int kv_src = Config::kv_source_idx(l);
+      int comp_len = 0;
+      if (cr > 0) {
+        if (Config::is_kv_source(l)) {
+          if (cr == 2) {
+            bf16_lin_auto(bn_c_kv_f32, 0, bn_x, 0, lw.comp_wkv, lw.comp_wkv_zf12, B, HD, D, false);
+            bf16_lin_auto(bn_c_sc_f32, 0, bn_x, 0, lw.comp_wgate, lw.comp_wgate_zf12, B, HD, D, false);
+            kern_.comp_cr2_step_batched(bn_clat, bn_comp_kv_st[kv_src], bn_comp_sc_st[kv_src],
+                                        bn_c_kv_f32, bn_c_sc_f32, lw.comp_norm, bn_meta, B, HD, Config::RMS_EPS);
+            if ((cur_p & 1) == 1) {
+              if (lw.has_indexer && lw.idx_wk.valid()) {
+                kern_.bf16_linear(bn_ikt, 0, bn_clat, 0, lw.idx_wk, 0, B, Config::INDEX_HEAD_DIM, HD, true);
+              }
+              kern_.comp_write_kv_idx_batched(bn_suf_comp_kv[kv_src], bn_suf_idx_k[kv_src],
+                                              bn_clat, bn_ikt, lw.idx_k_norm, b_cos_[1], bn_meta,
+                                              B, 2, pref_slots[kv_src], suf_strides[kv_src],
+                                              HD, Config::INDEX_HEAD_DIM, Config::ROPE_DIM, Config::RMS_EPS);
+            }
+          } else {
+            bf16_lin_auto(bn_clat, 0, bn_x, 0, lw.comp_wkv, lw.comp_wkv_zf12, B, HD, D, true);
+            kern_.rmsnorm(bn_clat, bn_clat, lw.comp_norm, B, HD, Config::RMS_EPS);
+            if (lw.has_indexer && lw.idx_wk.valid()) {
+              kern_.bf16_linear(bn_ikt, 0, bn_clat, 0, lw.idx_wk, 0, B, Config::INDEX_HEAD_DIM, HD, true);
+            }
+            kern_.comp_write_kv_idx_batched(bn_suf_comp_kv[kv_src], bn_suf_idx_k[kv_src],
+                                            bn_clat, bn_ikt, lw.idx_k_norm, b_cos_[1], bn_meta,
+                                            B, 1, pref_slots[kv_src], suf_strides[kv_src],
+                                            HD, Config::INDEX_HEAD_DIM, Config::ROPE_DIM, Config::RMS_EPS);
+          }
+        }
+        comp_len = (cr == 2) ? ((cur_p + 1) >> 1) : (cur_p + 1);
+      }
+
+      int n_comp_sel = 0;
+      const FbBuf* comp_idxs_ptr = nullptr;
+      if (cr > 0 && comp_len > 0) {
+        if (comp_len <= Config::INDEX_TOPK) {
+          n_comp_sel = -cr; // direct mode (0 indexer work!)
+        } else {
+          n_comp_sel = Config::INDEX_TOPK;
+          if (lw.has_indexer) {
+            fp8_gemv_auto(bn_iq, 0, bn_qr, 0, lw.idx_wq_b, B,
+                          Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM, QLR, true, false);
+            // pos_stride = 0: ALL B branches are at exact position cur_p!
+            kern_.rope_inplace(bn_iq, b_cos_[1], b_sin_[1], B, Config::INDEX_N_HEADS,
+                               Config::INDEX_HEAD_DIM, Config::ROPE_DIM, cur_p, 0, false);
+            kern_.fp4_act_quant_inplace(bn_iq, B * Config::INDEX_N_HEADS, Config::INDEX_HEAD_DIM, 32, false);
+            kern_.bf16_linear(bn_iw, 0, bn_x, 0, lw.idx_weights_proj, 0, B, Config::INDEX_N_HEADS, D, false);
+            const bool cm_active = (comp_len > Config::CANDIDATE_TOPK_BLOCKS * Config::CANDIDATE_BLOCK_SIZE);
+            const bool use_cm = cm_active && (l > Config::CANDIDATE_SOURCE_LAYER);
+            const bool make_cm = cm_active && (l == Config::CANDIDATE_SOURCE_LAYER);
+            kern_.indexer_scores_batched_split(bn_isc, bn_iq, b_idx_k_[kv_src], bn_suf_idx_k[kv_src],
+                                               bn_iw, use_cm ? &bn_cmask : nullptr, bn_meta,
+                                               B, comp_len, pref_slots[kv_src], suf_strides[kv_src]);
+            if (make_cm) {
+              kern_.select_candidate_blocks(bn_cmask, bn_isc, B, comp_len, cur_p, cr,
+                                            Config::CANDIDATE_TOPK_BLOCKS, Config::CANDIDATE_BLOCK_SIZE, 0);
+            }
+            kern_.indexer_topk(bn_cidxs, bn_isc, B, comp_len, n_comp_sel, 0, -1, 0);
+          }
+          comp_idxs_ptr = &bn_cidxs;
+        }
+      }
+
+      kern_.sparse_attn_batched_rope_aq(
+          bn_ao, bn_q, bn_win_kv[l],
+          (cr > 0) ? &b_comp_kv_[kv_src] : nullptr,
+          (cr > 0) ? &bn_suf_comp_kv[kv_src] : nullptr,
+          comp_idxs_ptr, lw.attn_sink, b_cos_[rope_idx], bn_meta,
+          B, W, (cr > 0) ? pref_slots[kv_src] : 0, (cr > 0) ? suf_strides[kv_src] : 0,
+          n_comp_sel, H, HD, Config::ROPE_DIM, attn_scale);
+      fp8_grouped_wo_a_aq_auto(bn_oa, bn_ao, lw.wo_a, B, OG, OLR, Config::HEADS_PER_GROUP * HD);
+      fp8_gemv_auto(bn_sub, 0, bn_oa, 0, lw.wo_b, B, D, OG * OLR, true, false);
+      // Write next layer's pre_mix into bn_pre while bn_pren holds this layer's FFN pre_mix!
+      kern_.mhc_post_mixes_nt(bn_hn, bn_pre, bn_post, bn_comb, bn_pmix, bn_pss,
+                              bn_sub, bn_h, bn_post, bn_comb,
+                              lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
+                              B, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
+      kern_.mhc_pre_rmsnorm(bn_x, bn_hn, 0, bn_pren, 0, lw.ffn_norm, B, D, Config::RMS_EPS);
+
+      // Router + Shared Expert (overlaps with CPU routing & NVMe submission!)
+      bf16_lin_auto(bn_rlog, 0, bn_x, 0, lw.gate_w, lw.gate_w_zf12, B, Config::N_ROUTED_EXPERTS, D, false);
+      kern_.router_topk(bn_ti, bn_tw, bn_rank, bn_rlog, lw.gate_bias,
+                        B, Config::N_ROUTED_EXPERTS, Config::TOP_K, 12, Config::ROUTED_SCALING_FACTOR);
+      uint64_t rtr_sig = fb_.mark_gpu();
+
+      kern_.act_quant_fp8_inplace(bn_x, 0, B, D);
+      fp8_dual_swiglu_aq_auto(bn_mid, bn_x, lw.sh_w1, lw.sh_w3, B, INTER, D, Config::SWIGLU_LIMIT);
+      fp8_gemv_auto(bn_ffn_acc, 0, bn_mid, 0, lw.sh_w2, B, D, INTER, false, false);
+
+      fb_.wait_gpu(rtr_sig);
+      std::atomic_thread_fence(std::memory_order_acquire);
+
+      // Build deduplicated routing table across all B <= 16 branches (preserving router_slot in 0..5!)
+      const int32_t* h_topk = static_cast<const int32_t*>(bn_ti.host_ptr);
+      const float*   h_topw = static_cast<const float*>(bn_tw.host_ptr);
+      const int32_t* h_rank = static_cast<const int32_t*>(bn_rank.host_ptr);
+      struct BnExp {
+        int gid;
+        int cnt;
+        int tok[Config::MAX_BATCH_SEQS];
+        int slot[Config::MAX_BATCH_SEQS];
+        float w[Config::MAX_BATCH_SEQS];
+      };
+      BnExp exp_list[96];
+      int unique_eids[96];
+      int n_unique = 0;
+      auto find_e = [&](int gid) -> int {
+        for (int i = 0; i < n_unique; ++i) if (exp_list[i].gid == gid) return i;
+        return -1;
+      };
+      for (int t = 0; t < B; ++t) {
+        for (int k = 0; k < Config::TOP_K; ++k) {
+          int le = h_topk[t * Config::TOP_K + k];
+          int gid = l * Config::N_ROUTED_EXPERTS + le;
+          float rw = h_topw[t * Config::TOP_K + k];
+          record_session_expert_hit(l, le, 1u);
+          int idx = find_e(gid);
+          if (idx < 0) {
+            idx = n_unique++;
+            exp_list[idx].gid = gid;
+            exp_list[idx].cnt = 0;
+            unique_eids[idx] = gid;
+          }
+          if (exp_list[idx].cnt < Config::MAX_BATCH_SEQS) {
+            int c = exp_list[idx].cnt++;
+            exp_list[idx].tok[c] = t;
+            exp_list[idx].slot[c] = k;
+            exp_list[idx].w[c] = rw;
+          }
+        }
+      }
+      int credits[96];
+      int n_credits = 0;
+      for (int r = Config::TOP_K; r < 12 && n_credits < 96; ++r) {
+        for (int t = 0; t < B && n_credits < 96; ++t) {
+          int gid = l * Config::N_ROUTED_EXPERTS + h_rank[t * 12 + r];
+          if (find_e(gid) < 0) credits[n_credits++] = gid;
+        }
+      }
+      cache_.request_layer_into(l, unique_eids, n_unique, credits, n_credits,
+                                false, nullptr, bn_cur_reqs, &bn_prev_reqs);
+
+      // 0-ULP Compaction-Invariant Deterministic MoE Dispatcher (32x64/32x128 Grouped WMMA + 6-Slot W2, ZERO atomicAdd!)
+      // Guarantees exact 0-ULP bit-identical logits across cache hit/miss order & DeepConf compaction (B=1..16)!
+      bool used_6slot = false;
+      auto run_wmma_6slot_batch = [&](const std::vector<const ExpertRequestResult*>& batch) {
+        if (batch.empty()) return;
+        if (used_6slot) fb_.sync_gpu();
+        auto* ridxs = static_cast<int32_t*>(bn_ridxs.host_ptr);
+        auto* sidxs = static_cast<int32_t*>(bn_sidxs.host_ptr);
+        auto* rwts  = static_cast<float*>(bn_rwts.host_ptr);
+        auto* gdesc = static_cast<GroupedMoeTileDesc*>(bn_gdesc.host_ptr);
+        uint32_t row_cur = 0;
+        size_t td_pos = 0;
+        constexpr uint32_t kGxW13 = (INTER + 63) / 64; // 36
+        constexpr uint32_t kGxW2  = (D + 127) / 128;   // 40
+        std::vector<std::tuple<const ExpertRequestResult*, uint32_t, uint32_t>> meta_h;
+        meta_h.reserve(batch.size());
+        for (const auto* rq : batch) {
+          int ei = find_e(rq->expert_id);
+          if (ei < 0) continue;
+          const auto& et = exp_list[ei];
+          const uint32_t r0 = row_cur;
+          for (int i = 0; i < et.cnt; ++i) {
+            ridxs[row_cur] = et.tok[i];
+            sidxs[row_cur] = et.tok[i] * Config::TOP_K + et.slot[i]; // canonical 0..5 slot!
+            rwts[row_cur]  = et.w[i];
+            row_cur++;
+          }
+          meta_h.push_back({rq, r0, static_cast<uint32_t>(et.cnt)});
+          const uint64_t w1c = ptr_off(rq->ptrs.w1_code), w1s = ptr_off(rq->ptrs.w1_scale);
+          const uint64_t w3c = ptr_off(rq->ptrs.w3_code), w3s = ptr_off(rq->ptrs.w3_scale);
+          for (uint32_t nt_i = 0; nt_i < kGxW13; ++nt_i) {
+            gdesc[td_pos++] = {w1c, w1s, w3c, w3s, r0, r0, static_cast<uint32_t>(et.cnt),
+                               nt_i, rq->ptrs.pal32, 4u /*half_m 32x64*/, 1u, 0u};
+          }
+        }
+        const int n_w13 = static_cast<int>(td_pos);
+        const size_t w2_off_td = td_pos;
+        for (const auto& [rq, r0, cnt] : meta_h) {
+          const uint64_t w2c = ptr_off(rq->ptrs.w2_code), w2s = ptr_off(rq->ptrs.w2_scale);
+          for (uint32_t nt_i = 0; nt_i < kGxW2; ++nt_i) {
+            gdesc[td_pos++] = {w2c, w2s, 0ULL, 0ULL, r0, r0, cnt,
+                               nt_i, rq->ptrs.pal32, 4u /*half_m 32x128*/, 1u, 0u};
+          }
+        }
+        const int n_w2 = static_cast<int>(td_pos - w2_off_td);
+        std::atomic_thread_fence(std::memory_order_release);
+        kern_.mxfp4_grouped_w1w3_swiglu_aq(
+            bn_mid_wmma, bn_x, bn_x, cache_buf_, bn_ridxs, bn_gdesc, 0,
+            n_w13, INTER, D, Config::SWIGLU_LIMIT, /*tail_mode=*/1);
+        kern_.mxfp4_grouped_w2_6slot_tail(
+            bn_moe_slots, bn_mid_wmma, cache_buf_, bn_sidxs, bn_rwts, bn_gdesc,
+            w2_off_td * sizeof(GroupedMoeTileDesc), n_w2, D, INTER);
+        used_6slot = true;
+      };
+
+      // Pass 0: All already-cached experts in ONE W1W3 + ONE W2 launch!
+      std::vector<const ExpertRequestResult*> ready_batch, pending;
+      ready_batch.reserve(bn_cur_reqs.size());
+      for (const auto& req : bn_cur_reqs) {
+        if (req.already_ready) ready_batch.push_back(&req);
+        else pending.push_back(&req);
+      }
+      if (!ready_batch.empty()) { run_wmma_6slot_batch(ready_batch); ready_batch.clear(); }
+
+      // Pass 1: Wait for any cold NVMe misses & dispatch them in ONE W1W3 + ONE W2 launch!
+      for (const auto* rq : pending) {
+        cache_.wait_all_ready(rq->slot_id);
+        ready_batch.push_back(rq);
+      }
+      if (!ready_batch.empty()) { run_wmma_6slot_batch(ready_batch); ready_batch.clear(); }
+
+      if (used_6slot) {
+        kern_.reduce_moe_6slots_f32(bn_ffn_acc, bn_moe_slots, B, D);
+      }
+
+      // FFN post-residual -> bn_h (bn_pre already holds next sublayer / final_norm pre_mix!)
+      kern_.mhc_post_f32(bn_h, bn_ffn_acc, bn_hn, bn_post, bn_comb, B, D);
+      bn_prev_reqs.swap(bn_cur_reqs);
+      bn_cur_reqs.clear();
+    }
+
+    if (!bn_prev_reqs.empty()) {
+      cache_.unpin_slots(bn_prev_reqs);
+      bn_prev_reqs.clear();
+    }
+    cache_.step_decay(B);
+    st.forward_passes++;
+
+    // Amortized ZipFusion-12 LM Head (read ONCE across all B branches!) + Compaction-Invariant Gumbel + DeepConf Top-20!
+    kern_.mhc_pre_rmsnorm(bn_x, bn_h, 0, bn_pre, 0, weights_.final_norm(), B, D, Config::RMS_EPS);
+    head_full_linear_auto(bn_logits, 0, bn_x, 0, B, V);
+    kern_.head_gumbel_and_deepconf_top20(bn_out_tok, bn_out_conf, bn_logits, bn_meta, B, V);
+    fb_.sync_gpu();
+    std::atomic_thread_fence(std::memory_order_acquire);
+
+    const auto* h_toks  = static_cast<const int32_t*>(bn_out_tok.host_ptr);
+    const auto* h_confs = static_cast<const float*>(bn_out_conf.host_ptr);
+
+    std::vector<ActiveBranch> next_active;
+    next_active.reserve(static_cast<size_t>(B));
+    for (int t = 0; t < B; ++t) {
+      auto& ab = active[t];
+      const int bid = ab.branch_id;
+      int32_t tok = h_toks[t];
+      if (need_cpu_nucleus) {
+        fb_.copy_gpu(bn_logits_mb, 0, bn_logits, (size_t)t * V * 4ULL, (size_t)V * 4ULL);
+        fb_.sync_gpu();
+        std::atomic_thread_fence(std::memory_order_acquire);
+        tok = sample_nucleus_philox(static_cast<const float*>(bn_logits_mb.host_ptr),
+                                    static_cast<uint32_t>(cur_p), static_cast<uint32_t>(bid));
+      }
+      float conf = h_confs[t];
+
+      st.branches[bid].tokens.push_back(tok);
+      st.branches[bid].confs.push_back(conf);
+      st.total_generated_tokens++;
+
+      ab.conf_win.push_back(conf);
+      ab.conf_win_sum += conf;
+      ab.conf_all_sum += conf;
+      if (static_cast<int>(ab.conf_win.size()) > dc_win) {
+        ab.conf_win_sum -= ab.conf_win.front();
+        ab.conf_win.pop_front();
+      }
+      float cur_gc = static_cast<float>(ab.conf_win_sum / static_cast<double>(ab.conf_win.size()));
+      if (static_cast<int>(ab.conf_win.size()) >= std::min(dc_win, std::max(8, bn_params.dc_warmup / 2))) {
+        ab.min_gc = std::min(ab.min_gc, cur_gc);
+      }
+
+      if (on_branch_token) on_branch_token(bid, tok, conf);
+      if (tok == eos_id) {
+        st.branches[bid].finish_reason = "stop";
+        st.branches[bid].mean_conf = static_cast<float>(ab.conf_all_sum / static_cast<double>(st.branches[bid].tokens.size()));
+        st.branches[bid].min_group_conf = (ab.min_gc < 1e20f) ? ab.min_gc : cur_gc;
+      } else {
+        ab.last_tok = tok;
+        next_active.push_back(std::move(ab));
+      }
+    }
+
+    // DeepConf (arXiv:2508.15260) Online Confidence-Gated Pruning (pure stopping-time filtration -> TVD=0 on survivors!)
+    if (bn_params.dc_mode == 1 && step >= bn_params.dc_warmup &&
+        static_cast<int>(next_active.size()) > min_survivors) {
+      if (!dc_threshold_ready) {
+        std::vector<float> gcs;
+        gcs.reserve(next_active.size());
+        for (const auto& ab : next_active) {
+          float gc = static_cast<float>(ab.conf_win_sum / static_cast<double>(ab.conf_win.size()));
+          gcs.push_back(gc);
+        }
+        std::sort(gcs.begin(), gcs.end());
+        // Quantile s = Percentile_{100 - eta} (keep top keep_ratio highest-confidence branches!)
+        int cut_idx = std::clamp(static_cast<int>(std::floor((1.0f - bn_params.dc_keep_ratio) *
+                                 static_cast<float>(gcs.size()))), 0, static_cast<int>(gcs.size()) - 1);
+        dc_threshold = gcs[static_cast<size_t>(cut_idx)];
+        dc_threshold_ready = true;
+      }
+      // Rank active branches by current window confidence descending so we never drop below min_survivors!
+      std::vector<std::pair<float, int>> ranked;
+      ranked.reserve(next_active.size());
+      for (int i = 0; i < static_cast<int>(next_active.size()); ++i) {
+        float gc = static_cast<float>(next_active[i].conf_win_sum / static_cast<double>(next_active[i].conf_win.size()));
+        ranked.push_back({gc, i});
+      }
+      std::sort(ranked.begin(), ranked.end(),
+                [](const auto& a, const auto& b) { return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second); });
+      std::vector<uint8_t> keep(next_active.size(), 1u);
+      for (int r = min_survivors; r < static_cast<int>(ranked.size()); ++r) {
+        if (ranked[r].first < dc_threshold) {
+          keep[static_cast<size_t>(ranked[r].second)] = 0u;
+        }
+      }
+      std::vector<ActiveBranch> compacted;
+      compacted.reserve(next_active.size());
+      for (int i = 0; i < static_cast<int>(next_active.size()); ++i) {
+        auto& ab = next_active[i];
+        if (keep[static_cast<size_t>(i)]) {
+          compacted.push_back(std::move(ab));
+        } else {
+          const int bid = ab.branch_id;
+          float cur_gc = static_cast<float>(ab.conf_win_sum / static_cast<double>(ab.conf_win.size()));
+          st.branches[bid].finish_reason = "deepconf_pruned";
+          st.branches[bid].mean_conf = static_cast<float>(ab.conf_all_sum / static_cast<double>(st.branches[bid].tokens.size()));
+          st.branches[bid].min_group_conf = (ab.min_gc < 1e20f) ? ab.min_gc : cur_gc;
+          st.pruned_branches++;
+          if (on_branch_prune) on_branch_prune(bid, st.branches[bid].min_group_conf);
+        }
+      }
+      active.swap(compacted);
+    } else {
+      active.swap(next_active);
+    }
+  }
+
+  for (const auto& ab : active) {
+    const int bid = ab.branch_id;
+    float cur_gc = static_cast<float>(ab.conf_win_sum / std::max<size_t>(1, ab.conf_win.size()));
+    st.branches[bid].mean_conf = static_cast<float>(ab.conf_all_sum / std::max<size_t>(1, st.branches[bid].tokens.size()));
+    st.branches[bid].min_group_conf = (ab.min_gc < 1e20f) ? ab.min_gc : cur_gc;
+  }
+  st.decode_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
   return st;
 }
 

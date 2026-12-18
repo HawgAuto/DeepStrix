@@ -284,6 +284,35 @@ struct SamplingParamsFB {
   uint64_t seed = 0;        // 0 = random_device seed
 };
 
+// Wave 59B (Brief #8 §2 / W8-L3): Best-of-N Parallel Thinking & DeepConf Online Early-Stop!
+struct BestOfNParamsFB {
+  int n_branches = 1;       // 1..16 concurrent shared-prefix branches
+  int dc_mode = 0;          // 0=off, 1=deepconf_online (arXiv:2508.15260, TVD=0 on survivors!)
+  float dc_keep_ratio = 0.25f; // target surviving fraction (safety floor >= max(2, ceil(n*keep_ratio)))
+  int dc_window = 128;      // sliding window W for group confidence gc_i
+  int dc_warmup = 64;       // warmup steps before calibrating quantile threshold s
+};
+
+struct BestOfNBranchResultFB {
+  int branch_id = 0;
+  std::vector<int32_t> tokens;
+  std::vector<float> confs;
+  float min_group_conf = 0.0f;
+  float mean_conf = 0.0f;
+  std::string finish_reason = "length"; // "stop", "length", "deepconf_pruned"
+};
+
+struct BestOfNStatsFB {
+  int prompt_tokens = 0;
+  int prefix_hit_tokens = 0;
+  int total_generated_tokens = 0;
+  int forward_passes = 0;
+  int pruned_branches = 0;
+  double prefill_s = 0.0;
+  double decode_s = 0.0;
+  std::vector<BestOfNBranchResultFB> branches;
+};
+
 // Wave 47: Native Lossless Vision image span for multimodal prefill!
 struct ImageSpanFB {
   int start_pos = 0; // token index in prompt_tokens where [IMAGE_START] begins
@@ -365,6 +394,18 @@ class Dsv41EngineFB {
       int32_t eos_id,
       const std::function<void(int32_t)>& on_token = nullptr,
       SamplingParams sampling = {},
+      const std::vector<ImageSpanFB>* images = nullptr);
+
+  // Wave 59B: Batched Best-of-N (n=1..16) with Zero-Copy Shared-Prefix Hydragen-CSA2,
+  // 0-ULP Hybrid M_e*=6 MoE, Compaction-Invariant Philox-Gumbel, & DeepConf Online Early-Stop!
+  BestOfNStatsFB generate_best_of_n(
+      const std::vector<int32_t>& prompt_tokens,
+      int max_new_tokens,
+      int32_t eos_id,
+      const BestOfNParamsFB& bn_params,
+      SamplingParams sampling = {},
+      const std::function<void(int /*branch_id*/, int32_t /*tok*/, float /*conf*/)>& on_branch_token = nullptr,
+      const std::function<void(int /*branch_id*/, float /*min_gc*/)>& on_branch_prune = nullptr,
       const std::vector<ImageSpanFB>* images = nullptr);
 
   void forward_decode(const int32_t* tokens, int T, int start_pos,

@@ -157,6 +157,31 @@ struct Config {
     if (layer == 14) return 1;
     return -1;
   }
+
+  // Wave 59 (Brief #8 §2 / W8-L3): Best-of-N & Continuous Batching limits
+  static constexpr int MAX_BATCH_SEQS = 16;
+  static constexpr int MAX_BATCH_TOKS = 32;
 };
+
+// Wave 59A (Brief #8 §2 / Guardrail #W8L3-1): 64 B per-token metadata for compaction-invariant
+// per-branch DICE Philox-Gumbel sampling, ragged positions, & DeepConf confidence extraction!
+struct alignas(64) BatchTokMeta {
+  int32_t  seq_id = 0;       // Active sequence/branch slot in [0..MAX_BATCH_SEQS-1]
+  int32_t  pos = 0;          // Exact logical token position in sequence
+  int32_t  prefix_len = 0;   // Shared Hydragen prefix length P (multiple of 128, 0 if unsplit)
+  int32_t  comp_len_cr2 = 0; // Valid compressed KV slots for L2/L8/L14 (= pos >> 1)
+  int32_t  comp_len_cr1 = 0; // Valid uncompressed KV slots for L20    (= pos)
+  uint32_t branch_id = 0;    // Immutable branch/request stream ID (invariant under DeepConf compaction!)
+  uint32_t seed_lo = 0;      // Per-branch Philox key low 32b
+  uint32_t seed_hi = 0;      // Per-branch Philox key high 32b
+  float    inv_temp = 0.0f;  // 1.0f / temperature (0.0f => greedy argmax)
+  float    top_p = 1.0f;     // Nucleus threshold (1.0f => disabled)
+  int32_t  top_k = 0;        // Top-K threshold (0 => disabled)
+  uint32_t flags = 0;        // bit0=emit_deepconf_top20, bit1=is_draft_tok, bit2=cr2_emit_even_pair
+  int32_t  engram_slot = 0;  // Row offset in batch Engram staging buffer [0..T-1]
+  int32_t  dspark_step = 0;  // Draft step [0..4] if batched DSpark, else 0
+  uint32_t reserved[2] = {0u, 0u};
+};
+static_assert(sizeof(BatchTokMeta) == 64, "BatchTokMeta must be exact 64 B cacheline!");
 
 }  // namespace dsv41

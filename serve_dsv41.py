@@ -1181,6 +1181,126 @@ class DeepStrixWorker:
                 "queued_waiters": len(self._sched_waiters),
             }
 
+    def generate_best_of_n(
+        self,
+        prompt_ids: list[int],
+        n_branches: int,
+        max_new: int,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+        top_k: int = 0,
+        seed: int = 0,
+        dc_mode: int = 0,
+        dc_keep_ratio: float = 0.25,
+        dc_window: int = 128,
+        dc_warmup: int = 64,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Wave 59B: Batched Best-of-N (n=1..16) + DeepConf Online Early-Stop via REQ_BN / REQ_BN_BIN."""
+        n_br = max(1, min(16, int(n_branches)))
+        session_key = _session_key_from_tokens(prompt_ids)
+        self._acquire_session_turn(session_key, prompt_ids)
+        try:
+            with self.lock:
+                assert self.proc.stdin is not None and self.proc.stdout is not None
+                shm_dir = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
+                use_bin = len(prompt_ids) > 4096
+                if use_bin:
+                    fd_t, tok_bpath = tempfile.mkstemp(prefix="dsv41_bn_", suffix=".bin", dir=shm_dir)
+                    with os.fdopen(fd_t, "wb") as tf:
+                        array.array("i", prompt_ids).tofile(tf)
+                    payload_str = tok_bpath
+                else:
+                    payload_str = ",".join(str(x) for x in prompt_ids)
+                cmd_name = "REQ_BN_BIN" if use_bin else "REQ_BN"
+                self.proc.stdin.write(
+                    f"{cmd_name} {n_br} {int(dc_mode)} {float(dc_keep_ratio):.4f} {int(dc_window)} {int(dc_warmup)} "
+                    f"{int(max_new)} {self.eos_id} {temperature:.6f} {top_p:.6f} {int(top_k)} {int(seed)} {payload_str}\n"
+                )
+                self.proc.stdin.flush()
+
+                branches: list[dict[str, Any]] = [
+                    {"branch_id": b, "tok_ids": [], "confs": [], "pruned": False, "min_gc": 0.0, "hit_eos": False}
+                    for b in range(n_br)
+                ]
+                stats: dict[str, Any] = {}
+                finished = False
+                try:
+                    while True:
+                        line = self.proc.stdout.readline()
+                        if not line:
+                            finished = True
+                            raise RuntimeError("DeepStrix worker exited unexpectedly")
+                        line = line.strip()
+                        if line.startswith("TOK_B "):
+                            parts = line.split()
+                            bid, tid, cf = int(parts[1]), int(parts[2]), float(parts[3])
+                            if 0 <= bid < n_br:
+                                if tid == self.eos_id:
+                                    branches[bid]["hit_eos"] = True
+                                else:
+                                    branches[bid]["tok_ids"].append(tid)
+                                branches[bid]["confs"].append(cf)
+                        elif line.startswith("PRUNE_B "):
+                            parts = line.split()
+                            bid, mgc = int(parts[1]), float(parts[2])
+                            if 0 <= bid < n_br:
+                                branches[bid]["pruned"] = True
+                                branches[bid]["min_gc"] = mgc
+                        elif line.startswith("DONE_BN "):
+                            finished = True
+                            parts = line.split()
+                            stats = {
+                                "prompt_tokens": int(parts[1]),
+                                "prefix_hit_tokens": int(parts[2]),
+                                "generated_tokens": int(parts[3]),
+                                "pruned_branches": int(parts[4]),
+                                "prefill_s": float(parts[5]),
+                                "decode_s": float(parts[6]),
+                                "agg_tok_s": float(parts[7]),
+                                "avg_tokens_per_pass": 1.0,
+                            }
+                            break
+                        elif line.startswith("ERR "):
+                            finished = True
+                            raise RuntimeError(f"Worker error: {line[4:]}")
+                finally:
+                    if not finished and self.proc.poll() is None:
+                        try:
+                            os.kill(self.proc.pid, signal.SIGUSR1)
+                        except OSError:
+                            pass
+                        while True:
+                            dline = self.proc.stdout.readline()
+                            if not dline:
+                                break
+                            ds = dline.strip()
+                            if ds.startswith("DONE_BN ") or ds.startswith("ERR "):
+                                break
+
+                for br in branches:
+                    br["raw_text"] = self.tok.decode(br["tok_ids"], skip_special_tokens=False) if br["tok_ids"] else ""
+                    confs = br["confs"]
+                    br["mean_conf"] = (sum(confs) / len(confs)) if confs else 0.0
+                    if not br["pruned"] and confs:
+                        w_sz = max(8, int(dc_window))
+                        min_win_start = min(w_sz, max(8, int(dc_warmup) // 2))
+                        if len(confs) >= min_win_start:
+                            w_sum = 0.0
+                            mg = 1e30
+                            for i_c, cv in enumerate(confs):
+                                w_sum += cv
+                                if i_c >= w_sz:
+                                    w_sum -= confs[i_c - w_sz]
+                                cur_len = min(i_c + 1, w_sz)
+                                if cur_len >= min_win_start:
+                                    mg = min(mg, w_sum / cur_len)
+                            br["min_gc"] = mg if mg < 1e20 else br["mean_conf"]
+                        else:
+                            br["min_gc"] = br["mean_conf"]
+                return branches, stats
+        finally:
+            self._release_session_turn(session_key)
+
     def generate_stream(
         self,
         prompt_ids: list[int],
@@ -1503,6 +1623,81 @@ def make_handler(
             req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
             created = int(time.time())
             model_name = body.get("model") or served_model
+            n_req = max(1, min(16, int(body.get("n", 1) or 1)))
+            pt_cfg = body.get("parallel_thinking") if isinstance(body.get("parallel_thinking"), dict) else None
+
+            if (n_req > 1 or pt_cfg is not None) and not stream and not image_spans:
+                dc_mode = 1 if (pt_cfg and str(pt_cfg.get("mode", "")).startswith("deepconf")) else 0
+                dc_keep = float(pt_cfg.get("keep_ratio", 0.25)) if pt_cfg else 0.25
+                dc_win = int(pt_cfg.get("window_size", 128)) if pt_cfg else 128
+                dc_warm = int(pt_cfg.get("warmup_tokens", 64)) if pt_cfg else 64
+                branches, stats = worker.generate_best_of_n(
+                    prompt_ids, n_req, max_tokens, temp, top_p, top_k, seed,
+                    dc_mode=dc_mode, dc_keep_ratio=dc_keep, dc_window=dc_win, dc_warmup=dc_warm,
+                )
+                choices: list[dict[str, Any]] = []
+                for idx_b, br in enumerate(branches):
+                    raw_t = br["raw_text"]
+                    stopped_u = False
+                    for s in stop_strings:
+                        if s in raw_t:
+                            raw_t = raw_t.split(s, 1)[0]
+                            stopped_u = True
+                    parsed = parse_assistant_output(raw_t, starts_in_thinking, worker.encoder.ds_enc)
+                    msg_b: dict[str, Any] = {"role": "assistant", "content": parsed["content"]}
+                    if parsed["reasoning_content"] is not None:
+                        msg_b["reasoning_content"] = parsed["reasoning_content"]
+                    if parsed["tool_calls"]:
+                        msg_b["tool_calls"] = parsed["tool_calls"]
+                    fr = (
+                        "deepconf_pruned"
+                        if br["pruned"]
+                        else ("tool_calls" if parsed["tool_calls"] else ("stop" if (br["hit_eos"] or stopped_u) else "length"))
+                    )
+                    choices.append({
+                        "index": idx_b,
+                        "message": msg_b,
+                        "finish_reason": fr,
+                        "deepconf": {
+                            "mean_conf": round(float(br["mean_conf"]), 4),
+                            "min_group_conf": round(float(br["min_gc"]), 4),
+                            "tokens": len(br["tok_ids"]),
+                        },
+                    })
+                # Confidence-weighted ranking / voting when parallel_thinking requests single best answer
+                if pt_cfg and not bool(pt_cfg.get("return_all_branches", True)):
+                    survivors = [c for c in choices if c["finish_reason"] != "deepconf_pruned"] or choices
+                    vote_weights: dict[str, float] = {}
+                    vote_rep: dict[str, dict[str, Any]] = {}
+                    for c in survivors:
+                        ans = (c["message"].get("content") or "").strip()
+                        w = max(0.01, float(c["deepconf"]["mean_conf"]))
+                        vote_weights[ans] = vote_weights.get(ans, 0.0) + w
+                        if ans not in vote_rep or w > float(vote_rep[ans]["deepconf"]["mean_conf"]):
+                            vote_rep[ans] = c
+                    best_ans = max(vote_weights.items(), key=lambda kv: kv[1])[0]
+                    winner = dict(vote_rep[best_ans])
+                    winner["index"] = 0
+                    choices = [winner]
+                usage = self._make_usage(stats)
+                usage["parallel_thinking"] = {
+                    "n_branches": n_req,
+                    "dc_mode": "deepconf_online" if dc_mode else "off",
+                    "pruned_branches": stats.get("pruned_branches", 0),
+                    "agg_decode_tok_s": stats.get("agg_tok_s", 0.0),
+                }
+                self._send_json(
+                    200,
+                    {
+                        "id": req_id,
+                        "object": "chat.completion",
+                        "created": created,
+                        "model": model_name,
+                        "choices": choices,
+                        "usage": usage,
+                    },
+                )
+                return
 
             if stream:
                 self.send_response(200)

@@ -248,13 +248,14 @@ int main(int argc, char** argv) {
   opts.model_dir = "./DeepSeek-V4.1-Flash-1214";
   opts.build_dir = "build";
   opts.engram_meta_path = "build/engram_meta.bin";
-  std::string token_csv = "0,151644,872,198";
+  std::string token_csv = "0,1000,1001,1002";
   std::string tokens_file;
   int max_new = 64;
   int turns = 1;
   bool worker_mode = false;
   std::vector<ImageSpanFB> cli_images;
   Dsv41EngineFB::SamplingParams sampling{};
+  BestOfNParamsFB bn_params{};
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -279,6 +280,11 @@ int main(int argc, char** argv) {
     else if (a == "--top-p" && i + 1 < argc) sampling.top_p = std::stof(argv[++i]);
     else if (a == "--top-k" && i + 1 < argc) sampling.top_k = std::stoi(argv[++i]);
     else if (a == "--seed" && i + 1 < argc) sampling.seed = std::stoull(argv[++i]);
+    else if (a == "--n" && i + 1 < argc) bn_params.n_branches = std::stoi(argv[++i]);
+    else if (a == "--deepconf") bn_params.dc_mode = 1;
+    else if (a == "--dc-keep" && i + 1 < argc) bn_params.dc_keep_ratio = std::stof(argv[++i]);
+    else if (a == "--dc-win" && i + 1 < argc) bn_params.dc_window = std::stoi(argv[++i]);
+    else if (a == "--dc-warmup" && i + 1 < argc) bn_params.dc_warmup = std::stoi(argv[++i]);
     else if (a == "--worker") worker_mode = true;
     else if (a == "--enable-vision") opts.enable_vision = true;
     else if (a == "--image-spec" && i + 1 < argc) {
@@ -417,6 +423,59 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         continue;
       }
+      const bool is_req_bn_bin = (line.rfind("REQ_BN_BIN ", 0) == 0);
+      const bool is_req_bn     = !is_req_bn_bin && (line.rfind("REQ_BN ", 0) == 0);
+      if (is_req_bn_bin || is_req_bn) {
+        try {
+          std::istringstream iss(line.substr(is_req_bn_bin ? 11 : 7));
+          BestOfNParamsFB bnp{};
+          int req_max_new = 256;
+          int32_t req_eos = Config::EOS_TOKEN_ID;
+          Dsv41EngineFB::SamplingParams sp{};
+          iss >> bnp.n_branches >> bnp.dc_mode >> bnp.dc_keep_ratio >> bnp.dc_window >> bnp.dc_warmup
+              >> req_max_new >> req_eos >> sp.temperature >> sp.top_p >> sp.top_k >> sp.seed;
+          std::vector<int32_t> req_ids;
+          if (is_req_bn_bin) {
+            std::string tok_bin;
+            iss >> tok_bin;
+            req_ids = load_ids_bin(tok_bin, /*unlink_after=*/true);
+          } else {
+            std::string ids_csv;
+            std::getline(iss, ids_csv);
+            req_ids = parse_ids(ids_csv);
+          }
+          if (req_ids.empty()) {
+            std::printf("ERR empty_prompt\n");
+            std::fflush(stdout);
+            continue;
+          }
+          Dsv41EngineFB::clear_cancel();
+          dpm_guard.begin_request();
+          auto bst = engine.generate_best_of_n(
+              req_ids, req_max_new, req_eos, bnp, sp,
+              [&](int bid, int32_t tok, float conf) {
+                std::printf("TOK_B %d %d %.6f\n", bid, tok, conf);
+                std::fflush(stdout);
+              },
+              [&](int bid, float min_gc) {
+                std::printf("PRUNE_B %d %.6f\n", bid, min_gc);
+                std::fflush(stdout);
+              });
+          dpm_guard.end_request();
+          Dsv41EngineFB::clear_cancel();
+          const double agg_tps = (bst.decode_s > 0.0)
+              ? (static_cast<double>(std::max(0, bst.total_generated_tokens - bnp.n_branches)) / bst.decode_s)
+              : 0.0;
+          std::printf("DONE_BN %d %d %d %d %.6f %.6f %.2f\n",
+                      bst.prompt_tokens, bst.prefix_hit_tokens, bst.total_generated_tokens,
+                      bst.pruned_branches, bst.prefill_s, bst.decode_s, agg_tps);
+          std::fflush(stdout);
+        } catch (const std::exception& ex) {
+          std::printf("ERR %s\n", ex.what());
+          std::fflush(stdout);
+        }
+        continue;
+      }
       const bool is_req_vl_bin = (line.rfind("REQ_VL_BIN ", 0) == 0);
       const bool is_req_vl     = !is_req_vl_bin && (line.rfind("REQ_VL ", 0) == 0);
       const bool is_req_bin    = !is_req_vl_bin && !is_req_vl && (line.rfind("REQ_BIN ", 0) == 0);
@@ -486,6 +545,38 @@ int main(int argc, char** argv) {
   }
 
   auto prompt_ids = tokens_file.empty() ? parse_ids(token_csv) : parse_ids_file(tokens_file);
+  if (bn_params.n_branches > 1 || bn_params.dc_mode != 0) {
+    for (int turn = 1; turn <= turns; ++turn) {
+      std::fprintf(stderr, "[main_fb] Best-of-N Turn %d/%d: n=%d deepconf=%d prompt=(%zu tok) max_new=%d...\n",
+                   turn, turns, bn_params.n_branches, bn_params.dc_mode, prompt_ids.size(), max_new);
+      dpm_guard.begin_request();
+      auto bst = engine.generate_best_of_n(prompt_ids, max_new, Config::EOS_TOKEN_ID, bn_params, sampling,
+                                           nullptr, nullptr, cli_images.empty() ? nullptr : &cli_images);
+      dpm_guard.end_request();
+      const double dec_gen = static_cast<double>(std::max(0, bst.total_generated_tokens - bn_params.n_branches));
+      const double agg_tps = (bst.decode_s > 0.0) ? (dec_gen / bst.decode_s) : 0.0;
+      const double pf_tps  = (bst.prefill_s > 0.0) ? (bst.prompt_tokens / bst.prefill_s) : 0.0;
+      std::fprintf(stderr,
+                   "\n=== Best-of-N Turn %d/%d (n=%d, deepconf=%d, pruned=%d) ===\n"
+                   "  Prefill: %d tok in %.4f s (%.1f tok/s, prefix_hit=%d)\n"
+                   "  Decode:  %d tok across %d passes in %.2f s (agg=%.2f tok/s, %.1f ms/p)\n",
+                   turn, turns, bn_params.n_branches, bn_params.dc_mode, bst.pruned_branches,
+                   bst.prompt_tokens, bst.prefill_s, pf_tps, bst.prefix_hit_tokens,
+                   bst.total_generated_tokens, bst.forward_passes, bst.decode_s, agg_tps,
+                   (bst.forward_passes > 0) ? (bst.decode_s * 1000.0 / bst.forward_passes) : 0.0);
+      for (const auto& br : bst.branches) {
+        std::printf("BRANCH %d (%s, len=%zu, mean_c=%.3f, min_gc=%.3f):",
+                    br.branch_id, br.finish_reason.c_str(), br.tokens.size(),
+                    br.mean_conf, br.min_group_conf);
+        for (int32_t tok : br.tokens) std::printf(" %d", tok);
+        std::printf("\n");
+      }
+      std::fflush(stdout);
+    }
+    if (!opts.save_hot_experts.empty()) engine.save_hot_experts(opts.save_hot_experts);
+    engine.shutdown();
+    return 0;
+  }
   for (int turn = 1; turn <= turns; ++turn) {
     std::fprintf(stderr, "[main_fb] Turn %d/%d: prompt (%zu tokens), max_new=%d...\n",
                  turn, turns, prompt_ids.size(), max_new);

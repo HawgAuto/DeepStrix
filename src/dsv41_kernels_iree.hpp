@@ -123,6 +123,42 @@ class FullBoxKernels {
                                 const FbBuf& row_idxs, const FbBuf& route_wts,
                                 const FbBuf& tiles, size_t tiles_off, int n_tiles,
                                 int N, int K, int tail_mode);
+  // Wave 59A (Brief #8 §2 / Guardrail #W8L3-2): Deterministic 0-ULP 6-Slot Grouped W2 WMMA + Canonical Reduce!
+  void mxfp4_grouped_w2_6slot_tail(const FbBuf& y_slots_f32, const FbBuf& mid_bf16, const FbBuf& wbuf,
+                                   const FbBuf& slot_row_idxs, const FbBuf& route_wts,
+                                   const FbBuf& tiles, size_t tiles_off, int n_tiles,
+                                   int N, int K);
+  void reduce_moe_6slots_f32(const FbBuf& y_acc_f32, const FbBuf& slots_f32, int T, int D);
+  // Wave 59A (Brief #8 §2 / Guardrails #W8L3-1 & #W8L3-5): Compaction-Invariant Philox-Gumbel + DeepConf Top-20!
+  void head_gumbel_and_deepconf_top20(const FbBuf& out_tok, const FbBuf& out_conf,
+                                      const FbBuf& logits_f32, const FbBuf& tok_meta,
+                                      int T, int V);
+  // Wave 59B (Brief #8 §2 / W8-L3): Best-of-N Zero-Copy Shared-Prefix Batched Kernels!
+  void kv_norm_rope_aq_write_win_batched(const FbBuf& kv_bf16, const FbBuf& win_ring_pool,
+                                         const FbBuf& norm_w, const FbBuf& cos_tab,
+                                         const FbBuf& tok_meta,
+                                         int B, int head_dim, int rope_dim, int win_size, float eps);
+  void comp_cr2_step_batched(const FbBuf& comp_lat, const FbBuf& kv_state_pool, const FbBuf& sc_state_pool,
+                             const FbBuf& cur_kv, const FbBuf& cur_sc, const FbBuf& norm_w,
+                             const FbBuf& tok_meta, int B, int D, float eps);
+  void comp_write_kv_idx_batched(const FbBuf& suf_comp_kv, const FbBuf& suf_idx_k,
+                                 const FbBuf& comp_lat, const FbBuf& idx_k_tmp, const FbBuf& idx_k_norm,
+                                 const FbBuf& cos_tab, const FbBuf& tok_meta,
+                                 int B, int cr, int pref_slots, int suf_stride,
+                                 int HD, int ID, int rope_dim, float eps);
+  void indexer_scores_batched_split(const FbBuf& scores, const FbBuf& q_idx,
+                                    const FbBuf& pref_idx_k, const FbBuf& suf_idx_k,
+                                    const FbBuf& weights, const FbBuf* cand_mask,
+                                    const FbBuf& tok_meta,
+                                    int B, int comp_len, int pref_slots, int suf_stride);
+  void sparse_attn_batched_rope_aq(const FbBuf& out_bf16, const FbBuf& q_bf16,
+                                   const FbBuf& win_kv_pool,
+                                   const FbBuf* pref_comp_kv, const FbBuf* suf_comp_kv,
+                                   const FbBuf* comp_idxs,
+                                   const FbBuf& attn_sink, const FbBuf& cos_tab,
+                                   const FbBuf& tok_meta,
+                                   int B, int win_size, int pref_slots, int suf_stride,
+                                   int n_comp_sel, int H, int D, int rope_dim, float scale);
 
   // FP8 resident linear kernels
   void fp8_gemv(const FbBuf& y, size_t y_off, const FbBuf& x, size_t x_off,
@@ -493,6 +529,7 @@ class FullBoxKernels {
   FbKernel k_mx_grp_w2_256_;
   FbKernel k_mx_grp_w2_32x256_;
   FbKernel k_mx_grp_w2_tail_;
+  FbKernel k_mx_grp_w2_6slot_tail_;
 
   // FP8 kernels
   FbKernel k_fp8_gemv_[8][2][2];
@@ -649,6 +686,14 @@ class FullBoxKernels {
   FbKernel k_vit_unfold3x3_;
   FbKernel k_router_topk_vl_;
   FbKernel k_engram_gate_masked_;
+  // Wave 59A/59B Best-of-N / DeepConf kernels
+  FbKernel k_reduce_moe_6slots_;
+  FbKernel k_head_gumbel_deepconf_top20_;
+  FbKernel k_kv_norm_rope_aq_win_batched_;
+  FbKernel k_comp_cr2_step_batched_;
+  FbKernel k_comp_write_kv_idx_batched_;
+  FbKernel k_idx_scores_batched_split_;
+  FbKernel k_sparse_attn_batched_rope_aq_;
 
   // 32-core AIE2P XDNA 2 NPU kernels (compiled by loom-compile!)
   FbKernel k_npu_wo_b_;
