@@ -3388,6 +3388,473 @@ void k_head_eval_subset_bf16(
     a1 = dot2_bf16(wv[3], xv[3], a1);
   }
   float sum = wave32_sum_dpp(a0 + a1);
+    if (lane == 0) out_vals[(size_t)t * cand_stride + ci] = sum;
+}
+
+// ---------------------------------------------------------------------------
+// Wave 46B-1 (Brief #6 §1): 100% Bit-Exact Lossless ZipFusion-12 BF16 Kernels!
+//   - Zero LDS LUT (15-entry exponent palette in 4 SGPRs + v_perm_b32 + v_bfi_b32)
+//   - Exact CSR escape epilogue (0.0159% escapes on real head.weight -> 0.81/row!)
+//   - Mandatory phase = row & 7 on K=5120 (exact 8/8 LPDDR5X balance, Guardrail #68!)
+//   - Reclaims ~362 MiB UMA (+21 cached experts) + 1.33x faster head/gate/comp GEMV!
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ void unpack_zf12_4(
+    uint32_t sm_u32, uint32_t nb_4b,
+    uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3,
+    uint32_t& p0, uint32_t& p1) {
+  const uint32_t idx3 = nb_4b & 0x07070707u;
+  const uint32_t elo  = __builtin_amdgcn_perm(s1, s0, idx3);
+  const uint32_t ehi  = __builtin_amdgcn_perm(s3, s2, idx3);
+  const uint32_t m_hi = ((nb_4b >> 3) & 0x01010101u) * 255u;
+  uint32_t eb = (m_hi & ehi) | (~m_hi & elo);
+  const uint32_t esc_m = (((nb_4b + 0x01010101u) >> 4) & 0x01010101u) * 255u;
+  const uint32_t keep  = ~esc_m;
+  eb &= keep;
+  const uint32_t sm_k = sm_u32 & keep;
+  const uint32_t hi_b = (sm_k & 0x80808080u) | ((eb >> 1) & 0x7f7f7f7fu);
+  const uint32_t lo_b = ((eb & 0x01010101u) << 7) | (sm_k & 0x7f7f7f7fu);
+  p0 = __builtin_amdgcn_perm(hi_b, lo_b, 0x05010400u);
+  p1 = __builtin_amdgcn_perm(hi_b, lo_b, 0x07030602u);
+}
+
+__device__ __forceinline__ void unpack_zf12_8(
+    uint32_t sm0, uint32_t sm1, uint32_t nib8,
+    uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3,
+    uint32_t& p0, uint32_t& p1, uint32_t& p2, uint32_t& p3) {
+  uint32_t ev = nib8 & 0x0f0f0f0fu;
+  uint32_t od = (nib8 >> 4) & 0x0f0f0f0fu;
+  uint32_t nb03 = __builtin_amdgcn_perm(od, ev, 0x05010400u);
+  uint32_t nb47 = __builtin_amdgcn_perm(od, ev, 0x07030602u);
+  unpack_zf12_4(sm0, nb03, s0, s1, s2, s3, p0, p1);
+  unpack_zf12_4(sm1, nb47, s0, s1, s2, s3, p2, p3);
+}
+
+__device__ __forceinline__ float d_zf12_dot_row(
+    const uint16_t* __restrict__ x_row,
+    const uint8_t* __restrict__ chunk_data,
+    uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3,
+    const uint32_t* __restrict__ esc_row_off,
+    const uint32_t* __restrict__ esc_entries,
+    int row, int K, int lane) {
+  const int full_chunks = K >> 9;
+  const u32x4* x4 = reinterpret_cast<const u32x4*>(x_row);
+  const uint8_t* row_base = chunk_data + (size_t)row * (size_t)full_chunks * 768ULL;
+
+  float a0 = 0.0f, a1 = 0.0f;
+  int cur_c = (full_chunks >= 8) ? (row & 7) : ((full_chunks >= 4) ? (row & 3) : 0);
+  const uint8_t* cp = row_base + (size_t)cur_c * 768ULL;
+  u32x4 sm_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(cp) + lane);
+  uint64_t nb_v = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(cp + 512) + lane);
+
+#pragma unroll 1
+  for (int c = 0; c < full_chunks; ++c) {
+    int next_c = cur_c + 1;
+    if (next_c >= full_chunks) next_c = 0;
+    u32x4 sm_n = sm_v;
+    uint64_t nb_n = nb_v;
+    if (c + 1 < full_chunks) {
+      const uint8_t* ncp = row_base + (size_t)next_c * 768ULL;
+      sm_n = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(ncp) + lane);
+      nb_n = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(ncp + 512) + lane);
+    }
+    const u32x4* xp = x4 + (size_t)((cur_c << 5) + lane) * 2;
+    u32x4 xv0 = xp[0];
+    u32x4 xv1 = xp[1];
+    uint32_t p0, p1, p2, p3;
+    unpack_zf12_8(sm_v[0], sm_v[1], static_cast<uint32_t>(nb_v), s0, s1, s2, s3, p0, p1, p2, p3);
+    a0 = dot2_bf16(p0, xv0[0], a0);
+    a1 = dot2_bf16(p1, xv0[1], a1);
+    a0 = dot2_bf16(p2, xv0[2], a0);
+    a1 = dot2_bf16(p3, xv0[3], a1);
+    unpack_zf12_8(sm_v[2], sm_v[3], static_cast<uint32_t>(nb_v >> 32), s0, s1, s2, s3, p0, p1, p2, p3);
+    a0 = dot2_bf16(p0, xv1[0], a0);
+    a1 = dot2_bf16(p1, xv1[1], a1);
+    a0 = dot2_bf16(p2, xv1[2], a0);
+    a1 = dot2_bf16(p3, xv1[3], a1);
+    cur_c = next_c;
+    sm_v = sm_n;
+    nb_v = nb_n;
+  }
+  float acc = a0 + a1;
+  const uint32_t e0 = esc_row_off[row];
+  const uint32_t e1 = esc_row_off[row + 1];
+  for (uint32_t ei = e0 + lane; ei < e1; ei += 32u) {
+    uint32_t ent = esc_entries[ei];
+    uint32_t col = ent & 0xffffu;
+    float w_esc = __uint_as_float((ent >> 16) << 16);
+    acc = fmaf(w_esc, bf16_to_f32(x_row[col]), acc);
+  }
+  return wave32_sum_dpp(acc);
+}
+
+template <int NT, bool OUT_BF16>
+__device__ __forceinline__ void d_zf12_gemv_mt_impl(
+    void* __restrict__ y_out,
+    const uint16_t* __restrict__ x_bf16,
+    const uint8_t* __restrict__ chunk_data,
+    const uint32_t* __restrict__ pal_u32,
+    const uint32_t* __restrict__ esc_row_off,
+    const uint32_t* __restrict__ esc_entries,
+    int N, int K) {
+  const int lane = threadIdx.x & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int wpg = __builtin_amdgcn_readfirstlane(blockDim.x >> 5);
+  const int row = blockIdx.x * wpg + wave;
+  if (row >= N) return;
+
+  const uint32_t s0 = pal_u32[0], s1 = pal_u32[1], s2 = pal_u32[2], s3 = pal_u32[3];
+  const int full_chunks = K >> 9;
+  const int k_u32x4 = K >> 3;
+  const u32x4* x4 = reinterpret_cast<const u32x4*>(x_bf16);
+  const uint8_t* row_base = chunk_data + (size_t)row * (size_t)full_chunks * 768ULL;
+
+  float a0[NT], a1[NT];
+#pragma unroll
+  for (int t = 0; t < NT; ++t) { a0[t] = 0.0f; a1[t] = 0.0f; }
+
+  int cur_c = (full_chunks >= 8) ? (row & 7) : ((full_chunks >= 4) ? (row & 3) : 0);
+  const uint8_t* cp = row_base + (size_t)cur_c * 768ULL;
+  u32x4 sm_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(cp) + lane);
+  uint64_t nb_v = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(cp + 512) + lane);
+
+#pragma unroll 1
+  for (int c = 0; c < full_chunks; ++c) {
+    int next_c = cur_c + 1;
+    if (next_c >= full_chunks) next_c = 0;
+    u32x4 sm_n = sm_v;
+    uint64_t nb_n = nb_v;
+    if (c + 1 < full_chunks) {
+      const uint8_t* ncp = row_base + (size_t)next_c * 768ULL;
+      sm_n = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(ncp) + lane);
+      nb_n = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(ncp + 512) + lane);
+    }
+    const size_t x_off = (size_t)((cur_c << 5) + lane) * 2;
+    uint32_t p0, p1, p2, p3, q0, q1, q2, q3;
+    unpack_zf12_8(sm_v[0], sm_v[1], static_cast<uint32_t>(nb_v), s0, s1, s2, s3, p0, p1, p2, p3);
+    unpack_zf12_8(sm_v[2], sm_v[3], static_cast<uint32_t>(nb_v >> 32), s0, s1, s2, s3, q0, q1, q2, q3);
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      const u32x4* xp = x4 + (size_t)t * k_u32x4 + x_off;
+      u32x4 xv0 = xp[0];
+      u32x4 xv1 = xp[1];
+      a0[t] = dot2_bf16(p0, xv0[0], a0[t]);
+      a1[t] = dot2_bf16(p1, xv0[1], a1[t]);
+      a0[t] = dot2_bf16(p2, xv0[2], a0[t]);
+      a1[t] = dot2_bf16(p3, xv0[3], a1[t]);
+      a0[t] = dot2_bf16(q0, xv1[0], a0[t]);
+      a1[t] = dot2_bf16(q1, xv1[1], a1[t]);
+      a0[t] = dot2_bf16(q2, xv1[2], a0[t]);
+      a1[t] = dot2_bf16(q3, xv1[3], a1[t]);
+    }
+    cur_c = next_c;
+    sm_v = sm_n;
+    nb_v = nb_n;
+  }
+
+  const uint32_t e0 = esc_row_off[row];
+  const uint32_t e1 = esc_row_off[row + 1];
+  for (uint32_t ei = e0 + lane; ei < e1; ei += 32u) {
+    uint32_t ent = esc_entries[ei];
+    uint32_t col = ent & 0xffffu;
+    float w_esc = __uint_as_float((ent >> 16) << 16);
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      a0[t] = fmaf(w_esc, bf16_to_f32(x_bf16[(size_t)t * K + col]), a0[t]);
+    }
+  }
+
+#pragma unroll
+  for (int t = 0; t < NT; ++t) {
+    float sum = wave32_sum_dpp(a0[t] + a1[t]);
+    if (lane == 0) {
+      size_t idx = (size_t)t * N + row;
+      if constexpr (OUT_BF16) reinterpret_cast<uint16_t*>(y_out)[idx] = f32_to_bf16_rne(sum);
+      else reinterpret_cast<float*>(y_out)[idx] = sum;
+    }
+  }
+}
+
+#define DEF_ZF12_GEMV_MT(NT_VAL) \
+extern "C" __global__ __launch_bounds__(256, 4) \
+void k_zf12_gemv_t##NT_VAL##_f32( \
+    float* __restrict__ y, const uint16_t* __restrict__ x, \
+    const uint8_t* __restrict__ data, const uint32_t* __restrict__ pal, \
+    const uint32_t* __restrict__ eoff, const uint32_t* __restrict__ eent, int N, int K) { \
+  d_zf12_gemv_mt_impl<NT_VAL, false>(y, x, data, pal, eoff, eent, N, K); \
+} \
+extern "C" __global__ __launch_bounds__(256, 4) \
+void k_zf12_gemv_t##NT_VAL##_bf16( \
+    uint16_t* __restrict__ y, const uint16_t* __restrict__ x, \
+    const uint8_t* __restrict__ data, const uint32_t* __restrict__ pal, \
+    const uint32_t* __restrict__ eoff, const uint32_t* __restrict__ eent, int N, int K) { \
+  d_zf12_gemv_mt_impl<NT_VAL, true>(y, x, data, pal, eoff, eent, N, K); \
+}
+DEF_ZF12_GEMV_MT(1)
+DEF_ZF12_GEMV_MT(2)
+DEF_ZF12_GEMV_MT(3)
+DEF_ZF12_GEMV_MT(4)
+DEF_ZF12_GEMV_MT(5)
+DEF_ZF12_GEMV_MT(6)
+DEF_ZF12_GEMV_MT(7)
+DEF_ZF12_GEMV_MT(8)
+#undef DEF_ZF12_GEMV_MT
+
+// Decompress ZipFusion-12 [N, K] -> raw BF16 [N, K] into reusable 5 MiB scratch for prefill WMMA (~0.02 ms!)
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_decompress_bf16_zf12(
+    uint16_t* __restrict__ out_bf16,
+    const uint8_t* __restrict__ chunk_data,
+    const uint32_t* __restrict__ pal_u32,
+    const uint32_t* __restrict__ esc_row_off,
+    const uint32_t* __restrict__ esc_entries,
+    int N, int K) {
+  const int lane = threadIdx.x & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int row = blockIdx.x * 8 + wave;
+  if (row >= N) return;
+
+  const uint32_t s0 = pal_u32[0], s1 = pal_u32[1], s2 = pal_u32[2], s3 = pal_u32[3];
+  const int full_chunks = K >> 9;
+  const uint8_t* row_base = chunk_data + (size_t)row * (size_t)full_chunks * 768ULL;
+  u32x4* dst4 = reinterpret_cast<u32x4*>(out_bf16 + (size_t)row * K);
+
+  for (int c = 0; c < full_chunks; ++c) {
+    const uint8_t* cp = row_base + (size_t)c * 768ULL;
+    u32x4 sm_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(cp) + lane);
+    uint64_t nb_v = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(cp + 512) + lane);
+    uint32_t p0, p1, p2, p3, q0, q1, q2, q3;
+    unpack_zf12_8(sm_v[0], sm_v[1], static_cast<uint32_t>(nb_v), s0, s1, s2, s3, p0, p1, p2, p3);
+    unpack_zf12_8(sm_v[2], sm_v[3], static_cast<uint32_t>(nb_v >> 32), s0, s1, s2, s3, q0, q1, q2, q3);
+    const size_t o = (size_t)((c << 5) + lane) * 2;
+    dst4[o + 0] = u32x4{p0, p1, p2, p3};
+    dst4[o + 1] = u32x4{q0, q1, q2, q3};
+  }
+  const uint32_t e0 = esc_row_off[row];
+  const uint32_t e1 = esc_row_off[row + 1];
+  uint16_t* dst_r = out_bf16 + (size_t)row * K;
+  for (uint32_t ei = e0 + lane; ei < e1; ei += 32u) {
+    uint32_t ent = esc_entries[ei];
+    dst_r[ent & 0xffffu] = static_cast<uint16_t>(ent >> 16);
+  }
+}
+
+// Build exact 6-bit certified head screen DIRECTLY from ZipFusion-12 head.weight (0 raw 1.26 GiB copy!)
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_build_head_6bit_zf12(
+    uint8_t* __restrict__ w_hi4,
+    uint8_t* __restrict__ w_lo2,
+    uint16_t* __restrict__ w_scale_bf16,
+    float* __restrict__ row_err_l2,
+    const uint8_t* __restrict__ chunk_data,
+    const uint32_t* __restrict__ pal_u32,
+    const uint32_t* __restrict__ esc_row_off,
+    const uint32_t* __restrict__ esc_entries,
+    int V, int D) {
+  __shared__ uint16_t s_row[8][512]; // 8 KiB LDS!
+  const int lane = threadIdx.x & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int row = blockIdx.x * 8 + wave;
+  if (row >= V) return;
+
+  const uint32_t s0 = pal_u32[0], s1 = pal_u32[1], s2 = pal_u32[2], s3 = pal_u32[3];
+  const int nblk = D >> 5;
+  const int full_chunks = D >> 9;
+  const uint8_t* row_base = chunk_data + (size_t)row * (size_t)full_chunks * 768ULL;
+  uint8_t* hi4_row = w_hi4 + (size_t)row * (D >> 1);
+  uint8_t* lo2_row = w_lo2 + (size_t)row * (D >> 2);
+  uint16_t* sc_row = w_scale_bf16 + (size_t)row * nblk;
+  const uint32_t e0 = esc_row_off[row];
+  const uint32_t e1 = esc_row_off[row + 1];
+
+  float row_err6_2 = 0.0f;
+  float row_err4_2 = 0.0f;
+  u32x4* sr4 = reinterpret_cast<u32x4*>(s_row[wave]);
+
+  for (int c = 0; c < full_chunks; ++c) {
+    const uint8_t* cp = row_base + (size_t)c * 768ULL;
+    u32x4 sm_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(cp) + lane);
+    uint64_t nb_v = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(cp + 512) + lane);
+    uint32_t p0, p1, p2, p3, q0, q1, q2, q3;
+    unpack_zf12_8(sm_v[0], sm_v[1], static_cast<uint32_t>(nb_v), s0, s1, s2, s3, p0, p1, p2, p3);
+    unpack_zf12_8(sm_v[2], sm_v[3], static_cast<uint32_t>(nb_v >> 32), s0, s1, s2, s3, q0, q1, q2, q3);
+    sr4[lane * 2 + 0] = u32x4{p0, p1, p2, p3};
+    sr4[lane * 2 + 1] = u32x4{q0, q1, q2, q3};
+    const uint32_t c_lo = static_cast<uint32_t>(c << 9);
+    const uint32_t c_hi = c_lo + 512u;
+    for (uint32_t ei = e0 + lane; ei < e1; ei += 32u) {
+      uint32_t ent = esc_entries[ei];
+      uint32_t col = ent & 0xffffu;
+      if (col >= c_lo && col < c_hi) {
+        s_row[wave][col - c_lo] = static_cast<uint16_t>(ent >> 16);
+      }
+    }
+    __builtin_amdgcn_wave_barrier();
+
+    for (int sb = 0; sb < 16; ++sb) {
+      const int blk = (c << 4) + sb;
+      float v = bf16_to_f32(s_row[wave][sb * 32 + lane]);
+      float amax = wave32_max_dpp(fabsf(v));
+      float s = amax * (1.0f / 31.0f);
+      uint16_t sb16 = f32_to_bf16_rne(s);
+      float sf = bf16_to_f32(sb16);
+      float inv_s = (sf > 0.0f) ? fast_rcp(sf) : 0.0f;
+      int q = static_cast<int>(rintf(fminf(fmaxf(v * inv_s, -31.0f), 31.0f)));
+      uint32_t qu = static_cast<uint32_t>(q + 32);
+      uint32_t hi4 = (qu >> 2) & 15u;
+      uint32_t lo2 = qu & 3u;
+
+      float diff6 = v - static_cast<float>(q) * sf;
+      row_err6_2 = fmaf(diff6, diff6, row_err6_2);
+      float diff4 = v - (4.0f * static_cast<float>(hi4) - 30.5f) * sf;
+      row_err4_2 = fmaf(diff4, diff4, row_err4_2);
+
+      uint32_t hi4_odd = __shfl_xor(hi4, 1, 32);
+      if ((lane & 1) == 0) {
+        hi4_row[(size_t)blk * 16 + (lane >> 1)] = static_cast<uint8_t>(hi4 | (hi4_odd << 4));
+      }
+      uint32_t lo1 = __shfl_xor(lo2, 1, 32);
+      uint32_t lo2_v = __shfl_xor(lo2, 2, 32);
+      uint32_t lo3 = __shfl_xor(lo2, 3, 32);
+      if ((lane & 3) == 0) {
+        lo2_row[(size_t)blk * 8 + (lane >> 2)] =
+            static_cast<uint8_t>(lo2 | (lo1 << 2) | (lo2_v << 4) | (lo3 << 6));
+      }
+      if (lane == 0) sc_row[blk] = sb16;
+    }
+    __builtin_amdgcn_wave_barrier();
+  }
+  float tot6 = wave32_sum_dpp(row_err6_2);
+  float tot4 = wave32_sum_dpp(row_err4_2);
+  if (lane == 0) {
+    row_err_l2[row]     = sqrtf(tot6) * 1.002f + 1e-4f;
+    row_err_l2[V + row] = sqrtf(tot4) * 1.005f + 1e-3f;
+  }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_head_verify_zf12_part(
+    float* __restrict__ part_val,
+    int32_t* __restrict__ part_idx,
+    const int32_t* __restrict__ cands,
+    const int32_t* __restrict__ cnt_ptr,
+    const uint16_t* __restrict__ x_bf16,
+    const uint8_t* __restrict__ chunk_data,
+    const uint32_t* __restrict__ pal_u32,
+    const uint32_t* __restrict__ esc_row_off,
+    const uint32_t* __restrict__ esc_entries,
+    int T, int D) {
+  __shared__ float s_val[8];
+  __shared__ int32_t s_idx[8];
+  const int bx = blockIdx.x;
+  const int t  = blockIdx.y;
+  if (t >= T) return;
+  const int tid = threadIdx.x;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int lane = tid & 31;
+  const int n_cands = min(cnt_ptr[t], 4096);
+  const int32_t* my_cands = cands + (size_t)t * 4096;
+  const uint16_t* x_row = x_bf16 + (size_t)t * D;
+  const uint32_t s0 = pal_u32[0], s1 = pal_u32[1], s2 = pal_u32[2], s3 = pal_u32[3];
+
+  float best_v = -1e30f;
+  int32_t best_r = 0;
+  for (int ci = bx * 8 + wave; ci < n_cands; ci += 256) {
+    int32_t row = my_cands[ci];
+    float sum = d_zf12_dot_row(x_row, chunk_data, s0, s1, s2, s3, esc_row_off, esc_entries, row, D, lane);
+    if (lane == 0) {
+      if (sum > best_v || (sum == best_v && row < best_r)) { best_v = sum; best_r = row; }
+    }
+  }
+  if (lane == 0) { s_val[wave] = best_v; s_idx[wave] = best_r; }
+  __syncthreads();
+  if (tid == 0) {
+    float fv = s_val[0];
+    int32_t fi = s_idx[0];
+    for (int w = 1; w < 8; ++w) {
+      if (s_val[w] > fv || (s_val[w] == fv && s_idx[w] < fi)) { fv = s_val[w]; fi = s_idx[w]; }
+    }
+    part_val[(size_t)t * 32 + bx] = fv;
+    part_idx[(size_t)t * 32 + bx] = fi;
+  }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_head_verify_gumbel_zf12_part(
+    float* __restrict__ part_val,
+    int32_t* __restrict__ part_idx,
+    const int32_t* __restrict__ cands,
+    const int32_t* __restrict__ cnt_ptr,
+    const uint16_t* __restrict__ x_bf16,
+    const uint8_t* __restrict__ chunk_data,
+    const uint32_t* __restrict__ pal_u32,
+    const uint32_t* __restrict__ esc_row_off,
+    const uint32_t* __restrict__ esc_entries,
+    int T, int D, float inv_T,
+    uint32_t seed_lo, uint32_t seed_hi, uint32_t pass_id) {
+  __shared__ float s_val[8];
+  __shared__ int32_t s_idx[8];
+  const int bx = blockIdx.x;
+  const int t  = blockIdx.y;
+  if (t >= T) return;
+  const int tid = threadIdx.x;
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  const int lane = tid & 31;
+  const int raw_cnt = cnt_ptr[t];
+  if (raw_cnt > 4096) {
+    if (tid == 0) {
+      part_val[(size_t)t * 32 + bx] = -1e30f;
+      part_idx[(size_t)t * 32 + bx] = -1;
+    }
+    return;
+  }
+  const int32_t* my_cands = cands + (size_t)t * 4096;
+  const uint16_t* x_row = x_bf16 + (size_t)t * D;
+  const uint32_t s0 = pal_u32[0], s1 = pal_u32[1], s2 = pal_u32[2], s3 = pal_u32[3];
+
+  float best_v = -1e30f;
+  int32_t best_r = 0;
+  for (int ci = bx * 8 + wave; ci < raw_cnt; ci += 256) {
+    int32_t row = my_cands[ci];
+    float sum = d_zf12_dot_row(x_row, chunk_data, s0, s1, s2, s3, esc_row_off, esc_entries, row, D, lane);
+    if (lane == 0) {
+      float g = philox_gumbel_f32(seed_lo, seed_hi, pass_id, static_cast<uint32_t>(t), static_cast<uint32_t>(row));
+      float val = fmaf(sum, inv_T, g);
+      if (val > best_v || (val == best_v && row < best_r)) { best_v = val; best_r = row; }
+    }
+  }
+  if (lane == 0) { s_val[wave] = best_v; s_idx[wave] = best_r; }
+  __syncthreads();
+  if (tid == 0) {
+    float fv = s_val[0];
+    int32_t fi = s_idx[0];
+    for (int w = 1; w < 8; ++w) {
+      if (s_val[w] > fv || (s_val[w] == fv && s_idx[w] < fi)) { fv = s_val[w]; fi = s_idx[w]; }
+    }
+    part_val[(size_t)t * 32 + bx] = fv;
+    part_idx[(size_t)t * 32 + bx] = fi;
+  }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_head_eval_subset_zf12(
+    float* __restrict__ out_vals,
+    const int32_t* __restrict__ cands,
+    const int32_t* __restrict__ cnt_ptr,
+    const uint16_t* __restrict__ x_bf16,
+    const uint8_t* __restrict__ chunk_data,
+    const uint32_t* __restrict__ pal_u32,
+    const uint32_t* __restrict__ esc_row_off,
+    const uint32_t* __restrict__ esc_entries,
+    int T, int D, int cand_stride) {
+  const int t = blockIdx.y;
+  if (t >= T) return;
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  const int ci = blockIdx.x * 8 + wave;
+  if (ci >= cnt_ptr[t]) return;
+  const int32_t row = cands[(size_t)t * cand_stride + ci];
+  const uint32_t s0 = pal_u32[0], s1 = pal_u32[1], s2 = pal_u32[2], s3 = pal_u32[3];
+  float sum = d_zf12_dot_row(x_bf16 + (size_t)t * D, chunk_data, s0, s1, s2, s3, esc_row_off, esc_entries, row, D, lane);
   if (lane == 0) out_vals[(size_t)t * cand_stride + ci] = sum;
 }
 

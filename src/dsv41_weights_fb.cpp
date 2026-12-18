@@ -179,6 +179,153 @@ void ModelWeightsFB::free_all() {
   embed_off_ = 0;
   for (auto& l : layers_) l = LayerWeightsFB{};
   dspark_ = DSparkWeightsFB{};
+  head_weight_ = FbBuf{};
+  head_weight_zf12_ = Bf16Zf12FB{};
+}
+
+void ModelWeightsFB::release_owned_buf(FbBuf& b) {
+  if (!b.valid()) return;
+  for (auto it = owned_bufs_.begin(); it != owned_bufs_.end(); ++it) {
+    if (it->buf == b.buf) {
+      if (resident_bytes_ >= it->bytes) resident_bytes_ -= it->bytes;
+      fb_->free_buf(*it);
+      owned_bufs_.erase(it);
+      break;
+    }
+  }
+  b = FbBuf{};
+}
+
+Bf16Zf12FB ModelWeightsFB::compress_bf16_zf12(const uint16_t* raw, int N, int K) {
+  Bf16Zf12FB out;
+  out.N = N;
+  out.K = K;
+  const int nchunks = K >> 9; // K / 512
+
+  // 1. Parallel 16-thread exponent histogram over all N * K BF16 weights
+  constexpr int NT = 16;
+  uint64_t hist_t[NT][256] = {};
+  {
+    std::vector<std::thread> ths;
+    for (int ti = 0; ti < NT; ++ti) {
+      ths.emplace_back([&, ti]() {
+        uint64_t* h = hist_t[ti];
+        int r0 = (N * ti) / NT;
+        int r1 = (N * (ti + 1)) / NT;
+        for (int r = r0; r < r1; ++r) {
+          const uint16_t* row = raw + static_cast<size_t>(r) * K;
+          for (int c = 0; c < K; ++c) h[(row[c] >> 7) & 0xffu]++;
+        }
+      });
+    }
+    for (auto& t : ths) t.join();
+  }
+  uint64_t hist[256] = {};
+  for (int ti = 0; ti < NT; ++ti)
+    for (int e = 0; e < 256; ++e) hist[e] += hist_t[ti][e];
+
+  // Pick top-15 exponents -> pal[0..14], pal[15] = 0 (escape sentinel = nibble 15!)
+  std::pair<uint64_t, uint8_t> ord[256];
+  for (int e = 0; e < 256; ++e) ord[e] = {hist[e], static_cast<uint8_t>(e)};
+  std::sort(ord, ord + 256, [](const auto& a, const auto& b) {
+    return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+  });
+  uint8_t pal[16] = {};
+  uint8_t exp2nib[256];
+  std::memset(exp2nib, 15, sizeof(exp2nib));
+  for (int i = 0; i < 15; ++i) {
+    pal[i] = ord[i].second;
+    exp2nib[pal[i]] = static_cast<uint8_t>(i);
+  }
+  pal[15] = 0;
+
+  // 2. Allocate 768 B/chunk GPU buffer + per-row escape counts in parallel
+  const size_t data_bytes = static_cast<size_t>(N) * static_cast<size_t>(nchunks) * 768ULL;
+  out.data = fb_->alloc_gpu_host(data_bytes);
+  owned_bufs_.push_back(out.data);
+  resident_bytes_ += data_bytes;
+
+  out.pal = fb_->alloc_gpu_host(16);
+  owned_bufs_.push_back(out.pal);
+  resident_bytes_ += 16;
+  std::memcpy(out.pal.host_ptr, pal, 16);
+
+  std::vector<std::vector<uint32_t>> row_escs(N);
+  uint8_t* dst_base = static_cast<uint8_t*>(out.data.host_ptr);
+  {
+    std::vector<std::thread> ths;
+    for (int ti = 0; ti < NT; ++ti) {
+      ths.emplace_back([&, ti]() {
+        int r0 = (N * ti) / NT;
+        int r1 = (N * (ti + 1)) / NT;
+        for (int r = r0; r < r1; ++r) {
+          const uint16_t* src = raw + static_cast<size_t>(r) * K;
+          uint8_t* rdst = dst_base + static_cast<size_t>(r) * static_cast<size_t>(nchunks) * 768ULL;
+          auto& esc = row_escs[r];
+          for (int ch = 0; ch < nchunks; ++ch) {
+            uint8_t* sm8  = rdst + static_cast<size_t>(ch) * 768ULL;
+            uint8_t* nib4 = sm8 + 512;
+            const int cbase = ch << 9;
+            for (int l = 0; l < 32; ++l) {
+              uint8_t* sm_l  = sm8 + l * 16;
+              uint8_t* nib_l = nib4 + l * 8;
+              const int col0 = cbase + l * 16;
+              for (int k = 0; k < 8; ++k) {
+                uint16_t w0 = src[col0 + 2 * k];
+                uint16_t w1 = src[col0 + 2 * k + 1];
+                uint8_t n0 = exp2nib[(w0 >> 7) & 0xffu];
+                uint8_t n1 = exp2nib[(w1 >> 7) & 0xffu];
+                sm_l[2 * k]     = static_cast<uint8_t>(((w0 >> 8) & 0x80u) | (w0 & 0x7fu));
+                sm_l[2 * k + 1] = static_cast<uint8_t>(((w1 >> 8) & 0x80u) | (w1 & 0x7fu));
+                nib_l[k]        = static_cast<uint8_t>((n0 & 0x0fu) | ((n1 & 0x0fu) << 4));
+                if (n0 == 15u) esc.push_back(static_cast<uint32_t>(col0 + 2 * k) | (static_cast<uint32_t>(w0) << 16));
+                if (n1 == 15u) esc.push_back(static_cast<uint32_t>(col0 + 2 * k + 1) | (static_cast<uint32_t>(w1) << 16));
+              }
+            }
+          }
+        }
+      });
+    }
+    for (auto& t : ths) t.join();
+  }
+
+  // 3. Build CSR esc_off[N + 1] & esc_ent[max(1, total_esc)]
+  const size_t off_bytes = static_cast<size_t>(N + 1) * sizeof(uint32_t);
+  out.esc_off = fb_->alloc_gpu_host(off_bytes);
+  owned_bufs_.push_back(out.esc_off);
+  resident_bytes_ += off_bytes;
+  uint32_t* h_off = static_cast<uint32_t*>(out.esc_off.host_ptr);
+  uint32_t total_esc = 0;
+  for (int r = 0; r < N; ++r) {
+    h_off[r] = total_esc;
+    total_esc += static_cast<uint32_t>(row_escs[r].size());
+  }
+  h_off[N] = total_esc;
+  out.n_esc = total_esc;
+
+  const size_t ent_bytes = static_cast<size_t>(std::max<uint32_t>(1u, total_esc)) * sizeof(uint32_t);
+  out.esc_ent = fb_->alloc_gpu_host(ent_bytes);
+  owned_bufs_.push_back(out.esc_ent);
+  resident_bytes_ += ent_bytes;
+  uint32_t* h_ent = static_cast<uint32_t*>(out.esc_ent.host_ptr);
+  h_ent[0] = 0;
+  for (int r = 0; r < N; ++r) {
+    if (!row_escs[r].empty()) {
+      std::memcpy(h_ent + h_off[r], row_escs[r].data(), row_escs[r].size() * sizeof(uint32_t));
+    }
+  }
+  return out;
+}
+
+Bf16Zf12FB ModelWeightsFB::load_bf16_zf12(const CheckpointIndex& ckpt, const std::string& name, int N, int K) {
+  const TensorLoc* tl = ckpt.find(name);
+  if (!tl) throw std::runtime_error("ModelWeightsFB: missing tensor " + name);
+  std::vector<uint16_t> tmp(tl->byte_size / sizeof(uint16_t));
+  ckpt.read_tensor(*tl, tmp.data(), tl->byte_size);
+  ::posix_fadvise(ckpt.shard(tl->shard_idx).fd_buffered,
+                  static_cast<off_t>(tl->abs_offset),
+                  static_cast<off_t>(tl->byte_size), POSIX_FADV_DONTNEED);
+  return compress_bf16_zf12(tmp.data(), N, K);
 }
 
 FbBuf ModelWeightsFB::alloc_and_load(const CheckpointIndex& ckpt, const std::string& name, bool optional) {
@@ -377,9 +524,19 @@ void ModelWeightsFB::load(IreeFullBox& fb, const CheckpointIndex& ckpt, int laye
     load_layer(ckpt, layers_[l], pref, l, false);
   }
 
+  const bool enable_zf12 = (std::getenv("DSV41_NO_ZF12") == nullptr);
   if (load_head) {
-    final_norm_  = alloc_and_load(ckpt, "norm.weight");
-    head_weight_ = alloc_and_load(ckpt, "head.weight");
+    final_norm_ = alloc_and_load(ckpt, "norm.weight");
+    if (enable_zf12) {
+      auto t_zf0 = std::chrono::steady_clock::now();
+      head_weight_zf12_ = load_bf16_zf12(ckpt, "head.weight", Config::VOCAB_SIZE, Config::HIDDEN_SIZE);
+      double zf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_zf0).count();
+      std::fprintf(stderr, "[ZipFusion-12] head.weight compressed 100%% lossless: 1262.5 -> %.1f MiB (esc=%u, %.1f ms)\n",
+                   (head_weight_zf12_.data.bytes + head_weight_zf12_.esc_off.bytes + head_weight_zf12_.esc_ent.bytes) / (1024.0 * 1024.0),
+                   head_weight_zf12_.n_esc, zf_ms);
+    } else {
+      head_weight_ = alloc_and_load(ckpt, "head.weight");
+    }
   }
 
   if (load_dspark && ckpt.find("mtp.0.main_proj.weight")) {
@@ -399,6 +556,40 @@ void ModelWeightsFB::load(IreeFullBox& fb, const CheckpointIndex& ckpt, int laye
 
   if (build_npu_routers && fb.has_npu()) {
     build_npu_router_windows();
+  }
+
+  // Wave 46B-1: Compress 40L gate_w + comp_wkv/wgate + DSpark gate_w to 100% lossless ZipFusion-12!
+  // Done AFTER build_npu_router_windows() so NPU windows pack from raw gate_w before freeing raw FbBufs.
+  if (enable_zf12) {
+    auto t_zf1 = std::chrono::steady_clock::now();
+    size_t saved_b = 0;
+    auto convert = [&](FbBuf& raw_buf, Bf16Zf12FB& dst, int N, int K) {
+      if (!raw_buf.valid() || (K % 512) != 0) return;
+      size_t before = raw_buf.bytes;
+      dst = compress_bf16_zf12(static_cast<const uint16_t*>(raw_buf.host_ptr), N, K);
+      size_t after = dst.data.bytes + dst.pal.bytes + dst.esc_off.bytes + dst.esc_ent.bytes;
+      if (before > after) saved_b += (before - after);
+      release_owned_buf(raw_buf);
+    };
+    for (int l = layer_start; l < layer_end; ++l) {
+      auto& lw = layers_[l];
+      convert(lw.gate_w, lw.gate_w_zf12, Config::N_ROUTED_EXPERTS, Config::HIDDEN_SIZE);
+      if (lw.has_compressor) {
+        convert(lw.comp_wkv, lw.comp_wkv_zf12, Config::HEAD_DIM, Config::HIDDEN_SIZE);
+        if (lw.comp_wgate.valid()) {
+          convert(lw.comp_wgate, lw.comp_wgate_zf12, Config::HEAD_DIM, Config::HIDDEN_SIZE);
+        }
+      }
+    }
+    if (dspark_.loaded) {
+      for (int dl = 0; dl < Config::NUM_DRAFT_LAYERS; ++dl) {
+        convert(dspark_.layers[dl].gate_w, dspark_.layers[dl].gate_w_zf12,
+                Config::DSPARK_N_EXPERTS, Config::HIDDEN_SIZE);
+      }
+    }
+    double zf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_zf1).count();
+    std::fprintf(stderr, "[ZipFusion-12] compressed 40L gate_w + comp + DSpark gate_w: -%.1f MiB UMA in %.1f ms\n",
+                 saved_b / (1024.0 * 1024.0), zf_ms);
   }
 
   std::fprintf(stderr, "[ModelWeightsFB] loaded layers [%d..%d) head=%d dspark=%d -> %.2f GiB in PURE libiree.so (ZERO HIP!)\n",

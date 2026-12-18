@@ -17,6 +17,18 @@ struct Fp8LinearFB {
   bool valid() const { return w.valid(); }
 };
 
+// Wave 46B-1 (Brief #6 §1): 100% Bit-Exact Lossless ZipFusion-12 BF16 (12.01 bpw, 0 LDS LUT, O(1) row access!)
+struct Bf16Zf12FB {
+  FbBuf data;    // [N, K/512, 768 B]: 512 B sm8 + 256 B nib4 per 512-weight chunk
+  FbBuf pal;     // 16 B (4x uint32_t -> 4 SGPRs, ZERO LDS!)
+  FbBuf esc_off; // [N + 1] uint32_t CSR row offsets
+  FbBuf esc_ent; // [max(1, n_esc)] uint32_t: (col:16) | (raw_bf16:16)
+  int N = 0;
+  int K = 0;
+  uint32_t n_esc = 0;
+  bool valid() const { return data.valid(); }
+};
+
 struct NpuPackedLinearFB {
   FbBuf w_i8;   // K128_VSW packed INT8 in pool_shared_host_ (GPU+NPU zero-copy!)
   FbBuf w_sc;   // [N_pad] FP32 per-row scales
@@ -40,6 +52,7 @@ struct LayerWeightsFB {
 
   bool has_compressor = false;
   FbBuf comp_wkv, comp_wgate, comp_norm;
+  Bf16Zf12FB comp_wkv_zf12, comp_wgate_zf12;
 
   bool has_indexer = false;
   Fp8LinearFB idx_wq_b;
@@ -50,6 +63,7 @@ struct LayerWeightsFB {
   FbBuf eng_q_w, eng_k_w;
 
   FbBuf gate_w, gate_bias;
+  Bf16Zf12FB gate_w_zf12;
   Fp8LinearFB sh_w1, sh_w2, sh_w3;
 
   // Lazy-packed XDNA 2 K128_VSW INT8 weights for strix-fullbox prefill (M >= 512)
@@ -98,11 +112,15 @@ class ModelWeightsFB {
 
   const FbBuf& final_norm() const { return final_norm_; }
   const FbBuf& head_weight() const { return head_weight_; }
+  const Bf16Zf12FB& head_weight_zf12() const { return head_weight_zf12_; }
   size_t resident_bytes() const { return resident_bytes_; }
 
  private:
   FbBuf alloc_and_load(const CheckpointIndex& ckpt, const std::string& name, bool optional = false);
   FbBuf alloc_and_load_f32_as_bf16(const CheckpointIndex& ckpt, const std::string& name);
+  Bf16Zf12FB compress_bf16_zf12(const uint16_t* raw, int N, int K);
+  Bf16Zf12FB load_bf16_zf12(const CheckpointIndex& ckpt, const std::string& name, int N, int K);
+  void release_owned_buf(FbBuf& b);
   Fp8LinearFB load_fp8(const CheckpointIndex& ckpt, const std::string& prefix, int N, int K, bool optional = false);
   void load_layer(const CheckpointIndex& ckpt, LayerWeightsFB& lw, const std::string& prefix,
                   int layer_id, bool is_draft);
@@ -112,6 +130,7 @@ class ModelWeightsFB {
   LayerWeightsFB layers_[Config::NUM_LAYERS];
   DSparkWeightsFB dspark_;
   FbBuf final_norm_, head_weight_;
+  Bf16Zf12FB head_weight_zf12_;
 
   // Stride-1 overlapping 5-layer NPU router windows covering EVERY layer 1..39 (~390 MiB total!)
   std::vector<NpuRouterWindowFB> router_wins_;

@@ -473,6 +473,8 @@ void Dsv41EngineFB::alloc_runtime_buffers() {
   b_mtp_margins_  = alloc_mb((size_t)Config::DSPARK_BLOCK_SIZE * 4);
   b_mtp_confs_    = alloc_mb((size_t)Config::DSPARK_BLOCK_SIZE * 4);
   b_cur_pos_      = alloc_g(64);
+  // Wave 46B-1: 5 MiB reusable scratch for prefill ZipFusion-12 decompress (max(gate_w=3.75M, comp=5.0M)!)
+  b_zf12_scratch_ = alloc_g(512ULL * Config::HIDDEN_SIZE * 2ULL);
 
   // Zero-copy GPU+NPU shared buffers!
   if (fb_.has_npu()) {
@@ -528,8 +530,82 @@ void Dsv41EngineFB::free_runtime_buffers() {
   markov_q4_ready_ = false;
 }
 
+void Dsv41EngineFB::bf16_lin_auto(
+    const FbBuf& y, size_t y_off, const FbBuf& x, size_t x_off,
+    const FbBuf& raw_w, const Bf16Zf12FB& zf_w,
+    int M, int N, int K, bool out_bf16) {
+  if (zf_w.valid()) {
+    if (M >= 1 && M <= 8) {
+      kern_.zf12_gemv(y, y_off, x, x_off, zf_w.data, zf_w.pal, zf_w.esc_off, zf_w.esc_ent,
+                      M, N, K, out_bf16);
+    } else {
+      kern_.decompress_bf16_zf12(b_zf12_scratch_, zf_w.data, zf_w.pal, zf_w.esc_off, zf_w.esc_ent, N, K);
+      kern_.bf16_linear(y, y_off, x, x_off, b_zf12_scratch_, 0, M, N, K, out_bf16);
+    }
+  } else {
+    kern_.bf16_linear(y, y_off, x, x_off, raw_w, 0, M, N, K, out_bf16);
+  }
+}
+
+void Dsv41EngineFB::head_argmax_auto(int T) {
+  constexpr int V = Config::VOCAB_SIZE;
+  constexpr int D = Config::HIDDEN_SIZE;
+  if (weights_.head_weight_zf12().valid()) {
+    const auto& zf = weights_.head_weight_zf12();
+    kern_.head_certified_argmax_zf12_multi(
+        b_argmax_, b_head_bounds_, b_head_cands_, b_head_cnt_, b_x_,
+        zf.data, zf.pal, zf.esc_off, zf.esc_ent,
+        b_head_lo4_, b_head_hi2_, b_head_sc_, b_head_err_, T, V, D);
+  } else {
+    kern_.head_certified_argmax_multi(
+        b_argmax_, b_head_bounds_, b_head_cands_, b_head_cnt_, b_x_,
+        weights_.head_weight(), b_head_lo4_, b_head_hi2_, b_head_sc_, b_head_err_, T, V, D);
+  }
+}
+
+void Dsv41EngineFB::head_gumbel_auto(int T, float inv_T, uint32_t pass_id) {
+  constexpr int V = Config::VOCAB_SIZE;
+  constexpr int D = Config::HIDDEN_SIZE;
+  if (weights_.head_weight_zf12().valid()) {
+    const auto& zf = weights_.head_weight_zf12();
+    kern_.head_certified_gumbel_zf12_multi(
+        b_argmax_, b_head_bounds_, b_head_cands_, b_head_cnt_, b_x_,
+        zf.data, zf.pal, zf.esc_off, zf.esc_ent,
+        b_head_lo4_, b_head_hi2_, b_head_sc_, b_head_err_, T, V, D,
+        inv_T, stoch_seed_lo_, stoch_seed_hi_, pass_id);
+  } else {
+    kern_.head_certified_gumbel_multi(
+        b_argmax_, b_head_bounds_, b_head_cands_, b_head_cnt_, b_x_,
+        weights_.head_weight(), b_head_lo4_, b_head_hi2_, b_head_sc_, b_head_err_, T, V, D,
+        inv_T, stoch_seed_lo_, stoch_seed_hi_, pass_id);
+  }
+}
+
+void Dsv41EngineFB::head_eval_subset_auto(int T, int max_n, int cand_stride) {
+  constexpr int D = Config::HIDDEN_SIZE;
+  if (weights_.head_weight_zf12().valid()) {
+    const auto& zf = weights_.head_weight_zf12();
+    kern_.head_eval_subset_zf12(b_logits_, b_head_cands_, b_head_cnt_, b_x_,
+                                zf.data, zf.pal, zf.esc_off, zf.esc_ent, T, D, max_n, cand_stride);
+  } else {
+    kern_.head_eval_subset_bf16(b_logits_, b_head_cands_, b_head_cnt_, b_x_,
+                                weights_.head_weight(), T, D, max_n, cand_stride);
+  }
+}
+
+void Dsv41EngineFB::head_full_linear_auto(
+    const FbBuf& y, size_t y_off, const FbBuf& x, size_t x_off, int T, int N) {
+  constexpr int D = Config::HIDDEN_SIZE;
+  if (weights_.head_weight_zf12().valid()) {
+    const auto& zf = weights_.head_weight_zf12();
+    kern_.zf12_gemv(y, y_off, x, x_off, zf.data, zf.pal, zf.esc_off, zf.esc_ent, T, N, D, false);
+  } else {
+    kern_.bf16_linear(y, y_off, x, x_off, weights_.head_weight(), 0, T, N, D, false);
+  }
+}
+
 void Dsv41EngineFB::build_head_screen() {
-  if (!opts_.enable_head_screen || !weights_.head_weight().valid()) return;
+  if (!opts_.enable_head_screen || (!weights_.head_weight().valid() && !weights_.head_weight_zf12().valid())) return;
   constexpr int V = Config::VOCAB_SIZE;
   constexpr int D = Config::HIDDEN_SIZE;
   auto alloc_g = [&](size_t bytes) -> FbBuf {
@@ -547,7 +623,13 @@ void Dsv41EngineFB::build_head_screen() {
   b_head_cnt_    = alloc_g((size_t)kMaxDecT * 2 * 4);
 
   auto t0 = std::chrono::steady_clock::now();
-  kern_.build_head_6bit(b_head_lo4_, b_head_hi2_, b_head_sc_, b_head_err_, weights_.head_weight(), V, D);
+  if (weights_.head_weight_zf12().valid()) {
+    const auto& zf = weights_.head_weight_zf12();
+    kern_.build_head_6bit_zf12(b_head_lo4_, b_head_hi2_, b_head_sc_, b_head_err_,
+                               zf.data, zf.pal, zf.esc_off, zf.esc_ent, V, D);
+  } else {
+    kern_.build_head_6bit(b_head_lo4_, b_head_hi2_, b_head_sc_, b_head_err_, weights_.head_weight(), V, D);
+  }
   fb_.sync_gpu();
   double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   head_screen_ready_ = true;
@@ -973,7 +1055,7 @@ void Dsv41EngineFB::run_layer_front(int l, int T, int start_pos) {
                                         b_mhc_pmix_, b_mhc_pss_, lw.hc_ffn_scale, lw.hc_ffn_base,
                                         40, T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
 
-    kern_.bf16_linear(b_rlogits_, 0, b_x_, 0, lw.gate_w, 0, T, Config::N_ROUTED_EXPERTS, D, false);
+    bf16_lin_auto(b_rlogits_, 0, b_x_, 0, lw.gate_w, lw.gate_w_zf12, T, Config::N_ROUTED_EXPERTS, D, false);
     kern_.router_topk(b_topk_idx_, b_topk_w_, b_rank_idx_, b_rlogits_, lw.gate_bias,
                       T, Config::N_ROUTED_EXPERTS, Config::TOP_K, 12, Config::ROUTED_SCALING_FACTOR);
   };
@@ -1059,13 +1141,13 @@ void Dsv41EngineFB::run_layer_front(int l, int T, int start_pos) {
 
     if (lw.has_compressor) {
       if (cr == 1) {
-        kern_.bf16_linear(b_comp_lat_, 0, b_x_, 0, lw.comp_wkv, 0, T, HD, D, true);
+        bf16_lin_auto(b_comp_lat_, 0, b_x_, 0, lw.comp_wkv, lw.comp_wkv_zf12, T, HD, D, true);
         kern_.rmsnorm(b_comp_lat_, b_comp_lat_, lw.comp_norm, T, HD, Config::RMS_EPS);
         produced_latent = true;
         lat_count = T;
       } else {
-        kern_.bf16_linear(b_gate_, 0, b_x_, 0, lw.comp_wkv, 0, T, HD, D, false);
-        kern_.bf16_linear(b_up_,   0, b_x_, 0, lw.comp_wgate, 0, T, HD, D, false);
+        bf16_lin_auto(b_gate_, 0, b_x_, 0, lw.comp_wkv, lw.comp_wkv_zf12, T, HD, D, false);
+        bf16_lin_auto(b_up_,   0, b_x_, 0, lw.comp_wgate, lw.comp_wgate_zf12, T, HD, D, false);
         if (T > 1) {
           fb_.copy_gpu(b_comp_kv_snap_[kv_src], 0, b_gate_, 0, (size_t)T * HD * 4);
           fb_.copy_gpu(b_comp_sc_snap_[kv_src], 0, b_up_,   0, (size_t)T * HD * 4);
@@ -1365,7 +1447,7 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
   if (opts_.enable_prefetch && (!opts_.enable_npu_router || !fb_.has_npu()) && l + 1 < Config::NUM_LAYERS) {
     const auto& nw = weights_.layer(l + 1);
     int pred_limit = (T == 1) ? 5 : 12;
-    kern_.bf16_linear(b_lrl_, 0, b_x_, 0, nw.gate_w, 0, T, Config::N_ROUTED_EXPERTS, D, false);
+    bf16_lin_auto(b_lrl_, 0, b_x_, 0, nw.gate_w, nw.gate_w_zf12, T, Config::N_ROUTED_EXPERTS, D, false);
     kern_.router_topk(b_lti_, b_ltw_, b_lrank_, b_lrl_, nw.gate_bias,
                       T, Config::N_ROUTED_EXPERTS, Config::TOP_K, 12, Config::ROUTED_SCALING_FACTOR);
     fb_.sync_gpu();
@@ -1892,10 +1974,7 @@ void Dsv41EngineFB::forward_decode(const int32_t* tokens, int T, int start_pos,
     if (!cmd) {
       cmd = fb_.begin_record(/*acquire_host=*/false);
       kern_.mhc_pre_rmsnorm(b_x_, b_h_, 0, b_pre_, 0, weights_.final_norm(), active_T, D, Config::RMS_EPS);
-      kern_.head_certified_argmax_multi(
-          b_argmax_, b_head_bounds_, b_head_cands_, b_head_cnt_,
-          b_x_, weights_.head_weight(), b_head_lo4_, b_head_hi2_, b_head_sc_, b_head_err_,
-          active_T, Config::VOCAB_SIZE, D);
+      head_argmax_auto(active_T);
       fb_.end_record(cmd, /*release_host=*/!fb_.has_coherent_mailbox());
     }
     uint64_t h_sig = fb_.replay_cmd_signal(cmd);
@@ -1908,12 +1987,9 @@ void Dsv41EngineFB::forward_decode(const int32_t* tokens, int T, int start_pos,
   } else {
     kern_.mhc_pre_rmsnorm(b_x_, b_h_, 0, b_pre_, 0, weights_.final_norm(), active_T, D, Config::RMS_EPS);
     if (head_screen_ready_ && active_T <= kMaxDecT) {
-      kern_.head_certified_argmax_multi(
-          b_argmax_, b_head_bounds_, b_head_cands_, b_head_cnt_,
-          b_x_, weights_.head_weight(), b_head_lo4_, b_head_hi2_, b_head_sc_, b_head_err_,
-          active_T, Config::VOCAB_SIZE, D);
+      head_argmax_auto(active_T);
     } else {
-      kern_.bf16_linear(b_logits_, 0, b_x_, 0, weights_.head_weight(), 0, active_T, Config::VOCAB_SIZE, D, false);
+      head_full_linear_auto(b_logits_, 0, b_x_, 0, active_T, Config::VOCAB_SIZE);
       for (int t = 0; t < active_T; ++t) {
         kern_.argmax_f32(b_argmax_, (size_t)t * 4, b_logits_, (size_t)t * Config::VOCAB_SIZE * 4, Config::VOCAB_SIZE);
       }
@@ -2064,7 +2140,7 @@ void Dsv41EngineFB::draft_dspark(int32_t last_token, int main_pos, int n_max,
                                             b_mhc_pmix_, b_mhc_pss_, lw.hc_ffn_scale, lw.hc_ffn_base,
                                             40, B, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
 
-        kern_.bf16_linear(b_rlogits_, 0, b_x_, 0, lw.gate_w, 0, B, Config::DSPARK_N_EXPERTS, D, false);
+        bf16_lin_auto(b_rlogits_, 0, b_x_, 0, lw.gate_w, lw.gate_w_zf12, B, Config::DSPARK_N_EXPERTS, D, false);
         kern_.router_topk(b_topk_idx_, b_topk_w_, FbBuf{}, b_rlogits_, lw.gate_bias,
                           B, Config::DSPARK_N_EXPERTS, Config::DSPARK_TOP_K, Config::DSPARK_TOP_K,
                           Config::ROUTED_SCALING_FACTOR);
@@ -2174,7 +2250,7 @@ void Dsv41EngineFB::draft_dspark(int32_t last_token, int main_pos, int n_max,
                               B, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
       kern_.mhc_pre_rmsnorm(b_x_, b_h_next_, 0, b_pre_next_, 0, lw.ffn_norm, B, D, Config::RMS_EPS);
 
-      kern_.bf16_linear(b_rlogits_, 0, b_x_, 0, lw.gate_w, 0, B, Config::DSPARK_N_EXPERTS, D, false);
+      bf16_lin_auto(b_rlogits_, 0, b_x_, 0, lw.gate_w, lw.gate_w_zf12, B, Config::DSPARK_N_EXPERTS, D, false);
       kern_.router_topk(b_topk_idx_, b_topk_w_, FbBuf{}, b_rlogits_, lw.gate_bias,
                         B, Config::DSPARK_N_EXPERTS, Config::DSPARK_TOP_K, Config::DSPARK_TOP_K,
                         Config::ROUTED_SCALING_FACTOR);
@@ -2331,7 +2407,7 @@ void Dsv41EngineFB::draft_dspark(int32_t last_token, int main_pos, int n_max,
     kern_.head_logits_4bit_multi(b_mtp_logits_, b_head_bounds_, b_x_,
                                  b_head_lo4_, b_head_sc_, take, V_draft, D);
   } else {
-    kern_.bf16_linear(b_mtp_logits_, 0, b_x_, 0, weights_.head_weight(), 0, take, V_draft, D, false);
+    head_full_linear_auto(b_mtp_logits_, 0, b_x_, 0, take, V_draft);
   }
 
   // Zero-sync GPU DSpark Q4 Markov + Top2 + Confidence chain (42 us/step, 1 sync total!)
@@ -2661,7 +2737,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         // Compute FULL-LENGTH cr=1 b_comp_kv_[3] & b_idx_k_[3] across all M tokens BEFORE tapering L20!
         const int kv_src20 = Config::kv_source_idx(20);
         kern_.mhc_pre_rmsnorm_aq(p_x, p_h, 0, p_pre, 0, lw.attn_norm, M, D, Config::RMS_EPS);
-        kern_.bf16_linear(p_clat, 0, p_x, 0, lw.comp_wkv, 0, M, HD, D, true);
+        bf16_lin_auto(p_clat, 0, p_x, 0, lw.comp_wkv, lw.comp_wkv_zf12, M, HD, D, true);
         kern_.rmsnorm(p_clat, p_clat, lw.comp_norm, M, HD, Config::RMS_EPS);
         if (lw.has_indexer && lw.idx_wk.valid()) {
           kern_.bf16_linear(p_ikt, 0, p_clat, 0, lw.idx_wk, 0, M, Config::INDEX_HEAD_DIM, HD, true);
@@ -2732,7 +2808,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       uint64_t pre_probe_sig = 0;
       const int pre_probe_M = (yM >= 1024) ? std::min(yM, 512) : 0;
       if (pre_probe_M > 0) {
-        kern_.bf16_linear(p_rlog_probe, 0, p_x, 0, lw.gate_w, 0, pre_probe_M, Config::N_ROUTED_EXPERTS, D, false);
+        bf16_lin_auto(p_rlog_probe, 0, p_x, 0, lw.gate_w, lw.gate_w_zf12, pre_probe_M, Config::N_ROUTED_EXPERTS, D, false);
         kern_.router_topk(p_ti, p_tw, FbBuf{}, p_rlog_probe, lw.gate_bias,
                           pre_probe_M, Config::N_ROUTED_EXPERTS, Config::TOP_K, Config::TOP_K,
                           Config::ROUTED_SCALING_FACTOR);
@@ -2815,12 +2891,12 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         int lat_count = 0;
         int lat_start_slot = start_pos / cr;
         if (cr == 1) {
-          kern_.bf16_linear(p_clat, 0, p_x, 0, lw.comp_wkv, 0, yM, HD, D, true);
+          bf16_lin_auto(p_clat, 0, p_x, 0, lw.comp_wkv, lw.comp_wkv_zf12, yM, HD, D, true);
           kern_.rmsnorm(p_clat, p_clat, lw.comp_norm, yM, HD, Config::RMS_EPS);
           lat_count = yM;
         } else {
-          kern_.bf16_linear(p_g_comp, 0, p_x, 0, lw.comp_wkv, 0, yM, HD, D, false);
-          kern_.bf16_linear(p_u_comp, 0, p_x, 0, lw.comp_wgate, 0, yM, HD, D, false);
+          bf16_lin_auto(p_g_comp, 0, p_x, 0, lw.comp_wkv, lw.comp_wkv_zf12, yM, HD, D, false);
+          bf16_lin_auto(p_u_comp, 0, p_x, 0, lw.comp_wgate, lw.comp_wgate_zf12, yM, HD, D, false);
           int has_carry = comp_partial_len_[kv_src]; // 0 or 1
           lat_count = (has_carry + yM) / 2;
           if (lat_count > 0) {
@@ -2952,14 +3028,14 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       kern_.mhc_pre_rmsnorm(p_x, h_mid, 0, pren_act, 0, lw.ffn_norm, yM, D, Config::RMS_EPS);
 
       // Run Router FIRST + tiny 0.20 ms next-layer tail probe + mark timeline (ZERO extra GPU wait!)
-      kern_.bf16_linear(p_rlog, 0, p_x, 0, lw.gate_w, 0, yM, Config::N_ROUTED_EXPERTS, D, false);
+      bf16_lin_auto(p_rlog, 0, p_x, 0, lw.gate_w, lw.gate_w_zf12, yM, Config::N_ROUTED_EXPERTS, D, false);
       kern_.router_topk(p_ti, p_tw, FbBuf{}, p_rlog, lw.gate_bias,
                         yM, Config::N_ROUTED_EXPERTS, Config::TOP_K, Config::TOP_K, Config::ROUTED_SCALING_FACTOR);
       const int next_probe_M = (yM >= 1024 && l + 1 < Config::NUM_LAYERS) ? std::min(yM, 512) : 0;
       if (next_probe_M > 0) {
         const auto& nlw = weights_.layer(l + 1);
         const size_t tail_x_off = (size_t)(yM - next_probe_M) * D * 2;
-        kern_.bf16_linear(p_rlog, 0, p_x, tail_x_off, nlw.gate_w, 0, next_probe_M, Config::N_ROUTED_EXPERTS, D, false);
+        bf16_lin_auto(p_rlog, 0, p_x, tail_x_off, nlw.gate_w, nlw.gate_w_zf12, next_probe_M, Config::N_ROUTED_EXPERTS, D, false);
         kern_.router_topk(p_tin, p_twn, FbBuf{}, p_rlog, nlw.gate_bias,
                           next_probe_M, Config::N_ROUTED_EXPERTS, Config::TOP_K, Config::TOP_K, Config::ROUTED_SCALING_FACTOR);
       }
@@ -3762,14 +3838,11 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         run_certified_stochastic_head(1, tmp_tok);
         final_tok = tmp_tok[0];
       } else if (head_screen_ready_) {
-        kern_.head_certified_argmax_multi(
-            b_argmax_, b_head_bounds_, b_head_cands_, b_head_cnt_,
-            b_x_, weights_.head_weight(), b_head_lo4_, b_head_hi2_, b_head_sc_, b_head_err_,
-            1, Config::VOCAB_SIZE, D);
+        head_argmax_auto(1);
         fb_.sync_gpu();
         final_tok = static_cast<const int32_t*>(b_argmax_.host_ptr)[0];
       } else {
-        kern_.bf16_linear(b_logits_, 0, b_x_, 0, weights_.head_weight(), 0, 1, Config::VOCAB_SIZE, D, false);
+        head_full_linear_auto(b_logits_, 0, b_x_, 0, 1, Config::VOCAB_SIZE);
         kern_.argmax_f32(b_argmax_, 0, b_logits_, 0, Config::VOCAB_SIZE);
         fb_.sync_gpu();
         final_tok = static_cast<const int32_t*>(b_argmax_.host_ptr)[0];
@@ -4054,7 +4127,7 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
           FbBuf h_v   = s_h.view((size_t)c_off * 4 * D * 2, (size_t)M * 4 * D * 2);
           FbBuf pre_v = s_pre.view((size_t)c_off * 16, (size_t)M * 16);
           kern_.mhc_pre_rmsnorm_aq(p_x, h_v, 0, pre_v, 0, lw.attn_norm, M, D, Config::RMS_EPS);
-          kern_.bf16_linear(p_clat, 0, p_x, 0, lw.comp_wkv, 0, M, HD, D, true);
+          bf16_lin_auto(p_clat, 0, p_x, 0, lw.comp_wkv, lw.comp_wkv_zf12, M, HD, D, true);
           kern_.rmsnorm(p_clat, p_clat, lw.comp_norm, M, HD, Config::RMS_EPS);
           if (lw.has_indexer && lw.idx_wk.valid()) {
             kern_.bf16_linear(p_ikt, 0, p_clat, 0, lw.idx_wk, 0, M, Config::INDEX_HEAD_DIM, HD, true);
@@ -4134,12 +4207,12 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
           int lat_count = 0;
           int lat_start_slot = c_pos / cr;
           if (cr == 1) {
-            kern_.bf16_linear(p_clat, 0, p_x, 0, lw.comp_wkv, 0, M, HD, D, true);
+            bf16_lin_auto(p_clat, 0, p_x, 0, lw.comp_wkv, lw.comp_wkv_zf12, M, HD, D, true);
             kern_.rmsnorm(p_clat, p_clat, lw.comp_norm, M, HD, Config::RMS_EPS);
             lat_count = M;
           } else {
-            kern_.bf16_linear(p_g_comp, 0, p_x, 0, lw.comp_wkv, 0, M, HD, D, false);
-            kern_.bf16_linear(p_u_comp, 0, p_x, 0, lw.comp_wgate, 0, M, HD, D, false);
+            bf16_lin_auto(p_g_comp, 0, p_x, 0, lw.comp_wkv, lw.comp_wkv_zf12, M, HD, D, false);
+            bf16_lin_auto(p_u_comp, 0, p_x, 0, lw.comp_wgate, lw.comp_wgate_zf12, M, HD, D, false);
             int has_carry = comp_partial_len_[kv_src];
             lat_count = (has_carry + M) / 2;
             if (lat_count > 0) {
@@ -4231,7 +4304,7 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
         kern_.mhc_pre_rmsnorm(x_v, h_v, 0, pren_v, 0, lw.ffn_norm, M, D, Config::RMS_EPS);
 
         // Router + Shared Expert across chunk M
-        kern_.bf16_linear(p_rlog, 0, x_v, 0, lw.gate_w, 0, M, Config::N_ROUTED_EXPERTS, D, false);
+        bf16_lin_auto(p_rlog, 0, x_v, 0, lw.gate_w, lw.gate_w_zf12, M, Config::N_ROUTED_EXPERTS, D, false);
         kern_.router_topk(ti_v, tw_v, FbBuf{}, p_rlog, lw.gate_bias,
                           M, Config::N_ROUTED_EXPERTS, Config::TOP_K, Config::TOP_K, Config::ROUTED_SCALING_FACTOR);
         kern_.act_quant_fp8_inplace(x_v, 0, M, D);
@@ -4678,14 +4751,11 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
         run_certified_stochastic_head(1, tmp_tok);
         final_tok = tmp_tok[0];
       } else if (head_screen_ready_) {
-        kern_.head_certified_argmax_multi(
-            b_argmax_, b_head_bounds_, b_head_cands_, b_head_cnt_,
-            b_x_, weights_.head_weight(), b_head_lo4_, b_head_hi2_, b_head_sc_, b_head_err_,
-            1, Config::VOCAB_SIZE, D);
+        head_argmax_auto(1);
         fb_.sync_gpu();
         final_tok = static_cast<const int32_t*>(b_argmax_.host_ptr)[0];
       } else {
-        kern_.bf16_linear(b_logits_, 0, b_x_, 0, weights_.head_weight(), 0, 1, Config::VOCAB_SIZE, D, false);
+        head_full_linear_auto(b_logits_, 0, b_x_, 0, 1, Config::VOCAB_SIZE);
         kern_.argmax_f32(b_argmax_, 0, b_logits_, 0, Config::VOCAB_SIZE);
         fb_.sync_gpu();
         final_tok = static_cast<const int32_t*>(b_argmax_.host_ptr)[0];
@@ -5060,7 +5130,7 @@ void Dsv41EngineFB::run_certified_stochastic_head(int T, std::vector<int32_t>& o
   static const bool no_head_screen = (std::getenv("DSV41_NO_HEAD_SCREEN") != nullptr);
 
   if (!head_screen_ready_ || no_head_screen || T > kMaxDecT) {
-    kern_.bf16_linear(b_logits_, 0, b_x_, 0, weights_.head_weight(), 0, T, V, D, false);
+    head_full_linear_auto(b_logits_, 0, b_x_, 0, T, V);
     fb_.sync_gpu();
     const float* all_lg = static_cast<const float*>(b_logits_.host_ptr);
     for (int t = 0; t < T; ++t) {
@@ -5075,10 +5145,7 @@ void Dsv41EngineFB::run_certified_stochastic_head(int T, std::vector<int32_t>& o
   // Branch 1: Pure Temperature (T > 0, top_p = 1.0, top_k = 0 — DeepSeek-V4.1 Official Default!)
   // 100% GPU-only Philox-4x32 Gumbel-Max Certified Screen (0% fallback, ~2.5 ms for T=1..8, TVD = 0.0!)
   if (!need_filter) {
-    kern_.head_certified_gumbel_multi(
-        b_argmax_, b_head_bounds_, b_head_cands_, b_head_cnt_,
-        b_x_, weights_.head_weight(), b_head_lo4_, b_head_hi2_, b_head_sc_, b_head_err_,
-        T, V, D, inv_T, stoch_seed_lo_, stoch_seed_hi_, pass_id);
+    head_gumbel_auto(T, inv_T, pass_id);
     fb_.sync_gpu();
     std::atomic_thread_fence(std::memory_order_acquire);
     const int32_t* h_ids = static_cast<const int32_t*>(b_argmax_.host_ptr);
@@ -5093,8 +5160,7 @@ void Dsv41EngineFB::run_certified_stochastic_head(int T, std::vector<int32_t>& o
     }
     if (!fb_rows.empty()) {
       for (int t : fb_rows) {
-        kern_.bf16_linear(b_logits_, (size_t)t * V * 4, b_x_, (size_t)t * D * 2,
-                          weights_.head_weight(), 0, 1, V, D, false);
+        head_full_linear_auto(b_logits_, (size_t)t * V * 4, b_x_, (size_t)t * D * 2, 1, V);
       }
       fb_.sync_gpu();
       const float* all_lg = static_cast<const float*>(b_logits_.host_ptr);
@@ -5153,8 +5219,7 @@ void Dsv41EngineFB::run_certified_stochastic_head(int T, std::vector<int32_t>& o
   }
 
   // Evaluate exact official BF16 logits on S_t (~0.01 ms!)
-  kern_.head_eval_subset_bf16(b_logits_, b_head_cands_, b_head_cnt_, b_x_, weights_.head_weight(),
-                              T, D, B_SUB, CAND_STRIDE);
+  head_eval_subset_auto(T, B_SUB, CAND_STRIDE);
   fb_.sync_gpu();
   const float* sub_vals = static_cast<const float*>(b_logits_.host_ptr);
 
@@ -5278,8 +5343,7 @@ void Dsv41EngineFB::run_certified_stochastic_head(int T, std::vector<int32_t>& o
         h_cnt[t] = 0;
       }
     }
-    kern_.head_eval_subset_bf16(b_logits_, b_head_cands_, b_head_cnt_, b_x_, weights_.head_weight(),
-                                T, D, max_gm, CAND_STRIDE);
+    head_eval_subset_auto(T, max_gm, CAND_STRIDE);
     fb_.sync_gpu();
     for (int t = 0; t < T; ++t) {
       if (state[t] != 2) continue;
@@ -5308,8 +5372,7 @@ void Dsv41EngineFB::run_certified_stochastic_head(int T, std::vector<int32_t>& o
   }
   if (!fb_rows.empty()) {
     for (int t : fb_rows) {
-      kern_.bf16_linear(b_logits_, (size_t)t * V * 4, b_x_, (size_t)t * D * 2,
-                        weights_.head_weight(), 0, 1, V, D, false);
+      head_full_linear_auto(b_logits_, (size_t)t * V * 4, b_x_, (size_t)t * D * 2, 1, V);
     }
     fb_.sync_gpu();
     const float* all_lg = static_cast<const float*>(b_logits_.host_ptr);

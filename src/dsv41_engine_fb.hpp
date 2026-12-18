@@ -355,6 +355,14 @@ class Dsv41EngineFB {
                              float* out_query_prob = nullptr, int32_t query_tok = -1);
   int32_t sample_logits_philox_gumbel(const float* logits, int V, int tok_idx, uint32_t pass_id);
   void run_certified_stochastic_head(int T, std::vector<int32_t>& out_tokens);
+  // Wave 46B-1: Auto-dispatch raw BF16 or 100% lossless ZipFusion-12 BF16!
+  void bf16_lin_auto(const FbBuf& y, size_t y_off, const FbBuf& x, size_t x_off,
+                     const FbBuf& raw_w, const Bf16Zf12FB& zf_w,
+                     int M, int N, int K, bool out_bf16);
+  void head_argmax_auto(int T);
+  void head_gumbel_auto(int T, float inv_T, uint32_t pass_id);
+  void head_eval_subset_auto(int T, int max_n, int cand_stride);
+  void head_full_linear_auto(const FbBuf& y, size_t y_off, const FbBuf& x, size_t x_off, int T, int N);
   std::vector<ExpertRequestResult> prev_layer_reqs_;
 
   // Indirect GPU-side decode position slots: [0]=decode start_pos, [1]=seed_dspark pos, [2]=draft_dspark main_pos
@@ -383,6 +391,7 @@ class Dsv41EngineFB {
   // Certified 6-bit multi-row output head screen
   FbBuf b_head_lo4_, b_head_hi2_, b_head_sc_, b_head_err_;
   FbBuf b_head_bounds_, b_head_cands_, b_head_cnt_;
+  FbBuf b_zf12_scratch_; // 5 MiB reusable prefill decompress scratch for gate_w / comp_wkv / comp_wgate!
   bool head_screen_ready_ = false;
 
   // DSpark buffers + Q4 Markov head (7x less DRAM traffic -> 42 us/step!) + Zero-Sync 384-expert Slab!

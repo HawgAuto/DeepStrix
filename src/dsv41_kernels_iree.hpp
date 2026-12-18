@@ -241,6 +241,30 @@ class FullBoxKernels {
                                      int T, int V, int D);
   void head_eval_subset_bf16(const FbBuf& out_vals, const FbBuf& cands, const FbBuf& cnt,
                              const FbBuf& x, const FbBuf& head_w, int T, int D, int max_n, int cand_stride);
+  // Wave 46B-1: 100% Lossless ZipFusion-12 BF16 dispatch helpers (0 LDS LUT!)
+  void zf12_gemv(const FbBuf& y, size_t y_off, const FbBuf& x, size_t x_off,
+                 const FbBuf& zf_data, const FbBuf& zf_pal, const FbBuf& zf_eoff, const FbBuf& zf_eent,
+                 int T, int N, int K, bool out_bf16);
+  void decompress_bf16_zf12(const FbBuf& out_bf16, const FbBuf& zf_data, const FbBuf& zf_pal,
+                            const FbBuf& zf_eoff, const FbBuf& zf_eent, int N, int K);
+  void build_head_6bit_zf12(const FbBuf& lo4, const FbBuf& hi2, const FbBuf& sc, const FbBuf& err,
+                            const FbBuf& zf_data, const FbBuf& zf_pal, const FbBuf& zf_eoff, const FbBuf& zf_eent,
+                            int V, int D);
+  void head_certified_argmax_zf12_multi(const FbBuf& out_ids, const FbBuf& bounds, const FbBuf& cands,
+                                        const FbBuf& cnt, const FbBuf& x,
+                                        const FbBuf& zf_data, const FbBuf& zf_pal, const FbBuf& zf_eoff, const FbBuf& zf_eent,
+                                        const FbBuf& hi4, const FbBuf& lo2, const FbBuf& sc, const FbBuf& err,
+                                        int T, int V, int D);
+  void head_certified_gumbel_zf12_multi(const FbBuf& out_ids, const FbBuf& bounds, const FbBuf& cands,
+                                        const FbBuf& cnt, const FbBuf& x,
+                                        const FbBuf& zf_data, const FbBuf& zf_pal, const FbBuf& zf_eoff, const FbBuf& zf_eent,
+                                        const FbBuf& hi4, const FbBuf& lo2, const FbBuf& sc, const FbBuf& err,
+                                        int T, int V, int D, float inv_T,
+                                        uint32_t seed_lo, uint32_t seed_hi, uint32_t pass_id);
+  void head_eval_subset_zf12(const FbBuf& out_vals, const FbBuf& cands, const FbBuf& cnt,
+                             const FbBuf& x,
+                             const FbBuf& zf_data, const FbBuf& zf_pal, const FbBuf& zf_eoff, const FbBuf& zf_eent,
+                             int T, int D, int max_n, int cand_stride);
   void head_logits_6bit_multi(const FbBuf& out_logits, const FbBuf& xstats, const FbBuf& x,
                               const FbBuf& lo4, const FbBuf& hi2, const FbBuf& sc, int T, int V, int D);
   void head_logits_4bit_multi(const FbBuf& out_logits, const FbBuf& xstats, const FbBuf& x,
@@ -435,6 +459,12 @@ class FullBoxKernels {
   FbKernel k_h6_ver_gumbel_part_;
   FbKernel k_h6_screen_bounds_;
   FbKernel k_h6_eval_subset_;
+  FbKernel k_zf12_mt_[8][2];
+  FbKernel k_zf12_decomp_;
+  FbKernel k_build_h6_zf12_;
+  FbKernel k_h6_ver_zf12_part_;
+  FbKernel k_h6_ver_gumbel_zf12_part_;
+  FbKernel k_h6_eval_subset_zf12_;
   FbKernel k_fp4_aq_;
   FbKernel k_fp4_aq_32_;
   FbKernel k_pack_nvfp4_kv_;

@@ -210,6 +210,17 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
   k_h6_ver_gumbel_part_ = fb.get_kernel(ex_ops, "k_head_verify_gumbel_part");
   k_h6_screen_bounds_   = fb.get_kernel(ex_ops, "k_head_screen_6bit_bounds_multi");
   k_h6_eval_subset_     = fb.get_kernel(ex_ops, "k_head_eval_subset_bf16");
+  for (int t = 1; t <= 8; ++t) {
+    std::snprintf(sym, sizeof(sym), "k_zf12_gemv_t%d_f32", t);
+    k_zf12_mt_[t - 1][0] = fb.get_kernel(ex_ops, sym);
+    std::snprintf(sym, sizeof(sym), "k_zf12_gemv_t%d_bf16", t);
+    k_zf12_mt_[t - 1][1] = fb.get_kernel(ex_ops, sym);
+  }
+  k_zf12_decomp_             = fb.get_kernel(ex_ops, "k_decompress_bf16_zf12");
+  k_build_h6_zf12_           = fb.get_kernel(ex_ops, "k_build_head_6bit_zf12");
+  k_h6_ver_zf12_part_        = fb.get_kernel(ex_ops, "k_head_verify_zf12_part");
+  k_h6_ver_gumbel_zf12_part_ = fb.get_kernel(ex_ops, "k_head_verify_gumbel_zf12_part");
+  k_h6_eval_subset_zf12_     = fb.get_kernel(ex_ops, "k_head_eval_subset_zf12");
   k_fp4_aq_          = fb.get_kernel(ex_ops, "_ZN5dsv4112_GLOBAL__N_123k_fp4_act_quant_inplaceEPtiib");
   k_fp4_aq_32_       = fb.get_kernel(ex_ops, "k_fp4_act_quant_32_e8m0");
   k_pack_nvfp4_kv_   = fb.get_kernel(ex_ops, "k_pack_nvfp4_kv");
@@ -1368,6 +1379,238 @@ void FullBoxKernels::head_eval_subset_bf16(
   iree_hal_buffer_ref_t refs[5] = { out_vals.ref(), cands.ref(), cnt.ref(), x.ref(), head_w.ref() };
   int32_t c[3] = {T, D, cand_stride};
   fb_->dispatch_gpu(k_h6_eval_subset_, (max_n + 7) / 8, T, 1, 256, 1, 1, refs, 5, c, sizeof(c));
+}
+
+void FullBoxKernels::zf12_gemv(
+    const FbBuf& y, size_t y_off, const FbBuf& x, size_t x_off,
+    const FbBuf& zf_data, const FbBuf& zf_pal, const FbBuf& zf_eoff, const FbBuf& zf_eent,
+    int T, int N, int K, bool out_bf16) {
+  iree_hal_buffer_ref_t refs[6] = {
+      y.ref(y_off), x.ref(x_off), zf_data.ref(), zf_pal.ref(), zf_eoff.ref(), zf_eent.ref()
+  };
+  int32_t c[2] = {N, K};
+  const int ti = std::max(1, std::min(8, T)) - 1;
+  const uint32_t bsz = (N <= 512) ? 64u : 256u;
+  const uint32_t wpg = bsz >> 5;
+  fb_->dispatch_gpu(k_zf12_mt_[ti][out_bf16 ? 1 : 0], (N + wpg - 1) / wpg, 1, 1, bsz, 1, 1, refs, 6, c, sizeof(c));
+}
+
+void FullBoxKernels::decompress_bf16_zf12(
+    const FbBuf& out_bf16, const FbBuf& zf_data, const FbBuf& zf_pal,
+    const FbBuf& zf_eoff, const FbBuf& zf_eent, int N, int K) {
+  iree_hal_buffer_ref_t refs[5] = { out_bf16.ref(), zf_data.ref(), zf_pal.ref(), zf_eoff.ref(), zf_eent.ref() };
+  int32_t c[2] = {N, K};
+  fb_->dispatch_gpu(k_zf12_decomp_, (N + 7) / 8, 1, 1, 256, 1, 1, refs, 5, c, sizeof(c));
+}
+
+void FullBoxKernels::build_head_6bit_zf12(
+    const FbBuf& lo4, const FbBuf& hi2, const FbBuf& sc, const FbBuf& err,
+    const FbBuf& zf_data, const FbBuf& zf_pal, const FbBuf& zf_eoff, const FbBuf& zf_eent,
+    int V, int D) {
+  iree_hal_buffer_ref_t refs[8] = {
+      lo4.ref(), hi2.ref(), sc.ref(), err.ref(),
+      zf_data.ref(), zf_pal.ref(), zf_eoff.ref(), zf_eent.ref()
+  };
+  int32_t c[2] = {V, D};
+  fb_->dispatch_gpu(k_build_h6_zf12_, (V + 7) / 8, 1, 1, 256, 1, 1, refs, 8, c, sizeof(c));
+}
+
+void FullBoxKernels::head_certified_argmax_zf12_multi(
+    const FbBuf& out_ids, const FbBuf& bounds, const FbBuf& cands,
+    const FbBuf& cnt, const FbBuf& x,
+    const FbBuf& zf_data, const FbBuf& zf_pal, const FbBuf& zf_eoff, const FbBuf& zf_eent,
+    const FbBuf& hi4, const FbBuf& lo2, const FbBuf& sc, const FbBuf& err,
+    int T, int V, int D) {
+  static const bool force_6bit = (std::getenv("DSV41_HEAD_6BIT") != nullptr);
+  const int n_blks = (V + 7) / 8;
+
+  if (!force_6bit && T <= 2) {
+    const size_t off_est4   = (size_t)T * 256 * 4;
+    const size_t off_upper4 = off_est4 + (size_t)T * V * 4;
+    const size_t off_blmax  = off_upper4 + (size_t)T * V * 4;
+    const size_t off_lmax4  = off_blmax + (size_t)T * n_blks * 4;
+    const size_t off_plmax6 = off_lmax4 + (size_t)T * 4;
+    const size_t off_cands6 = (size_t)T * 32768 * 4;
+    const size_t off_cnt6   = (size_t)T * 4;
+
+    fb_->fill_gpu_u32(cnt, 0, (size_t)T * 2 * 4, 0u);
+    fb_->skip_next_barrier();
+    {
+      iree_hal_buffer_ref_t refs[2] = { bounds.ref(0), x.ref() };
+      int32_t c[2] = {T, D};
+      fb_->dispatch_gpu(k_h6_prep_m_, T, 1, 1, 256, 1, 1, refs, 2, c, sizeof(c));
+    }
+    {
+      iree_hal_buffer_ref_t refs[8] = {
+          bounds.ref(off_est4), bounds.ref(off_upper4), bounds.ref(off_blmax),
+          x.ref(), bounds.ref(0), hi4.ref(), sc.ref(), err.ref((size_t)V * 4),
+      };
+      if (T == 1) {
+        int32_t c[2] = {V, D};
+        fb_->dispatch_gpu(k_h4_screen_t1_, n_blks, 1, 1, 256, 1, 1, refs, 8, c, sizeof(c));
+      } else {
+        int32_t c[3] = {T, V, D};
+        fb_->dispatch_gpu(k_h4_screen_m_, n_blks, 1, 1, 256, 1, 1, refs, 8, c, sizeof(c));
+      }
+    }
+    {
+      iree_hal_buffer_ref_t refs[2] = { bounds.ref(off_lmax4), bounds.ref(off_blmax) };
+      int32_t c[2] = {T, n_blks};
+      fb_->dispatch_gpu(k_h6_red_m_, T, 1, 1, 256, 1, 1, refs, 2, c, sizeof(c));
+    }
+    {
+      iree_hal_buffer_ref_t refs[4] = { cands.ref(0), cnt.ref(0), bounds.ref(off_upper4), bounds.ref(off_lmax4) };
+      int32_t c[2] = {T, V};
+      fb_->dispatch_gpu(k_h4_filt_m_, (V + 255) / 256, T, 1, 256, 1, 1, refs, 4, c, sizeof(c));
+    }
+    {
+      iree_hal_buffer_ref_t refs[10] = {
+          bounds.ref(off_upper4), bounds.ref(off_plmax6), bounds.ref(off_est4),
+          cands.ref(0), cnt.ref(0), x.ref(), bounds.ref(0), lo2.ref(), sc.ref(), err.ref(0),
+      };
+      int32_t c[3] = {T, V, D};
+      fb_->dispatch_gpu(k_h4_ref_part_, 32, T, 1, 256, 1, 1, refs, 10, c, sizeof(c));
+    }
+    {
+      iree_hal_buffer_ref_t refs[6] = {
+          cands.ref(off_cands6), cnt.ref(off_cnt6), bounds.ref(off_upper4),
+          bounds.ref(off_plmax6), cands.ref(0), cnt.ref(0),
+      };
+      int32_t c[2] = {T, V};
+      fb_->dispatch_gpu(k_h4_ref_filt_, T, 1, 1, 256, 1, 1, refs, 6, c, sizeof(c));
+    }
+    {
+      const size_t off_pidx = off_upper4 + (size_t)T * 32 * 4;
+      iree_hal_buffer_ref_t refs[9] = {
+          bounds.ref(off_upper4), bounds.ref(off_pidx),
+          cands.ref(off_cands6), cnt.ref(off_cnt6), x.ref(),
+          zf_data.ref(), zf_pal.ref(), zf_eoff.ref(), zf_eent.ref(),
+      };
+      int32_t c[2] = {T, D};
+      fb_->dispatch_gpu(k_h6_ver_zf12_part_, 32, T, 1, 256, 1, 1, refs, 9, c, sizeof(c));
+      iree_hal_buffer_ref_t frefs[3] = { out_ids.ref(), bounds.ref(off_upper4), bounds.ref(off_pidx) };
+      int32_t fc = T;
+      fb_->dispatch_gpu(k_h6_ver_fin_, T, 1, 1, 32, 1, 1, frefs, 3, &fc, sizeof(fc));
+    }
+    return;
+  }
+
+  const size_t off_upper = (size_t)T * 256 * 4;
+  const size_t off_blmax = off_upper + (size_t)T * V * 4;
+  const size_t off_lmax  = off_blmax + (size_t)T * n_blks * 4;
+
+  fb_->fill_gpu_u32(cnt, 0, (size_t)T * 4, 0u);
+  fb_->skip_next_barrier();
+  {
+    iree_hal_buffer_ref_t refs[2] = { bounds.ref(0), x.ref() };
+    int32_t c[2] = {T, D};
+    fb_->dispatch_gpu(k_h6_prep_m_, T, 1, 1, 256, 1, 1, refs, 2, c, sizeof(c));
+  }
+  {
+    iree_hal_buffer_ref_t refs[8] = {
+        bounds.ref(off_upper), bounds.ref(off_blmax), x.ref(), bounds.ref(0),
+        hi4.ref(), lo2.ref(), sc.ref(), err.ref(),
+    };
+    int32_t c[3] = {T, V, D};
+    fb_->dispatch_gpu(k_h6_screen_m_[0], n_blks, 1, 1, 256, 1, 1, refs, 8, c, sizeof(c));
+  }
+  {
+    iree_hal_buffer_ref_t refs[2] = { bounds.ref(off_lmax), bounds.ref(off_blmax) };
+    int32_t c[2] = {T, n_blks};
+    fb_->dispatch_gpu(k_h6_red_m_, T, 1, 1, 256, 1, 1, refs, 2, c, sizeof(c));
+  }
+  {
+    iree_hal_buffer_ref_t refs[4] = { cands.ref(), cnt.ref(), bounds.ref(off_upper), bounds.ref(off_lmax) };
+    int32_t c[2] = {T, V};
+    fb_->dispatch_gpu(k_h6_filt_m_, (V + 255) / 256, T, 1, 256, 1, 1, refs, 4, c, sizeof(c));
+  }
+  {
+    const size_t off_pidx = off_upper + (size_t)T * 32 * 4;
+    iree_hal_buffer_ref_t refs[9] = {
+        bounds.ref(off_upper), bounds.ref(off_pidx),
+        cands.ref(), cnt.ref(), x.ref(),
+        zf_data.ref(), zf_pal.ref(), zf_eoff.ref(), zf_eent.ref(),
+    };
+    int32_t c[2] = {T, D};
+    fb_->dispatch_gpu(k_h6_ver_zf12_part_, 32, T, 1, 256, 1, 1, refs, 9, c, sizeof(c));
+    iree_hal_buffer_ref_t frefs[3] = { out_ids.ref(), bounds.ref(off_upper), bounds.ref(off_pidx) };
+    int32_t fc = T;
+    fb_->dispatch_gpu(k_h6_ver_fin_, T, 1, 1, 32, 1, 1, frefs, 3, &fc, sizeof(fc));
+  }
+}
+
+void FullBoxKernels::head_certified_gumbel_zf12_multi(
+    const FbBuf& out_ids, const FbBuf& bounds, const FbBuf& cands,
+    const FbBuf& cnt, const FbBuf& x,
+    const FbBuf& zf_data, const FbBuf& zf_pal, const FbBuf& zf_eoff, const FbBuf& zf_eent,
+    const FbBuf& hi4, const FbBuf& lo2, const FbBuf& sc, const FbBuf& err,
+    int T, int V, int D, float inv_T,
+    uint32_t seed_lo, uint32_t seed_hi, uint32_t pass_id) {
+  const int n_blks = (V + 7) / 8;
+  const size_t off_upper = (size_t)T * 256 * 4;
+  const size_t off_blmax = off_upper + (size_t)T * V * 4;
+  const size_t off_lmax  = off_blmax + (size_t)T * n_blks * 4;
+
+  fb_->fill_gpu_u32(cnt, 0, (size_t)T * 4, 0u);
+  fb_->skip_next_barrier();
+  {
+    iree_hal_buffer_ref_t refs[2] = { bounds.ref(0), x.ref() };
+    int32_t c[2] = {T, D};
+    fb_->dispatch_gpu(k_h6_prep_m_, T, 1, 1, 256, 1, 1, refs, 2, c, sizeof(c));
+  }
+  {
+    iree_hal_buffer_ref_t refs[8] = {
+        bounds.ref(off_upper), bounds.ref(off_blmax), x.ref(), bounds.ref(0),
+        hi4.ref(), lo2.ref(), sc.ref(), err.ref(),
+    };
+    struct {
+      int32_t T, V, D;
+      float inv_T;
+      uint32_t seed_lo, seed_hi, pass_id;
+    } c{T, V, D, inv_T, seed_lo, seed_hi, pass_id};
+    fb_->dispatch_gpu(k_h6_screen_gumbel_, n_blks, 1, 1, 256, 1, 1, refs, 8, &c, sizeof(c));
+  }
+  {
+    iree_hal_buffer_ref_t refs[2] = { bounds.ref(off_lmax), bounds.ref(off_blmax) };
+    int32_t c[2] = {T, n_blks};
+    fb_->dispatch_gpu(k_h6_red_m_, T, 1, 1, 256, 1, 1, refs, 2, c, sizeof(c));
+  }
+  {
+    iree_hal_buffer_ref_t refs[4] = { cands.ref(), cnt.ref(), bounds.ref(off_upper), bounds.ref(off_lmax) };
+    int32_t c[2] = {T, V};
+    fb_->dispatch_gpu(k_h6_filt_m_, (V + 255) / 256, T, 1, 256, 1, 1, refs, 4, c, sizeof(c));
+  }
+  {
+    const size_t off_pidx = off_upper + (size_t)T * 32 * 4;
+    iree_hal_buffer_ref_t refs[9] = {
+        bounds.ref(off_upper), bounds.ref(off_pidx),
+        cands.ref(), cnt.ref(), x.ref(),
+        zf_data.ref(), zf_pal.ref(), zf_eoff.ref(), zf_eent.ref(),
+    };
+    struct {
+      int32_t T, D;
+      float inv_T;
+      uint32_t seed_lo, seed_hi, pass_id;
+    } c{T, D, inv_T, seed_lo, seed_hi, pass_id};
+    fb_->dispatch_gpu(k_h6_ver_gumbel_zf12_part_, 32, T, 1, 256, 1, 1, refs, 9, &c, sizeof(c));
+    iree_hal_buffer_ref_t frefs[3] = { out_ids.ref(), bounds.ref(off_upper), bounds.ref(off_pidx) };
+    int32_t fc = T;
+    fb_->dispatch_gpu(k_h6_ver_fin_, T, 1, 1, 32, 1, 1, frefs, 3, &fc, sizeof(fc));
+  }
+}
+
+void FullBoxKernels::head_eval_subset_zf12(
+    const FbBuf& out_vals, const FbBuf& cands, const FbBuf& cnt,
+    const FbBuf& x,
+    const FbBuf& zf_data, const FbBuf& zf_pal, const FbBuf& zf_eoff, const FbBuf& zf_eent,
+    int T, int D, int max_n, int cand_stride) {
+  if (max_n <= 0) return;
+  iree_hal_buffer_ref_t refs[8] = {
+      out_vals.ref(), cands.ref(), cnt.ref(), x.ref(),
+      zf_data.ref(), zf_pal.ref(), zf_eoff.ref(), zf_eent.ref()
+  };
+  int32_t c[3] = {T, D, cand_stride};
+  fb_->dispatch_gpu(k_h6_eval_subset_zf12_, (max_n + 7) / 8, T, 1, 256, 1, 1, refs, 8, c, sizeof(c));
 }
 
 void FullBoxKernels::head_logits_4bit_multi(const FbBuf& out_logits, const FbBuf& xstats, const FbBuf& x,
