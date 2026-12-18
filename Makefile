@@ -88,8 +88,8 @@ audit: $(HSACOS)
 	@for f in $(HSACOS); do \
 		echo "=== ISA Audit: $$f ==="; \
 		OUT=$$($(PYTHON) audit_isa.py $$f); \
-		echo "$$OUT" | grep -E "AUDIT_SUMMARY|FAIL" || true; \
-		echo "$$OUT" | grep -q "w64=0 spills=0 scratch_ops=0 v_div_ops=0" || { echo "ISA AUDIT FAILED on $$f"; exit 1; }; \
+		echo "$$OUT" | grep -E "AUDIT_SUMMARY|BAD_|FAIL" || true; \
+		echo "$$OUT" | grep -q "w64=0 spills=0 priv=0 scratch_ops=0 v_div_ops=0" || { echo "ISA AUDIT FAILED on $$f"; exit 1; }; \
 	done
 
 check-ldd: $(BUILD)/dsv41-fullbox

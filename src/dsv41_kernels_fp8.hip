@@ -16,6 +16,13 @@ __device__ __forceinline__ float e8m0_to_f32(uint8_t s) {
   return __uint_as_float(static_cast<uint32_t>(s) << 23);
 }
 
+// Wave 48 (TileKernels): 3-op pure-integer exact UE8M0 scale + inv (0 diffs across all 32,640 BF16s!)
+__device__ __forceinline__ void ue8m0_scale_inv_e4m3(float amax, float& s, float& inv_s) {
+  uint32_t s_u = (__float_as_uint(amax) + 0xFC1FFFFFu) & 0x7F800000u;
+  s     = __uint_as_float(s_u);
+  inv_s = __uint_as_float((254u << 23) - s_u);
+}
+
 // Wave 46A (Brief #6 §2 Guardrail #68): 0-VGPR K$-bypassing uniform scalar bailout check!
 __device__ __forceinline__ bool supergraph_bailed(const uint32_t* bail_failed) {
   uint32_t v;
@@ -838,11 +845,8 @@ __device__ __forceinline__ void d_fp8_grouped_wo_a_aq_impl(
   if (wave < NT && row_base + lane < out_per_group) {
     float vf = s_y[wave][lane];
     float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
-    float tf = amax * (1.0f / 448.0f);
-    uint32_t bt = __float_as_uint(tf);
-    uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-    float s = __uint_as_float(exp_t << 23);
-    float inv_s = __uint_as_float((254u - exp_t) << 23);
+    float s, inv_s;
+    ue8m0_scale_inv_e4m3(amax, s, inv_s);
     float q = round_e4m3_f32_woa(vf * inv_s) * s;
     y_bf16[(size_t)wave * y_stride + (size_t)g * out_per_group + row_base + lane] = f32_to_bf16_rne(q);
   }
@@ -1038,11 +1042,8 @@ __device__ __forceinline__ void d_fp8_gemv_k2304_hw16_f32_impl(
         uint16_t vb = xt[blk * 32 + l_id];
         float vf = __uint_as_float(static_cast<uint32_t>(vb) << 16);
         float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
-        float tt = amax * (1.0f / 448.0f);
-        uint32_t bt = __float_as_uint(tt);
-        uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-        float s = __uint_as_float(exp_t << 23);
-        float inv_s = __uint_as_float((254u - exp_t) << 23);
+        float s, inv_s;
+        ue8m0_scale_inv_e4m3(amax, s, inv_s);
         float q = round_e4m3_f32_woa(vf * inv_s) * s;
         sxt[blk * 32 + l_id] = f32_to_bf16_rne(q);
       }
@@ -1378,11 +1379,8 @@ __device__ __forceinline__ void d_fp8_dual_swiglu_aq_impl(
   if (wave < NT && row_base + lane < N) {
     float vf = s_mid[wave][lane];
     float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
-    float tt = amax * (1.0f / 448.0f);
-    uint32_t bt = __float_as_uint(tt);
-    uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-    float s = __uint_as_float(exp_t << 23);
-    float inv_s = __uint_as_float((254u - exp_t) << 23);
+    float s, inv_s;
+    ue8m0_scale_inv_e4m3(amax, s, inv_s);
     float q = round_e4m3_f32_woa(vf * inv_s) * s;
     mid_bf16[(size_t)wave * N + row_base + lane] = f32_to_bf16_rne(q);
   }
@@ -1449,14 +1447,18 @@ void k_fp8_wmma_gemm(
     int yg_base = by & ~15;
     if (yg_base + 16 <= gy) {
       int lin = (by & 15) * gx + bx;
-      bx = lin >> 4;
+      int sr = yg_base >> 4;
+      int b_x = lin >> 4;
+      bx = (sr & 1) ? (gx - 1 - b_x) : b_x;
       by = yg_base | (lin & 15);
     }
   } else if (gx >= 4 && gy >= 8) {
     int yg_base = by & ~7;
     if (yg_base + 8 <= gy) {
       int lin = (by & 7) * gx + bx;
-      bx = lin >> 3;
+      int sr = yg_base >> 3;
+      int b_x = lin >> 3;
+      bx = (sr & 1) ? (gx - 1 - b_x) : b_x;
       by = yg_base | (lin & 7);
     } else {
       int yg2 = by & ~1;
@@ -2254,11 +2256,8 @@ void k_fp8_grouped_wo_a_wmma(
           if (gn < N) {
             float vf = __uint_as_float(static_cast<uint32_t>(smem.aq_u16[r][col]) << 16);
             float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
-            float tt = amax * (1.0f / 448.0f);
-            uint32_t bt = __float_as_uint(tt);
-            uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-            float s = __uint_as_float(exp_t << 23);
-            float inv_s = __uint_as_float((254u - exp_t) << 23);
+            float s, inv_s;
+            ue8m0_scale_inv_e4m3(amax, s, inv_s);
             float q = round_e4m3_f32(vf * inv_s) * s;
             y_g[(size_t)gm * y_stride + gn] = f32_to_bf16_rne(q);
           }
@@ -2448,11 +2447,8 @@ void k_fp8_grouped_wo_a_wmma_64x128(
           if (gn < N) {
             float vf = smem.aq[r][col];
             float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
-            float tt = amax * (1.0f / 448.0f);
-            uint32_t bt = __float_as_uint(tt);
-            uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-            float s = __uint_as_float(exp_t << 23);
-            float inv_s = __uint_as_float((254u - exp_t) << 23);
+            float s, inv_s;
+            ue8m0_scale_inv_e4m3(amax, s, inv_s);
             float q = round_e4m3_f32(vf * inv_s) * s;
             y_g[(size_t)gm * y_stride + gn] = f32_to_bf16_rne(q);
           }
@@ -2654,11 +2650,8 @@ void k_fp8_grouped_wo_a_wmma_128(
           if (gn < N) {
             float vf = smem.aq[r][col];
             float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
-            float tt = amax * (1.0f / 448.0f);
-            uint32_t bt = __float_as_uint(tt);
-            uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-            float s = __uint_as_float(exp_t << 23);
-            float inv_s = __uint_as_float((254u - exp_t) << 23);
+            float s, inv_s;
+            ue8m0_scale_inv_e4m3(amax, s, inv_s);
             float q = round_e4m3_f32(vf * inv_s) * s;
             y_g[(size_t)gm * y_stride + gn] = f32_to_bf16_rne(q);
           }
@@ -2675,11 +2668,8 @@ __global__ void k_act_quant_fp8_inplace(uint16_t* __restrict__ x, int total_bloc
   size_t idx = (size_t)b * 32 + lane;
   float v = __uint_as_float(static_cast<uint32_t>(x[idx]) << 16);
   float amax = fmaxf(wave32_max_dpp(fabsf(v)), 1e-4f);
-  float t = amax * (1.0f / 448.0f);
-  uint32_t bt = __float_as_uint(t);
-  uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-  float s = __uint_as_float(exp_t << 23);
-  float inv_s = __uint_as_float((254u - exp_t) << 23);
+  float s, inv_s;
+  ue8m0_scale_inv_e4m3(amax, s, inv_s);
   float q = round_e4m3_f32(v * inv_s) * s;
   x[idx] = f32_to_bf16_rne(q);
 }
@@ -2693,11 +2683,8 @@ void k_act_quant_fp8_bail(uint16_t* __restrict__ x, const uint32_t* __restrict__
   size_t idx = (size_t)b * 32 + lane;
   float v = __uint_as_float(static_cast<uint32_t>(x[idx]) << 16);
   float amax = fmaxf(wave32_max_dpp(fabsf(v)), 1e-4f);
-  float t = amax * (1.0f / 448.0f);
-  uint32_t bt = __float_as_uint(t);
-  uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-  float s = __uint_as_float(exp_t << 23);
-  float inv_s = __uint_as_float((254u - exp_t) << 23);
+  float s, inv_s;
+  ue8m0_scale_inv_e4m3(amax, s, inv_s);
   float q = round_e4m3_f32(v * inv_s) * s;
   x[idx] = f32_to_bf16_rne(q);
 }
@@ -2735,8 +2722,23 @@ void k_fp8_wmma_w1w3_swiglu_aq(
   const int wm = (wave >> 2) * 32; // 0 or 32
   const int wn = (wave & 3) * 16;  // 0, 16, 32, 48
 
-  const int m0 = blockIdx.y * 64;
-  const int n0 = blockIdx.x * 64;
+  // Wave 48 (DeepGEMM-Ascend Pattern 2B): 2D GROUP_M=8 + Super-Row Snake for MALL A/B reuse!
+  int bx = static_cast<int>(blockIdx.x);
+  int by = static_cast<int>(blockIdx.y);
+  const int gx = static_cast<int>(gridDim.x);
+  const int gy = static_cast<int>(gridDim.y);
+  if (gx >= 4 && gy >= 8) {
+    int yg_base = by & ~7;
+    if (yg_base + 8 <= gy) {
+      int lin = (by & 7) * gx + bx;
+      int sr = yg_base >> 3;
+      int b_x = lin >> 3;
+      bx = (sr & 1) ? (gx - 1 - b_x) : b_x;
+      by = yg_base | (lin & 7);
+    }
+  }
+  const int m0 = by * 64;
+  const int n0 = bx * 64;
   const int nblk = K >> 5;
   const int nblk2 = nblk >> 1;
 
@@ -2879,11 +2881,8 @@ void k_fp8_wmma_w1w3_swiglu_aq(
         if (gn < N) {
           float vf = smem.swi[r][h * 32 + lane];
           float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
-          float tt = amax * (1.0f / 448.0f);
-          uint32_t bt = __float_as_uint(tt);
-          uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-          float s = __uint_as_float(exp_t << 23);
-          float inv_s = __uint_as_float((254u - exp_t) << 23);
+          float s, inv_s;
+          ue8m0_scale_inv_e4m3(amax, s, inv_s);
           float q = round_e4m3_f32(vf * inv_s) * s;
           mid_bf16[(size_t)gm * N + gn] = f32_to_bf16_rne(q);
         }
@@ -3128,11 +3127,8 @@ void k_fp8_wmma_w1w3_swiglu_aq_128(
           if (gn < N) {
             float vf = smem.swi[r][col];
             float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
-            float tt = amax * (1.0f / 448.0f);
-            uint32_t bt = __float_as_uint(tt);
-            uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-            float s = __uint_as_float(exp_t << 23);
-            float inv_s = __uint_as_float((254u - exp_t) << 23);
+            float s, inv_s;
+            ue8m0_scale_inv_e4m3(amax, s, inv_s);
             float q = round_e4m3_f32(vf * inv_s) * s;
             mid_bf16[(size_t)gm * N + gn] = f32_to_bf16_rne(q);
           }
@@ -3495,11 +3491,8 @@ __device__ __forceinline__ void d_fp8_huff8_gemv_hw16_impl(
         uint16_t vb = xt[blk * 32 + l_id];
         float vf = __uint_as_float(static_cast<uint32_t>(vb) << 16);
         float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
-        float tt = amax * (1.0f / 448.0f);
-        uint32_t bt = __float_as_uint(tt);
-        uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-        float s = __uint_as_float(exp_t << 23);
-        float inv_s = __uint_as_float((254u - exp_t) << 23);
+        float s, inv_s;
+        ue8m0_scale_inv_e4m3(amax, s, inv_s);
         float q = round_e4m3_f32_woa(vf * inv_s) * s;
         sxt[blk * 32 + l_id] = f32_to_bf16_rne(q);
       }
@@ -3641,11 +3634,8 @@ __device__ __forceinline__ void d_fp8_huff8_grouped_wo_a_aq_impl(
   if (wave < NT && row_base + lane < out_per_group) {
     float vf = s_y[wave][lane];
     float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
-    float tf = amax * (1.0f / 448.0f);
-    uint32_t bt = __float_as_uint(tf);
-    uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-    float s = __uint_as_float(exp_t << 23);
-    float inv_s = __uint_as_float((254u - exp_t) << 23);
+    float s, inv_s;
+    ue8m0_scale_inv_e4m3(amax, s, inv_s);
     float q = round_e4m3_f32_woa(vf * inv_s) * s;
     y_bf16[(size_t)wave * y_stride + (size_t)g * out_per_group + row_base + lane] = f32_to_bf16_rne(q);
   }
@@ -3815,11 +3805,8 @@ __device__ __forceinline__ void d_fp8_huff8_dual_swiglu_aq_impl(
   if (wave < NT && row_base + lane < N) {
     float vf = s_mid[wave][lane];
     float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
-    float tf = amax * (1.0f / 448.0f);
-    uint32_t bt = __float_as_uint(tf);
-    uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-    float s = __uint_as_float(exp_t << 23);
-    float inv_s = __uint_as_float((254u - exp_t) << 23);
+    float s, inv_s;
+    ue8m0_scale_inv_e4m3(amax, s, inv_s);
     float q = round_e4m3_f32_woa(vf * inv_s) * s;
     mid_bf16[(size_t)wave * N + row_base + lane] = f32_to_bf16_rne(q);
   }

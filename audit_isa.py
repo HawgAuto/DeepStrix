@@ -29,7 +29,7 @@ keys = ["k_mxfp4_wmma_gemm", "k_fp8_wmma_gemm", "k_mxfp4_gemvILi1", "k_mxfp4_gem
         "k_swiglu_actquant", "k_fp8_gemvILi1", "k_fp8_gemvILi6"]
 
 print(f"Found {len(offs)} AMDGPU device ELFs in {bin_path}")
-tot_k = bad_w = bad_sp = bad_scr = bad_div = 0
+tot_k = bad_w = bad_sp = bad_priv = bad_scr = bad_div = 0
 for ei, off in enumerate(offs):
     # Estimate size until next __CLANG_OFFLOAD_BUNDLE__ or EOF
     nxt = data.find(b"__CLANG_OFFLOAD_BUNDLE__", off + 4)
@@ -47,20 +47,26 @@ for ei, off in enumerate(offs):
             if line.endswith(">:"): cur_k = line
             elif "scratch_" in line or "v_div_" in line:
                 print(f"BAD_OP {cur_k[:68]} -> {line.strip()[:56]}")
-    for b in note.split(".name:")[1:]:
+    ksec = note.split("amdhsa.kernels:")[1] if "amdhsa.kernels:" in note else note
+    for b in re.split(r"\n  - ", ksec)[1:]:
+        nm = get(b, r"\.name:\s*(\S+)")
+        if nm == "?":
+            continue
         tot_k += 1
-        nm = b.splitlines()[0].strip()
-        vg = get(b, r"vgpr_count:\s*(\d+)")
-        sg = get(b, r"sgpr_count:\s*(\d+)")
-        vs = get(b, r"vgpr_spill_count:\s*(\d+)")
-        ss = get(b, r"sgpr_spill_count:\s*(\d+)")
-        ld = get(b, r"group_segment_fixed_size:\s*(\d+)")
-        wf = get(b, r"wavefront_size:\s*(\d+)")
+        vg = get(b, r"\.vgpr_count:\s*(\d+)")
+        sg = get(b, r"\.sgpr_count:\s*(\d+)")
+        vs = get(b, r"\.vgpr_spill_count:\s*(\d+)")
+        ss = get(b, r"\.sgpr_spill_count:\s*(\d+)")
+        ld = get(b, r"\.group_segment_fixed_size:\s*(\d+)")
+        pr = get(b, r"\.private_segment_fixed_size:\s*(\d+)")
+        wf = get(b, r"\.wavefront_size:\s*(\d+)")
         if wf != "32": bad_w += 1; print(f"BAD_W64: {nm} w={wf}")
         if (vs.isdigit() and int(vs) > 0) or (ss.isdigit() and int(ss) > 0):
             bad_sp += 1; print(f"BAD_SPILL: {nm} vsp={vs} ssp={ss}")
+        if pr.isdigit() and int(pr) > 0:
+            bad_priv += 1; print(f"BAD_PRIV: {nm} priv={pr}")
         if dump_pat != "--summary" and any(k in nm for k in keys):
-            print(f"META {nm[:72]:72s} vgpr={vg:>3s} sgpr={sg:>3s} vsp={vs:>2s} ssp={ss:>2s} lds={ld:>5s} w={wf}")
+            print(f"META {nm[:72]:72s} vgpr={vg:>3s} sgpr={sg:>3s} vsp={vs:>2s} ssp={ss:>2s} priv={pr:>3s} lds={ld:>5s} w={wf}")
     if dump_pat != "--summary":
         cur = None
         counts = {}
@@ -99,4 +105,4 @@ for ei, off in enumerate(offs):
                         print(line)
                     cnt += 1
     os.remove(tmp)
-print(f"AUDIT_SUMMARY: kernels={tot_k} w64={bad_w} spills={bad_sp} scratch_ops={bad_scr} v_div_ops={bad_div}")
+print(f"AUDIT_SUMMARY: kernels={tot_k} w64={bad_w} spills={bad_sp} priv={bad_priv} scratch_ops={bad_scr} v_div_ops={bad_div}")

@@ -313,7 +313,7 @@ class FullBoxKernels {
   void select_candidate_blocks(const FbBuf& cand_mask, const FbBuf& scores,
                                int T, int comp_len, int start_pos, int cr, int topk_blocks, int block_size,
                                size_t cmask_off = 0);
-  void engram_gate(const FbBuf& x, const FbBuf& kv, const FbBuf& qw, const FbBuf& kw, int T, int D, float eps);
+  void engram_gate(const FbBuf& x, const FbBuf& kv, const FbBuf& xk_w, int T, int D, float eps);
   void hc_mean(const FbBuf& out, size_t out_off, const FbBuf& h, size_t h_off, int T, int D);
   void argmax_f32(const FbBuf& out_id, size_t out_off, const FbBuf& logits, size_t log_off, int N);
   void top2_f32(const FbBuf& out_id, const FbBuf& out_margin, const FbBuf& logits, size_t log_off, int N);
@@ -377,7 +377,7 @@ class FullBoxKernels {
                       const FbBuf& logits, const FbBuf& bias, const FbBuf& bias_vl,
                       const FbBuf& image_mask, size_t mask_off,
                       int T, int E, int K, int R, float route_scale);
-  void engram_gate_masked(const FbBuf& x, const FbBuf& kv, const FbBuf& qw, const FbBuf& kw,
+  void engram_gate_masked(const FbBuf& x, const FbBuf& kv, const FbBuf& xk_w,
                           const FbBuf& image_mask, size_t mask_off, int T, int D, float eps);
 
   // Zero-copy GPU <-> XDNA 2 NPU tile packers & unpackers

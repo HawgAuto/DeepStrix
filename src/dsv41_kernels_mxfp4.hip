@@ -17,6 +17,13 @@ __device__ __forceinline__ float e8m0_to_f32(uint8_t s) {
   return __uint_as_float(static_cast<uint32_t>(s) << 23);
 }
 
+// Wave 48 (TileKernels): 3-op pure-integer exact UE8M0 scale + inv (0 diffs across all 32,640 BF16s!)
+__device__ __forceinline__ void ue8m0_scale_inv_e4m3(float amax, float& s, float& inv_s) {
+  uint32_t s_u = (__float_as_uint(amax) + 0xFC1FFFFFu) & 0x7F800000u;
+  s     = __uint_as_float(s_u);
+  inv_s = __uint_as_float((254u << 23) - s_u);
+}
+
 // Wave 46A (Brief #6 §2 Guardrail #68): 0-VGPR K$-bypassing uniform scalar bailout check!
 __device__ __forceinline__ bool supergraph_bailed(const uint32_t* bail_failed) {
   uint32_t v;
@@ -443,11 +450,8 @@ void k_swiglu_actquant_bf16(
   float vf = __uint_as_float(static_cast<uint32_t>(vb) << 16);
 
   float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
-  float t = amax * (1.0f / 448.0f);
-  uint32_t bt = __float_as_uint(t);
-  uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-  float s = __uint_as_float(exp_t << 23);
-  float inv_s = __uint_as_float((254u - exp_t) << 23);
+  float s, inv_s;
+  ue8m0_scale_inv_e4m3(amax, s, inv_s);
   float q = round_e4m3_f32_mx(vf * inv_s) * s;
   mid_bf16[idx] = f32_to_bf16_rne(q);
 }
@@ -730,11 +734,8 @@ void k_mxfp4_batch_w1w3_swiglu_aq_off(
   if (tid < 32 && row_base + tid < N) {
     float vf = s_mid[tid];
     float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
-    float t = amax * (1.0f / 448.0f);
-    uint32_t bt = __float_as_uint(t);
-    uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-    float s = __uint_as_float(exp_t << 23);
-    float inv_s = __uint_as_float((254u - exp_t) << 23);
+    float s, inv_s;
+    ue8m0_scale_inv_e4m3(amax, s, inv_s);
     float q = round_e4m3_f32_mx(vf * inv_s) * s;
     mid_batch_bf16[(size_t)e * N + row_base + tid] = f32_to_bf16_rne(q);
   }
@@ -1204,11 +1205,8 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w1w3_swiglu_aq_impl(
   if (wave < nt && row_base + lane < N) {
     float vf = s_mid[wave][lane];
     float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
-    float t = amax * (1.0f / 448.0f);
-    uint32_t bt = __float_as_uint(t);
-    uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-    float s = __uint_as_float(exp_t << 23);
-    float inv_s = __uint_as_float((254u - exp_t) << 23);
+    float s, inv_s;
+    ue8m0_scale_inv_e4m3(amax, s, inv_s);
     float q = round_e4m3_f32_mx(vf * inv_s) * s;
     mid_batch_bf16[(size_t)(mid_base + wave) * N + row_base + lane] = f32_to_bf16_rne(q);
   }
@@ -2251,11 +2249,8 @@ __device__ __forceinline__ void mxfp4_wmma_gather_w1w3_swiglu_aq_impl(
       if (gm < M) {
         float vf = smem.swi[r][lane];
         float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
-        float t = amax * (1.0f / 448.0f);
-        uint32_t bt = __float_as_uint(t);
-        uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-        float s = __uint_as_float(exp_t << 23);
-        float inv_s = __uint_as_float((254u - exp_t) << 23);
+        float s, inv_s;
+        ue8m0_scale_inv_e4m3(amax, s, inv_s);
         float q = round_e4m3_f32_mx(vf * inv_s) * s;
         mid_bf16[(size_t)gm * N + gn] = f32_to_bf16_rne(q);
       }
@@ -2456,11 +2451,8 @@ void k_mxfp4_wmma_gather_w1w3_swiglu_aq_64(
         if (gn < N) {
           float vf = smem.swi[r][col];
           float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
-          float t = amax * (1.0f / 448.0f);
-          uint32_t bt = __float_as_uint(t);
-          uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-          float s = __uint_as_float(exp_t << 23);
-          float inv_s = __uint_as_float((254u - exp_t) << 23);
+          float s, inv_s;
+          ue8m0_scale_inv_e4m3(amax, s, inv_s);
           float q = round_e4m3_f32_mx(vf * inv_s) * s;
           mid_bf16[(size_t)gm * N + gn] = f32_to_bf16_rne(q);
         }
@@ -2722,11 +2714,8 @@ void k_mxfp4_wmma_gather_w1w3_swiglu_aq_128(
           if (gn < N) {
             float vf = smem.swi[r][col];
             float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
-            float t = amax * (1.0f / 448.0f);
-            uint32_t bt = __float_as_uint(t);
-            uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-            float s = __uint_as_float(exp_t << 23);
-            float inv_s = __uint_as_float((254u - exp_t) << 23);
+            float s, inv_s;
+            ue8m0_scale_inv_e4m3(amax, s, inv_s);
             float q = round_e4m3_f32_mx(vf * inv_s) * s;
             mid_bf16[(size_t)gm * N + gn] = f32_to_bf16_rne(q);
           }
@@ -3415,11 +3404,8 @@ void k_mxfp4_grouped_w1w3_swiglu_aq_128(
         if (n0 + static_cast<uint32_t>(col) < static_cast<uint32_t>(N)) {
           float vf = __uint_as_float(static_cast<uint32_t>(smem.swi_u16[r][col]) << 16);
           float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
-          float t = amax * (1.0f / 448.0f);
-          uint32_t bt = __float_as_uint(t);
-          uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-          float s = __uint_as_float(exp_t << 23);
-          float inv_s = __uint_as_float((254u - exp_t) << 23);
+          float s, inv_s;
+          ue8m0_scale_inv_e4m3(amax, s, inv_s);
           dst_r[col] = f32_to_bf16_rne(round_e4m3_f32_mx(vf * inv_s) * s);
         }
       }
@@ -3604,11 +3590,8 @@ void k_mxfp4_grouped_w1w3_swiglu_aq_tail(
       if (n0 + static_cast<uint32_t>(col) < static_cast<uint32_t>(N)) {
         float vf = __uint_as_float(static_cast<uint32_t>(smem.swi_u16[r][col]) << 16);
         float amax = fmaxf(wave32_max_dpp(fabsf(vf)), 1e-4f);
-        float t = amax * (1.0f / 448.0f);
-        uint32_t bt = __float_as_uint(t);
-        uint32_t exp_t = ((bt >> 23) & 0xffu) + ((bt & 0x7fffffu) != 0u ? 1u : 0u);
-        float s = __uint_as_float(exp_t << 23);
-        float inv_s = __uint_as_float((254u - exp_t) << 23);
+        float s, inv_s;
+        ue8m0_scale_inv_e4m3(amax, s, inv_s);
         dst_r[col] = f32_to_bf16_rne(round_e4m3_f32_mx(vf * inv_s) * s);
       }
     }

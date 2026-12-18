@@ -1163,7 +1163,7 @@ void Dsv41EngineFB::run_layer_front(int l, int T, int start_pos) {
     kern_.act_quant_fp8_inplace(b_eng_in_, 0, T, Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM);
     kern_.fp8_gemv(b_eng_kv_, 0, b_eng_in_, 0, lw.eng_wkv.w, lw.eng_wkv.s,
                    T, (Config::HC_MULT + 1) * D, Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM, true, false);
-    kern_.engram_gate(b_h_, b_eng_kv_, lw.eng_q_w, lw.eng_k_w, T, D, Config::RMS_EPS);
+    kern_.engram_gate(b_h_, b_eng_kv_, lw.eng_xk_w, T, D, Config::RMS_EPS);
   }
 
   // Capture main_hidden for DSpark target layers [37, 38, 39]
@@ -2098,7 +2098,7 @@ void Dsv41EngineFB::emit_super_layer_t1(int l) {
     kern_.act_quant_fp8_inplace(eng_in, 0, 1, Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM);
     kern_.fp8_gemv(b_eng_kv_, 0, eng_in, 0, lw.eng_wkv.w, lw.eng_wkv.s,
                    1, (Config::HC_MULT + 1) * D, Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM, true, false);
-    kern_.engram_gate(b_h_, b_eng_kv_, lw.eng_q_w, lw.eng_k_w, 1, D, Config::RMS_EPS);
+    kern_.engram_gate(b_h_, b_eng_kv_, lw.eng_xk_w, 1, D, Config::RMS_EPS);
   }
 
   // 2. Capture main_hidden for DSpark target layers [37, 38, 39] (overlapped with mHC!)
@@ -3415,9 +3415,9 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         kern_.fp8_wmma_gemm(p_engkv, 0, p_engin, 0, lw.eng_wkv.w, lw.eng_wkv.s,
                             yM, (Config::HC_MULT + 1) * D, Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM, true, false);
         if (chunk_has_img) {
-          kern_.engram_gate_masked(h_act, p_engkv, lw.eng_q_w, lw.eng_k_w, p_img_mask, (size_t)y_start, yM, D, Config::RMS_EPS);
+          kern_.engram_gate_masked(h_act, p_engkv, lw.eng_xk_w, p_img_mask, (size_t)y_start, yM, D, Config::RMS_EPS);
         } else {
-          kern_.engram_gate(h_act, p_engkv, lw.eng_q_w, lw.eng_k_w, yM, D, Config::RMS_EPS);
+          kern_.engram_gate(h_act, p_engkv, lw.eng_xk_w, yM, D, Config::RMS_EPS);
         }
       }
 
@@ -4036,8 +4036,10 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
           uint32_t nt = static_cast<uint32_t>(exp_rows[le].size());
           uint32_t q = nt >> 7;
           uint32_t r = nt & 127u;
-          uint32_t nb = (r > 64u) ? (q + 1u) : q;
-          uint32_t ntl = (r > 0u && r <= 64u) ? 1u : 0u;
+          // Wave 48 (DeepGEMM-Ascend FRAC_MN=16): Absorb r>32 tail into balanced 16-row body tiles (kills 64x64 tail launch & stragglers!)
+          uint32_t tail_cut = (q >= 1u) ? 32u : 64u;
+          uint32_t nb = (r > tail_cut) ? (q + 1u) : q;
+          uint32_t ntl = (r > 0u && r <= tail_cut) ? 1u : 0u;
           uint32_t exp_mt = nb + ntl;
           bool direct_x = (nt >= 33u && M >= 4096);
           uint32_t fl = (direct_x ? 1u : 0u) | ((exp_mt == 1u) ? 2u : 0u);
@@ -4056,10 +4058,15 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
           const auto& ep = em[i].ep;
           const uint64_t w1c = woff(ep.w1_code), w1s = woff(ep.w1_scale);
           const uint64_t w3c = woff(ep.w3_code), w3s = woff(ep.w3_scale);
+          const uint32_t body_rows = em[i].nt - (em[i].n_tail ? em[i].r_tail : 0u);
+          const uint32_t n_frac = (body_rows + 15u) >> 4;
+          const uint32_t f_base = n_frac / em[i].n_body;
+          const uint32_t f_rem  = n_frac % em[i].n_body;
           for (uint32_t nt_idx = 0; nt_idx < kGxW13Body; ++nt_idx) {
             for (uint32_t mt = 0; mt < em[i].n_body; ++mt) {
-              uint32_t m0 = mt * 128u;
-              uint32_t mv = std::min(128u, em[i].nt - m0);
+              uint32_t m0 = (mt * f_base + std::min(mt, f_rem)) * 16u;
+              uint32_t cap = (f_base + (mt < f_rem ? 1u : 0u)) * 16u;
+              uint32_t mv = std::min(cap, body_rows - m0);
               base_td[pos++] = {w1c, w1s, w3c, w3s, em[i].ridx_off + m0, em[i].mid_base + m0,
                                 mv, nt_idx, ep.pal32, em[i].flags_base, em[i].exp_mt, 0u};
             }
@@ -4074,7 +4081,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
           const auto& ep = em[i].ep;
           const uint64_t w1c = woff(ep.w1_code), w1s = woff(ep.w1_scale);
           const uint64_t w3c = woff(ep.w3_code), w3s = woff(ep.w3_scale);
-          const uint32_t m0 = em[i].n_body * 128u;
+          const uint32_t m0 = em[i].nt - em[i].r_tail;
           const uint32_t mv = em[i].r_tail;
           const uint32_t fl = em[i].flags_base | ((mv <= 32u) ? 4u : 0u);
           for (uint32_t nt_idx = 0; nt_idx < kGxW13Tail; ++nt_idx) {
@@ -4090,10 +4097,15 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
           if (em[i].n_body == 0) continue;
           const auto& ep = em[i].ep;
           const uint64_t w2c = woff(ep.w2_code), w2s = woff(ep.w2_scale);
+          const uint32_t body_rows = em[i].nt - (em[i].n_tail ? em[i].r_tail : 0u);
+          const uint32_t n_frac = (body_rows + 15u) >> 4;
+          const uint32_t f_base = n_frac / em[i].n_body;
+          const uint32_t f_rem  = n_frac % em[i].n_body;
           for (uint32_t nt_idx = 0; nt_idx < kGxW2Body; ++nt_idx) {
             for (uint32_t mt = 0; mt < em[i].n_body; ++mt) {
-              uint32_t m0 = mt * 128u;
-              uint32_t mv = std::min(128u, em[i].nt - m0);
+              uint32_t m0 = (mt * f_base + std::min(mt, f_rem)) * 16u;
+              uint32_t cap = (f_base + (mt < f_rem ? 1u : 0u)) * 16u;
+              uint32_t mv = std::min(cap, body_rows - m0);
               base_td[pos++] = {w2c, w2s, 0ULL, 0ULL, em[i].ridx_off + m0, em[i].mid_base + m0,
                                 mv, nt_idx, ep.pal32, em[i].flags_base, em[i].exp_mt, 0u};
             }
@@ -4107,7 +4119,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
           if (em[i].n_tail == 0) continue;
           const auto& ep = em[i].ep;
           const uint64_t w2c = woff(ep.w2_code), w2s = woff(ep.w2_scale);
-          const uint32_t m0 = em[i].n_body * 128u;
+          const uint32_t m0 = em[i].nt - em[i].r_tail;
           const uint32_t mv = em[i].r_tail;
           const uint32_t fl = em[i].flags_base | ((mv <= 32u) ? 4u : 0u);
           for (uint32_t nt_idx = 0; nt_idx < kGxW2Tail; ++nt_idx) {
@@ -4265,14 +4277,14 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
             batch_rings.reserve(24);
             batch_rings.push_back({gid, r});
             int sum_rows = nt_p;
-            int sum_body_mt = (nt_p >> 7) + (((nt_p & 127) > 64) ? 1 : 0);
+            int sum_body_mt = (nt_p >> 7) + (((nt_p & 127) > ((nt_p >= 128) ? 32 : 64)) ? 1 : 0);
             if (nt_p < 8) pf_cnt_lt8++; else if (nt_p <= 48) pf_cnt_8_48++; else pf_cnt_ge49++;
             for (size_t qi = 0; qi < active_ring_q.size() && grp_batch.size() < 24; ) {
               int ngid = active_ring_q[qi].first;
               int nr   = active_ring_q[qi].second;
               int nle  = ngid - l * Config::N_ROUTED_EXPERTS;
               int nnt  = static_cast<int>(exp_rows[nle].size());
-              int nbm  = (nnt >> 7) + (((nnt & 127) > 64) ? 1 : 0);
+              int nbm  = (nnt >> 7) + (((nnt & 127) > ((nnt >= 128) ? 32 : 64)) ? 1 : 0);
               if (nnt >= 4 && (sum_rows + nnt) <= max_chunk && (sum_body_mt + nbm) <= 64 &&
                   cache_.is_all_ready(cache_.prefill_ring_slot_id(nr))) {
                 grp_batch.push_back({nle, ring_ptrs[nr]});
@@ -4341,7 +4353,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
               int local_e = req.expert_id - l * Config::N_ROUTED_EXPERTS;
               int nt_p = static_cast<int>(exp_rows[local_e].size());
               if (nt_p <= 3 || nt_p > max_nt_grp) break;
-              int nbm = (nt_p >> 7) + (((nt_p & 127) > 64) ? 1 : 0);
+              int nbm = (nt_p >> 7) + (((nt_p & 127) > ((nt_p >= 128) ? 32 : 64)) ? 1 : 0);
               if (!grp_batch.empty() && ((sum_rows + nt_p) > max_chunk || (sum_body_mt + nbm) > 64)) break;
               hi++;
               grp_batch.push_back({local_e, req.ptrs});
@@ -4818,7 +4830,7 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
           kern_.act_quant_fp8_inplace(p_engin, 0, M, Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM);
           kern_.fp8_wmma_gemm(p_engkv, 0, p_engin, 0, lw.eng_wkv.w, lw.eng_wkv.s,
                               M, (Config::HC_MULT + 1) * D, Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM, true, false);
-          kern_.engram_gate(h_v, p_engkv, lw.eng_q_w, lw.eng_k_w, M, D, Config::RMS_EPS);
+          kern_.engram_gate(h_v, p_engkv, lw.eng_xk_w, M, D, Config::RMS_EPS);
         }
 
         if (has_dspark && is_last_sb) {
@@ -5137,8 +5149,10 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
           uint32_t nt = static_cast<uint32_t>(exp_rows[le].size());
           uint32_t q = nt >> 7;
           uint32_t r = nt & 127u;
-          uint32_t nb = (r > 64u) ? (q + 1u) : q;
-          uint32_t ntl = (r > 0u && r <= 64u) ? 1u : 0u;
+          // Wave 48 (DeepGEMM-Ascend FRAC_MN=16): Absorb r>32 tail into balanced 16-row body tiles!
+          uint32_t tail_cut = (q >= 1u) ? 32u : 64u;
+          uint32_t nb = (r > tail_cut) ? (q + 1u) : q;
+          uint32_t ntl = (r > 0u && r <= tail_cut) ? 1u : 0u;
           uint32_t exp_mt = nb + ntl;
           bool direct_x = (nt >= 33u);
           uint32_t fl = (direct_x ? 1u : 0u) | ((exp_mt == 1u) ? 2u : 0u);
@@ -5157,10 +5171,15 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
           const auto& ep = em[i].ep;
           const uint64_t w1c = woff(ep.w1_code), w1s = woff(ep.w1_scale);
           const uint64_t w3c = woff(ep.w3_code), w3s = woff(ep.w3_scale);
+          const uint32_t body_rows = em[i].nt - (em[i].n_tail ? em[i].r_tail : 0u);
+          const uint32_t n_frac = (body_rows + 15u) >> 4;
+          const uint32_t f_base = n_frac / em[i].n_body;
+          const uint32_t f_rem  = n_frac % em[i].n_body;
           for (uint32_t nt_idx = 0; nt_idx < kGxW13Body; ++nt_idx) {
             for (uint32_t mt = 0; mt < em[i].n_body; ++mt) {
-              uint32_t m0 = mt * 128u;
-              uint32_t mv = std::min(128u, em[i].nt - m0);
+              uint32_t m0 = (mt * f_base + std::min(mt, f_rem)) * 16u;
+              uint32_t cap = (f_base + (mt < f_rem ? 1u : 0u)) * 16u;
+              uint32_t mv = std::min(cap, body_rows - m0);
               base_td[pos++] = {w1c, w1s, w3c, w3s, em[i].ridx_off + m0, em[i].mid_base + m0,
                                 mv, nt_idx, ep.pal32, em[i].flags_base, em[i].exp_mt, 0u};
             }
@@ -5175,7 +5194,7 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
           const auto& ep = em[i].ep;
           const uint64_t w1c = woff(ep.w1_code), w1s = woff(ep.w1_scale);
           const uint64_t w3c = woff(ep.w3_code), w3s = woff(ep.w3_scale);
-          const uint32_t m0 = em[i].n_body * 128u;
+          const uint32_t m0 = em[i].nt - em[i].r_tail;
           const uint32_t mv = em[i].r_tail;
           const uint32_t fl = em[i].flags_base | ((mv <= 32u) ? 4u : 0u);
           for (uint32_t nt_idx = 0; nt_idx < kGxW13Tail; ++nt_idx) {
@@ -5191,10 +5210,15 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
           if (em[i].n_body == 0) continue;
           const auto& ep = em[i].ep;
           const uint64_t w2c = woff(ep.w2_code), w2s = woff(ep.w2_scale);
+          const uint32_t body_rows = em[i].nt - (em[i].n_tail ? em[i].r_tail : 0u);
+          const uint32_t n_frac = (body_rows + 15u) >> 4;
+          const uint32_t f_base = n_frac / em[i].n_body;
+          const uint32_t f_rem  = n_frac % em[i].n_body;
           for (uint32_t nt_idx = 0; nt_idx < kGxW2Body; ++nt_idx) {
             for (uint32_t mt = 0; mt < em[i].n_body; ++mt) {
-              uint32_t m0 = mt * 128u;
-              uint32_t mv = std::min(128u, em[i].nt - m0);
+              uint32_t m0 = (mt * f_base + std::min(mt, f_rem)) * 16u;
+              uint32_t cap = (f_base + (mt < f_rem ? 1u : 0u)) * 16u;
+              uint32_t mv = std::min(cap, body_rows - m0);
               base_td[pos++] = {w2c, w2s, 0ULL, 0ULL, em[i].ridx_off + m0, em[i].mid_base + m0,
                                 mv, nt_idx, ep.pal32, em[i].flags_base, em[i].exp_mt, 0u};
             }
@@ -5208,7 +5232,7 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
           if (em[i].n_tail == 0) continue;
           const auto& ep = em[i].ep;
           const uint64_t w2c = woff(ep.w2_code), w2s = woff(ep.w2_scale);
-          const uint32_t m0 = em[i].n_body * 128u;
+          const uint32_t m0 = em[i].nt - em[i].r_tail;
           const uint32_t mv = em[i].r_tail;
           const uint32_t fl = em[i].flags_base | ((mv <= 32u) ? 4u : 0u);
           for (uint32_t nt_idx = 0; nt_idx < kGxW2Tail; ++nt_idx) {
@@ -5290,13 +5314,13 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
             batch_rings.reserve(24);
             batch_rings.push_back({gid, r});
             int sum_rows = nt_p;
-            int sum_body_mt = (nt_p >> 7) + (((nt_p & 127) > 64) ? 1 : 0);
+            int sum_body_mt = (nt_p >> 7) + (((nt_p & 127) > ((nt_p >= 128) ? 32 : 64)) ? 1 : 0);
             for (size_t qi = 0; qi < active_ring_q.size() && lf_grp_batch.size() < 24; ) {
               int ngid = active_ring_q[qi].first;
               int nr   = active_ring_q[qi].second;
               int nle  = ngid - l * Config::N_ROUTED_EXPERTS;
               int nnt  = static_cast<int>(exp_rows[nle].size());
-              int nbm  = (nnt >> 7) + (((nnt & 127) > 64) ? 1 : 0);
+              int nbm  = (nnt >> 7) + (((nnt & 127) > ((nnt >= 128) ? 32 : 64)) ? 1 : 0);
               if (nnt >= 4 && (sum_rows + nnt) <= max_M && (sum_body_mt + nbm) <= 64 &&
                   cache_.is_all_ready(cache_.prefill_ring_slot_id(nr))) {
                 lf_grp_batch.push_back({nle, ring_ptrs[nr]});
@@ -5344,7 +5368,7 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
               int le = req.expert_id - l * Config::N_ROUTED_EXPERTS;
               int nt_p = static_cast<int>(exp_rows[le].size());
               if (nt_p < 4 || nt_p > max_M) break;
-              int nbm = (nt_p >> 7) + (((nt_p & 127) > 64) ? 1 : 0);
+              int nbm = (nt_p >> 7) + (((nt_p & 127) > ((nt_p >= 128) ? 32 : 64)) ? 1 : 0);
               if (!lf_grp_batch.empty() && ((sum_rows + nt_p) > max_M || (sum_body_mt + nbm) > 64)) break;
               hi++;
               lf_grp_batch.push_back({le, req.ptrs});

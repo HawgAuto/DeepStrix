@@ -74,7 +74,7 @@ struct LayerWeightsFB {
 
   bool has_engram = false;
   Fp8LinearFB eng_wkv;
-  FbBuf eng_q_w, eng_k_w;
+  FbBuf eng_xk_w; // Wave 48 (TileKernels): pre-fused FP32 q_w * k_w [4, 5120] (80 KiB = exact same RAM!)
 
   FbBuf gate_w, gate_bias, gate_bias_vl;
   Bf16Zf12FB gate_w_zf12;

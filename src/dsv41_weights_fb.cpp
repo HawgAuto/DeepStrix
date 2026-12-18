@@ -839,8 +839,22 @@ void ModelWeightsFB::load_layer(const CheckpointIndex& ckpt, LayerWeightsFB& lw,
     lw.eng_wkv = load_fp8(ckpt, p + "engram.wkv",
                           Config::HIDDEN_SIZE * (Config::HC_MULT + 1),
                           Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM, false, 32, 4, 7, false);
-    lw.eng_q_w = alloc_and_load(ckpt, p + "engram.q_weight");
-    lw.eng_k_w = alloc_and_load(ckpt, p + "engram.k_weight");
+    // Wave 48 (TileKernels): Pre-fuse FP32 eng_xk_w = bf16_to_f32(q_w) * bf16_to_f32(k_w) (0-ULP exact, 0 B extra RAM!)
+    const size_t n_eng_w = static_cast<size_t>(Config::HC_MULT) * Config::HIDDEN_SIZE;
+    std::vector<uint16_t> qw_h(n_eng_w), kw_h(n_eng_w);
+    ckpt.read_tensor(p + "engram.q_weight", qw_h.data(), n_eng_w * sizeof(uint16_t));
+    ckpt.read_tensor(p + "engram.k_weight", kw_h.data(), n_eng_w * sizeof(uint16_t));
+    lw.eng_xk_w = fb_->alloc_gpu_host(n_eng_w * sizeof(float), 256);
+    owned_bufs_.push_back(lw.eng_xk_w);
+    float* xk_dst = static_cast<float*>(lw.eng_xk_w.host_ptr);
+    auto bf16_f32 = [](uint16_t b) -> float {
+      uint32_t u = static_cast<uint32_t>(b) << 16;
+      float f;
+      std::memcpy(&f, &u, 4);
+      return f;
+    };
+    for (size_t i = 0; i < n_eng_w; ++i) xk_dst[i] = bf16_f32(qw_h[i]) * bf16_f32(kw_h[i]);
+    resident_bytes_ += n_eng_w * sizeof(float);
   }
 
   lw.gate_w       = alloc_and_load(ckpt, p + "ffn.gate.weight");
