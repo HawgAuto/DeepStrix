@@ -8106,4 +8106,293 @@ void k_bf16_gemv_t1_bf16_bail(
   if (lane == 0) y[row] = f32_to_bf16_rne(sum);
 }
 
+// ===========================================================================
+// Wave 47: Native Lossless DeepSeek-V4.1 Vision Tower (deepseek_v41_vision + 3x3 Aligner)
+// ===========================================================================
+
+// mode 0: dst += bias
+// mode 1: dst = gelu_exact(dst + bias)
+// mode 2: dst = dst + src + bias  (residual + bias)
+// mode 3: dst = dst + src         (residual add)
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_vit_bias_act_bf16(
+    uint16_t* __restrict__ dst,
+    const uint16_t* __restrict__ src,
+    const uint16_t* __restrict__ bias,
+    int M, int N, int mode) {
+  const int col = blockIdx.x * 256 + threadIdx.x;
+  const int row = blockIdx.y;
+  if (col >= N || row >= M) return;
+  const size_t idx = (size_t)row * N + col;
+  float v = bf16_to_f32(dst[idx]);
+  if (mode == 0) {
+    v += bf16_to_f32(bias[col]);
+  } else if (mode == 1) {
+    v += bf16_to_f32(bias[col]);
+    v = 0.5f * v * (1.0f + erff(v * 0.7071067811865475244f));
+  } else if (mode == 2) {
+    v = v + bf16_to_f32(src[idx]) + bf16_to_f32(bias[col]);
+  } else {
+    v = v + bf16_to_f32(src[idx]);
+  }
+  dst[idx] = f32_to_bf16_rne(v);
+}
+
+// Exact DeepSeek-V4.1 split-half 2D RoPE on Q (z=0) and K (z=1) inside qkv [N, 3072] BF16
+// Grid: (16, (N + 7) / 8, 2), Block: 256 (8 waves x 32 lanes = 8 tokens x 32 half-dim!)
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_vit_rope_2d_bf16(
+    uint16_t* __restrict__ qkv,
+    const float* __restrict__ cos_tab, // [N, 32]
+    const float* __restrict__ sin_tab, // [N, 32]
+    int N) {
+  const int h = blockIdx.x;       // 0..15
+  const int wave = threadIdx.x >> 5;
+  const int j = threadIdx.x & 31; // 0..31 (half of head_dim=64)
+  const int p = blockIdx.y * 8 + wave;
+  if (p >= N) return;
+  const int qk = blockIdx.z;      // 0 = Q, 1 = K
+  uint16_t* vec = qkv + (size_t)p * 3072ULL + (size_t)qk * 1024ULL + (size_t)h * 64ULL;
+  const float c = cos_tab[(size_t)p * 32ULL + j];
+  const float s = sin_tab[(size_t)p * 32ULL + j];
+  const float x1 = bf16_to_f32(vec[j]);
+  const float x2 = bf16_to_f32(vec[j + 32]);
+  vec[j]      = f32_to_bf16_rne(fmaf(x1, c, -x2 * s));
+  vec[j + 32] = f32_to_bf16_rne(fmaf(x2, c,  x1 * s));
+}
+
+// Bidirectional ViT Flash-Attention (H=16, HD=64, scale=0.125): qkv [N, 3072] -> out [N, 1024]
+// Grid: (16, (N + 7) / 8, 1), Block: 256 (8 query tokens/WG share 32-key LDS tiles -> 8x reuse!)
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_vit_sdpa_bf16(
+    uint16_t* __restrict__ out,
+    const uint16_t* __restrict__ qkv,
+    int N) {
+  __shared__ __align__(16) uint16_t sK[32][72];
+  __shared__ __align__(16) uint16_t sV[32][72];
+  const int h = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;      // 0..7 (query token within tile)
+  const int lane = tid & 31;      // 0..31 (dims lane and lane+32)
+  const int qt = blockIdx.y * 8 + wave;
+
+  float q0 = 0.0f, q1 = 0.0f;
+  if (qt < N) {
+    const uint16_t* qp = qkv + (size_t)qt * 3072ULL + (size_t)h * 64ULL;
+    q0 = bf16_to_f32(qp[lane]);
+    q1 = bf16_to_f32(qp[lane + 32]);
+  }
+  float m_max = -1e30f;
+  float l_sum = 0.0f;
+  float o0 = 0.0f, o1 = 0.0f;
+
+  // 256 threads cooperatively load 32 keys x 64 dims = 2048 BF16 (8 BF16/thread!)
+  const int load_k = tid >> 3;         // 0..31
+  const int load_c = (tid & 7) << 3;   // 0, 8, ..., 56
+
+#pragma unroll 1
+  for (int kb = 0; kb < N; kb += 32) {
+    const int gk = kb + load_k;
+    if (gk < N) {
+      const uint16_t* kp = qkv + (size_t)gk * 3072ULL + 1024ULL + (size_t)h * 64ULL + load_c;
+      const uint16_t* vp = qkv + (size_t)gk * 3072ULL + 2048ULL + (size_t)h * 64ULL + load_c;
+      *reinterpret_cast<u32x4*>(&sK[load_k][load_c]) = *reinterpret_cast<const u32x4*>(kp);
+      *reinterpret_cast<u32x4*>(&sV[load_k][load_c]) = *reinterpret_cast<const u32x4*>(vp);
+    }
+    __syncthreads();
+    const int k_lim = min(32, N - kb);
+    if (qt < N) {
+      for (int kk = 0; kk < k_lim; ++kk) {
+        float k0 = bf16_to_f32(sK[kk][lane]);
+        float k1 = bf16_to_f32(sK[kk][lane + 32]);
+        float dot = wave32_sum_dpp(fmaf(q0, k0, q1 * k1)) * 0.125f;
+        float new_m = fmaxf(m_max, dot);
+        float alpha = expf(m_max - new_m);
+        float p = expf(dot - new_m);
+        l_sum = fmaf(l_sum, alpha, p);
+        float v0 = bf16_to_f32(sV[kk][lane]);
+        float v1 = bf16_to_f32(sV[kk][lane + 32]);
+        o0 = fmaf(o0, alpha, p * v0);
+        o1 = fmaf(o1, alpha, p * v1);
+        m_max = new_m;
+      }
+    }
+    __syncthreads();
+  }
+  if (qt < N) {
+    const float inv_l = fast_rcp(l_sum);
+    uint16_t* op = out + (size_t)qt * 1024ULL + (size_t)h * 64ULL;
+    op[lane]      = f32_to_bf16_rne(o0 * inv_l);
+    op[lane + 32] = f32_to_bf16_rne(o1 * inv_l);
+  }
+}
+
+// ViT MLP SwiGLU: w1_out [N, 2*INTER] BF16 -> out [N, INTER] BF16 (NO clamp in ViT!)
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_vit_swiglu_bf16(
+    uint16_t* __restrict__ out,
+    const uint16_t* __restrict__ w1_out,
+    int N, int INTER) {
+  const int d = blockIdx.x * 256 + threadIdx.x;
+  const int p = blockIdx.y;
+  if (d >= INTER || p >= N) return;
+  const uint16_t* row = w1_out + (size_t)p * (size_t)(INTER * 2);
+  float g = bf16_to_f32(row[d]);
+  float u = bf16_to_f32(row[INTER + d]);
+  out[(size_t)p * INTER + d] = f32_to_bf16_rne(g * fast_sigmoid(g) * u);
+}
+
+// Exact Aligner 3x3 channel-major F.unfold with right/bottom zero-padding:
+//   in  x [n_h, n_w, 1024] -> out [n_llm_h * n_llm_w, 9216]
+//   out[(oh * n_llm_w + ow) * 9216 + c * 9 + dr * 3 + dc]
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_vit_unfold3x3_bf16(
+    uint16_t* __restrict__ out,
+    const uint16_t* __restrict__ x,
+    int n_h, int n_w, int n_llm_h, int n_llm_w) {
+  const int ow = blockIdx.x;
+  const int oh = blockIdx.y;
+  if (ow >= n_llm_w || oh >= n_llm_h) return;
+  uint16_t* dst = out + (size_t)(oh * n_llm_w + ow) * 9216ULL;
+  for (int c = threadIdx.x; c < 1024; c += 256) {
+    uint16_t* dc_ptr = dst + c * 9;
+#pragma unroll
+    for (int dr = 0; dr < 3; ++dr) {
+      const int ih = oh * 3 + dr;
+#pragma unroll
+      for (int dc = 0; dc < 3; ++dc) {
+        const int iw = ow * 3 + dc;
+        dc_ptr[dr * 3 + dc] = (ih < n_h && iw < n_w) ? x[(size_t)(ih * n_w + iw) * 1024ULL + c] : 0u;
+      }
+    }
+  }
+}
+
+// VL-aware MoE Router Top-K: uses bias_vl[i] on image_mask[t]!=0 tokens, bias[i] on text tokens!
+extern "C" __global__ __launch_bounds__(32, 4)
+void k_router_topk_vl(
+    int32_t* __restrict__ topk_idx,
+    float* __restrict__ topk_w,
+    int32_t* __restrict__ rank_idx,
+    const float* __restrict__ logits,
+    const float* __restrict__ bias,
+    const float* __restrict__ bias_vl,
+    const uint8_t* __restrict__ image_mask,
+    int E, int K, int R, float route_scale) {
+  __shared__ float s_score[512];
+  __shared__ int32_t s_top_e[16];
+  __shared__ float s_top_w[16];
+  const int t = blockIdx.x;
+  const int lane = threadIdx.x;
+  const float* lt = logits + (size_t)t * E;
+  const float* bptr = (image_mask && image_mask[t] && bias_vl) ? bias_vl : bias;
+
+  float r_sel[12];
+  const int n_chunks = (E + 31) >> 5;
+#pragma unroll
+  for (int j = 0; j < 12; ++j) {
+    int i = j * 32 + lane;
+    if (j < n_chunks && i < E) {
+      float x = lt[i];
+      float sp = (x > 20.0f) ? x : (x < -20.0f ? expf(x) : log1pf(expf(x)));
+      float sc = sqrtf(fmaxf(sp, 0.0f));
+      s_score[i] = sc;
+      r_sel[j] = sc + (bptr ? bptr[i] : 0.0f);
+    } else {
+      r_sel[j] = -1e30f;
+    }
+  }
+  const int lim = max(K, R);
+  float wsum = 0.0f;
+#pragma unroll 1
+  for (int k = 0; k < lim; ++k) {
+    float my_v = -1e30f;
+    int my_i = 999999;
+#pragma unroll
+    for (int j = 0; j < 12; ++j) {
+      float v = r_sel[j];
+      if (v > my_v) { my_v = v; my_i = j * 32 + lane; }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      float ov = __shfl_xor(my_v, o, 32);
+      int oi = __shfl_xor(my_i, o, 32);
+      if (ov > my_v || (ov == my_v && oi < my_i)) { my_v = ov; my_i = oi; }
+    }
+#pragma unroll
+    for (int j = 0; j < 12; ++j) {
+      if (j * 32 + lane == my_i) r_sel[j] = -1e30f;
+    }
+    if (lane == 0) {
+      s_top_e[k] = my_i;
+      if (k < K) {
+        float w = s_score[my_i];
+        s_top_w[k] = w;
+        wsum += w;
+      }
+    }
+  }
+  const float inv = __shfl(route_scale * fast_rcp(wsum + 1e-20f), 0, 32);
+  if (lane < K) {
+    topk_idx[(size_t)t * K + lane] = s_top_e[lane];
+    topk_w[(size_t)t * K + lane]   = s_top_w[lane] * inv;
+  }
+  if (rank_idx && lane < R) {
+    rank_idx[(size_t)t * R + lane] = s_top_e[lane];
+  }
+}
+
+// VL-aware Engram Gate: zero gate (pass-through untouched) on image_mask[t]!=0 positions!
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_engram_gate_masked(
+    uint16_t* __restrict__ x_bf16,
+    const uint16_t* __restrict__ kv_bf16,
+    const uint16_t* __restrict__ q_w,
+    const uint16_t* __restrict__ k_w,
+    const uint8_t* __restrict__ image_mask,
+    int D, float eps) {
+  const int hc = blockIdx.x;
+  const int t = blockIdx.y;
+  if (image_mask && image_mask[t] != 0u) return;
+  __shared__ float s_buf[3][8];
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  uint16_t* hx = x_bf16 + ((size_t)t * 4 + hc) * D;
+  const uint16_t* kx = kv_bf16 + ((size_t)t * 5 + hc) * D;
+  const uint16_t* vx = kv_bf16 + ((size_t)t * 5 + 4) * D;
+  const uint16_t* qw = q_w + (size_t)hc * D;
+  const uint16_t* kw = k_w + (size_t)hc * D;
+  float h_ss = 0.0f, k_ss = 0.0f, dot = 0.0f;
+  for (int i = tid; i < D; i += 256) {
+    float hv = bf16_to_f32(hx[i]);
+    float kv = bf16_to_f32(kx[i]);
+    float w = bf16_to_f32(qw[i]) * bf16_to_f32(kw[i]);
+    h_ss = fmaf(hv, hv, h_ss);
+    k_ss = fmaf(kv, kv, k_ss);
+    dot = fmaf(hv * w, kv, dot);
+  }
+  h_ss = wave32_sum_dpp(h_ss);
+  k_ss = wave32_sum_dpp(k_ss);
+  dot = wave32_sum_dpp(dot);
+  if (lane == 0) { s_buf[0][wave] = h_ss; s_buf[1][wave] = k_ss; s_buf[2][wave] = dot; }
+  __syncthreads();
+  if (tid == 0) {
+    float hs = 0.0f, ks = 0.0f, ds = 0.0f;
+    for (int w = 0; w < 8; ++w) { hs += s_buf[0][w]; ks += s_buf[1][w]; ds += s_buf[2][w]; }
+    float invD = fast_rcp(static_cast<float>(D));
+    float rstd = rsqrtf(hs * invD + eps) * rsqrtf(ks * invD + eps);
+    float d = ds * rstd * rsqrtf(static_cast<float>(D));
+    float sd = copysignf(sqrtf(fmaxf(fabsf(d), 1e-6f)), d);
+    s_buf[0][0] = fast_sigmoid(sd);
+  }
+  __syncthreads();
+  float gate = s_buf[0][0];
+  for (int i = tid; i < D; i += 256) {
+    float hv = bf16_to_f32(hx[i]);
+    float vv = bf16_to_f32(vx[i]);
+    hx[i] = f32_to_bf16_rne(fmaf(gate, vv, hv));
+  }
+}
+
 }  // namespace dsv41

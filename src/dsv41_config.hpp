@@ -74,6 +74,23 @@ struct Config {
   static constexpr int DSPARK_N_EXPERTS = 128;
   static constexpr int DSPARK_TOP_K = 3;
 
+  // Wave 47: Native Lossless DeepSeek-V4.1 Vision Tower (deepseek_v41_vision + 3x3 aligner)
+  static constexpr int IMAGE_TOKEN_ID = 129264;
+  static constexpr int VISION_NUM_LAYERS = 32;
+  static constexpr int VISION_HIDDEN_SIZE = 1024;
+  static constexpr int VISION_NUM_HEADS = 16;
+  static constexpr int VISION_HEAD_DIM = VISION_HIDDEN_SIZE / VISION_NUM_HEADS; // 64
+  static constexpr int VISION_INTER_SIZE = 2816;
+  static constexpr int VISION_PATCH_SIZE = 14;
+  static constexpr int VISION_PATCH_DIM = 3 * VISION_PATCH_SIZE * VISION_PATCH_SIZE; // 588
+  static constexpr int VISION_PATCH_DIM_PAD = 640; // multiple of 64 for 128x128x64 BF16 WMMA!
+  static constexpr float VISION_ROPE_THETA = 10000.0f;
+  static constexpr float VISION_RMS_EPS = 1e-6f;
+  static constexpr int VISION_DOWNSAMPLE_RATIO = 3;
+  static constexpr int VISION_ALIGN_IN_DIM = VISION_HIDDEN_SIZE * VISION_DOWNSAMPLE_RATIO * VISION_DOWNSAMPLE_RATIO; // 9216
+  static constexpr int VISION_MAX_IMAGE_TOKENS = 1024;
+  static constexpr int VISION_MIN_PIXELS = 295936;
+
   static constexpr int TOTAL_ROUTED_EXPERTS = NUM_LAYERS * N_ROUTED_EXPERTS; // 15360
   static constexpr int TOTAL_DRAFT_EXPERTS = NUM_DRAFT_LAYERS * DSPARK_N_EXPERTS; // 384
 

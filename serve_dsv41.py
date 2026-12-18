@@ -25,22 +25,28 @@ Official DeepSeek-V4.1 & deepseek-recipe Compliance:
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import OrderedDict
 import copy
 import hashlib
 import importlib.util
+import io
 import json
+import math
 import os
 import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from urllib.request import urlopen
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import numpy as np
 from tokenizers import Tokenizer
 
 
@@ -49,6 +55,101 @@ DSML_CALLS_OPEN = f"<{DSML} calls>"
 DSML_CALLS_CLOSE = f"</{DSML} calls>"
 EOS_TOKEN_STR = "<｜end▁of▁sentence｜>"
 THINK_CLOSE = "</think>"
+IMAGE_TOKEN_ID = 129264
+VISION_PATCH_SIZE = 14
+VISION_DOWNSAMPLE_RATIO = 3
+VISION_MAX_N_TOKEN = 1024
+VISION_MIN_PIXELS = 295936
+
+
+def _load_image_bytes(record: dict[str, Any]) -> bytes:
+    """Decode image bytes from OpenAI `image_url`, Anthropic `image.source`, data-URI, HTTP URL, or file path."""
+    if record.get("data") is not None:
+        d = record["data"]
+        return d if isinstance(d, (bytes, bytearray)) else base64.b64decode(d)
+    src = record.get("source")
+    if isinstance(src, dict):
+        if src.get("data") is not None:
+            return base64.b64decode(src["data"])
+        if src.get("url"):
+            return _load_image_bytes({"url": src["url"]})
+    url = record.get("url")
+    if isinstance(url, str) and url:
+        if url.startswith("data:"):
+            header, _, payload = url.partition(",")
+            if ";base64" not in header:
+                raise ValueError(f"Unsupported data URL encoding: {header}")
+            return base64.b64decode(payload)
+        if url.startswith(("http://", "https://")):
+            with urlopen(url, timeout=30) as resp:
+                return resp.read()
+        with open(url, "rb") as f:
+            return f.read()
+    raise ValueError(f"Cannot load image from record keys: {list(record.keys())}")
+
+
+def _llm_grid(best_h: int, best_w: int, p: int = VISION_PATCH_SIZE, r: int = VISION_DOWNSAMPLE_RATIO) -> tuple[int, int]:
+    return math.ceil((best_h // p) / r), math.ceil((best_w // p) / r)
+
+
+def _num_image_tokens(n_llm_h: int, n_llm_w: int) -> int:
+    return n_llm_h * (n_llm_w + 1) + 2
+
+
+def _solve_resize_ratio(h: int, w: int, p: int, r: int, max_n_token: int) -> tuple[int, int]:
+    """Exact match to official DeepSeek-V4.1 `inference/image_processor.py`."""
+    cell = p * r
+    max_cells = max(1, max_n_token - 2)
+    ratio = math.sqrt((max_cells * cell * cell) / max(1, h * w))
+    while True:
+        bh = max(p, int(math.floor(h * ratio / p)) * p)
+        bw = max(p, int(math.floor(w * ratio / p)) * p)
+        lh, lw = _llm_grid(bh, bw, p, r)
+        if _num_image_tokens(lh, lw) <= max_n_token:
+            return bh, bw
+        ratio *= 0.98
+
+
+def _plan_image_grid(width: int, height: int) -> tuple[int, int, int, int]:
+    p, r = VISION_PATCH_SIZE, VISION_DOWNSAMPLE_RATIO
+    if 0 < width * height < VISION_MIN_PIXELS:
+        ratio = math.sqrt(VISION_MIN_PIXELS / (width * height))
+        width = int(width * ratio)
+        height = int(height * ratio)
+    bh = math.ceil(height / p) * p
+    bw = math.ceil(width / p) * p
+    lh, lw = _llm_grid(bh, bw, p, r)
+    if _num_image_tokens(lh, lw) > VISION_MAX_N_TOKEN:
+        bh, bw = _solve_resize_ratio(height, width, p, r, VISION_MAX_N_TOKEN)
+        lh, lw = _llm_grid(bh, bw, p, r)
+    return lh, lw, bh, bw
+
+
+def preprocess_image_to_bf16_patches(record: dict[str, Any]) -> dict[str, Any]:
+    """100% lossless pure Pillow+NumPy port of official DeepSeek-V4.1 `image_processor.load_image()` (ZERO PyTorch!)."""
+    from PIL import Image, ImageOps
+
+    p = VISION_PATCH_SIZE
+    raw = _load_image_bytes(record)
+    with Image.open(io.BytesIO(raw)) as src:
+        img = src.convert("RGB")
+    n_llm_h, n_llm_w, best_h, best_w = _plan_image_grid(img.width, img.height)
+    n_vit_h, n_vit_w = best_h // p, best_w // p
+    img = ImageOps.pad(img, (best_w, best_h), color=(127, 127, 127))
+    arr = (np.asarray(img, dtype=np.float32) / 255.0 - 0.5) / 0.5  # [H, W, 3]
+    u32 = arr.view(np.uint32)
+    bf16 = ((u32 + np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype(np.uint16)
+    patches = np.ascontiguousarray(
+        bf16.reshape(n_vit_h, p, n_vit_w, p, 3).transpose(0, 2, 4, 1, 3).reshape(n_vit_h * n_vit_w, 3 * p * p)
+    )
+    return {
+        "patches_bytes": patches.tobytes(),
+        "n_vit_h": n_vit_h,
+        "n_vit_w": n_vit_w,
+        "n_llm_h": n_llm_h,
+        "n_llm_w": n_llm_w,
+        "n_tokens": _num_image_tokens(n_llm_h, n_llm_w),
+    }
 
 _OPENAI_EFFORT_TO_BUDGET = {
     "none": 75,
@@ -569,22 +670,45 @@ class PromptEncoder:
         reasoning_effort: Any = None,
         drop_thinking: bool = True,
         response_format: Any = None,
-    ) -> tuple[list[int], bool, str, int]:
-        """Return `(prompt_ids, starts_in_thinking, thinking_mode, effort_budget)`."""
+    ) -> tuple[list[int], bool, str, int, list[dict[str, Any]]]:
+        """Return `(prompt_ids, starts_in_thinking, thinking_mode, effort_budget, image_spans)`."""
         t_mode, budget = resolve_thinking_and_effort(thinking_mode, enable_thinking, reasoning_effort)
         norm = self._normalize_openai_messages(messages, tools, response_format)
-        # Support OpenAI prefix continuation if caller sends a trailing assistant message with prefix=True
         if norm and norm[-1].get("role") == "assistant" and norm[-1].get("prefix"):
             norm[-1]["wo_eos"] = True
-        prompt = self.ds_enc.encode_messages(
+        enc_res = self.ds_enc.encode_messages(
             norm,
             thinking_mode=t_mode,
             drop_thinking=drop_thinking,
             reasoning_effort=budget,
+            return_multi_modal_data=True,
         )
+        if isinstance(enc_res, tuple):
+            prompt, media_data = enc_res
+            image_records = list((media_data or {}).get("images") or [])
+        else:
+            prompt = enc_res
+            image_records = []
         ids = self.ds_enc.tokenize_prompt(prompt, self.tok_shim)
         starts_in_thinking = str(prompt).endswith("<｜Assistant｜><think>")
-        return ids, starts_in_thinking, t_mode, budget
+
+        image_spans: list[dict[str, Any]] = []
+        if image_records:
+            n_ph = sum(1 for t in ids if t == IMAGE_TOKEN_ID)
+            if n_ph != len(image_records):
+                raise ValueError(f"Found {n_ph} image placeholders but {len(image_records)} image records")
+            expanded: list[int] = []
+            img_iter = iter(image_records)
+            for tok in ids:
+                if tok != IMAGE_TOKEN_ID:
+                    expanded.append(tok)
+                    continue
+                prep = preprocess_image_to_bf16_patches(next(img_iter))
+                prep["start_pos"] = len(expanded)
+                image_spans.append(prep)
+                expanded.extend([IMAGE_TOKEN_ID] * prep["n_tokens"])
+            ids = expanded
+        return ids, starts_in_thinking, t_mode, budget, image_spans
 
 
 def anthropic_to_openai_messages(body: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
@@ -636,13 +760,23 @@ def anthropic_to_openai_messages(body: dict[str, Any]) -> tuple[list[dict[str, A
                 msg_o["tool_calls"] = tool_calls
             messages.append(msg_o)
         else:
-            # user message may contain text blocks AND tool_result blocks
-            user_texts: list[str] = []
+            # user message may contain text blocks, image blocks, AND tool_result blocks
+            user_blocks: list[dict[str, Any]] = []
+            has_img_block = False
             for b in content:
                 bt = b.get("type")
                 if bt == "tool_result":
                     tr_c = b.get("content", "")
                     if isinstance(tr_c, list):
+                        if any(isinstance(x, dict) and x.get("type") in ("image", "image_url") for x in tr_c):
+                            messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": b.get("tool_use_id", ""),
+                                    "content": tr_c,
+                                }
+                            )
+                            continue
                         tr_c = "\n".join(x.get("text", "") for x in tr_c if isinstance(x, dict) and x.get("type") == "text")
                     messages.append(
                         {
@@ -652,9 +786,15 @@ def anthropic_to_openai_messages(body: dict[str, Any]) -> tuple[list[dict[str, A
                         }
                     )
                 elif bt == "text":
-                    user_texts.append(b.get("text", ""))
-            if user_texts:
-                messages.append({"role": "user", "content": "\n\n".join(user_texts)})
+                    user_blocks.append({"type": "text", "text": b.get("text", "")})
+                elif bt in ("image", "image_url"):
+                    user_blocks.append(b)
+                    has_img_block = True
+            if user_blocks:
+                if has_img_block:
+                    messages.append({"role": "user", "content": user_blocks})
+                else:
+                    messages.append({"role": "user", "content": "\n\n".join(x["text"] for x in user_blocks)})
 
     tools: list[dict[str, Any]] | None = None
     if body.get("tools"):
@@ -765,6 +905,7 @@ class DeepStrixWorker:
         top_k: int = 0,
         seed: int = 0,
         tools: list[dict[str, Any]] | None = None,
+        image_spans: list[dict[str, Any]] | None = None,
     ):
         """Yield `('TOK', (tid, delta))` followed by `('DONE', stats_dict)`."""
         with self.lock:
@@ -778,9 +919,24 @@ class DeepStrixWorker:
                     raise RuntimeError(f"DeepStrix worker TOOLS handshake failed: {ack}")
                 self._last_tools_wire = tools_wire
             csv = ",".join(str(x) for x in prompt_ids)
-            self.proc.stdin.write(
-                f"REQ {max_new} {self.eos_id} {temperature:.6f} {top_p:.6f} {int(top_k)} {int(seed)} {csv}\n"
-            )
+            if image_spans:
+                shm_dir = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
+                img_specs: list[str] = []
+                for im in image_spans:
+                    fd, bpath = tempfile.mkstemp(prefix="dsv41_vl_", suffix=".bin", dir=shm_dir)
+                    with os.fdopen(fd, "wb") as bf:
+                        bf.write(im["patches_bytes"])
+                    img_specs.append(
+                        f"{im['start_pos']} {im['n_vit_h']} {im['n_vit_w']} {im['n_llm_h']} {im['n_llm_w']} {bpath}"
+                    )
+                self.proc.stdin.write(
+                    f"REQ_VL {max_new} {self.eos_id} {temperature:.6f} {top_p:.6f} {int(top_k)} {int(seed)} "
+                    f"{len(img_specs)} {' '.join(img_specs)} -- {csv}\n"
+                )
+            else:
+                self.proc.stdin.write(
+                    f"REQ {max_new} {self.eos_id} {temperature:.6f} {top_p:.6f} {int(top_k)} {int(seed)} {csv}\n"
+                )
             self.proc.stdin.flush()
 
             gen_ids: list[int] = []
@@ -974,7 +1130,7 @@ def make_handler(
                 messages = worker.rehydration_cache.rehydrate_messages(messages, tools)
 
             try:
-                prompt_ids, starts_in_thinking, t_mode, budget = worker.encoder.encode_chat(
+                prompt_ids, starts_in_thinking, t_mode, budget, image_spans = worker.encoder.encode_chat(
                     messages=messages,
                     tools=tools,
                     thinking_mode=thinking_mode,
@@ -1030,7 +1186,7 @@ def make_handler(
                 )
                 stats: dict[str, Any] = {}
                 hit_eos = False
-                for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed, tools=tools):
+                for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed, tools=tools, image_spans=image_spans):
                     if kind == "TOK":
                         tid, text_delta = val
                         if tid == worker.eos_id:
@@ -1084,7 +1240,7 @@ def make_handler(
             raw_parts: list[str] = []
             stats = {}
             hit_eos = False
-            for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed, tools=tools):
+            for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed, tools=tools, image_spans=image_spans):
                 if kind == "TOK":
                     tid, delta = val
                     if tid == worker.eos_id:
@@ -1146,7 +1302,7 @@ def make_handler(
                 messages = worker.rehydration_cache.rehydrate_messages(messages, tools)
 
             try:
-                prompt_ids, starts_in_thinking, t_mode, budget = worker.encoder.encode_chat(
+                prompt_ids, starts_in_thinking, t_mode, budget, image_spans = worker.encoder.encode_chat(
                     messages=messages,
                     tools=tools,
                     enable_thinking=enable_thinking,
@@ -1264,7 +1420,7 @@ def make_handler(
                             )
                             send_ev("content_block_stop", {"type": "content_block_stop", "index": block_idx})
 
-                for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed, tools=tools):
+                for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed, tools=tools, image_spans=image_spans):
                     if kind == "TOK":
                         tid, text_delta = val
                         if tid == worker.eos_id:
@@ -1299,7 +1455,7 @@ def make_handler(
             raw_parts: list[str] = []
             stats = {}
             hit_eos = False
-            for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed, tools=tools):
+            for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed, tools=tools, image_spans=image_spans):
                 if kind == "TOK":
                     tid, delta = val
                     if tid == worker.eos_id:
@@ -1488,6 +1644,7 @@ def main() -> None:
     ap.add_argument("--no-npu-router", action="store_true")
     ap.add_argument("--no-prefetch", action="store_true")
     ap.add_argument("--no-prefix-cache", action="store_true")
+    ap.add_argument("--enable-vision", action="store_true", help="Preload ~929 MiB BF16 ViT+Aligner at boot")
     args = ap.parse_args()
 
     cmd = [
@@ -1529,6 +1686,8 @@ def main() -> None:
         cmd.append("--no-prefetch")
     if args.no_prefix_cache:
         cmd.append("--no-prefix-cache")
+    if args.enable_vision:
+        cmd.append("--enable-vision")
 
     worker = DeepStrixWorker(cmd, args.model)
     handler = make_handler(

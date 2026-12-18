@@ -205,6 +205,16 @@ struct SamplingParamsFB {
   uint64_t seed = 0;        // 0 = random_device seed
 };
 
+// Wave 47: Native Lossless Vision image span for multimodal prefill!
+struct ImageSpanFB {
+  int start_pos = 0; // token index in prompt_tokens where [IMAGE_START] begins
+  int n_vit_h = 0;
+  int n_vit_w = 0;
+  int n_llm_h = 0;
+  int n_llm_w = 0;
+  std::vector<uint16_t> patches_bf16; // [n_vit_h * n_vit_w * 588] BF16
+};
+
 class Dsv41EngineFB {
  public:
   struct Options {
@@ -242,6 +252,7 @@ class Dsv41EngineFB {
     bool enable_deep_sam = true;
     bool enable_head_screen = true;
     bool enable_cmd_graphs = true;
+    bool enable_vision = false; // preload ~929 MiB BF16 ViT+Aligner at boot (else lazy-loaded on first image!)
     int prefill_chunk_size = 16384;
   };
 
@@ -259,13 +270,15 @@ class Dsv41EngineFB {
 
   void set_dsml_tools(std::vector<DsmlToolSpec> tools) { dsml_fsm_.set_tools(std::move(tools)); }
 
-  int32_t prefill(const std::vector<int32_t>& prompt_tokens);
+  int32_t prefill(const std::vector<int32_t>& prompt_tokens,
+                  const std::vector<ImageSpanFB>* images = nullptr);
   GenerateStatsFB generate(
       const std::vector<int32_t>& prompt_tokens,
       int max_new_tokens,
       int32_t eos_id,
       const std::function<void(int32_t)>& on_token = nullptr,
-      SamplingParams sampling = {});
+      SamplingParams sampling = {},
+      const std::vector<ImageSpanFB>* images = nullptr);
 
   void forward_decode(const int32_t* tokens, int T, int start_pos,
                       std::vector<int32_t>& out_next_tokens,
@@ -285,7 +298,9 @@ class Dsv41EngineFB {
   iree_hal_command_buffer_t* build_super_chunk_t1(int l0, int l1, bool with_head, bool acquire_host);
   bool run_supergraph_t1(int start_pos, std::vector<int32_t>& out_next_tokens, bool with_head);
   int32_t prefill_layerwise(const std::vector<int32_t>& prompt_tokens, int init_pos = 0,
-                            int snap_pos = 0, const std::vector<int32_t>* full_prompt_for_snap = nullptr);
+                            int snap_pos = 0, const std::vector<int32_t>* full_prompt_for_snap = nullptr,
+                            const std::vector<ImageSpanFB>* images = nullptr);
+  void encode_image_bf16(const ImageSpanFB& img, std::vector<uint16_t>& out_aligned_bf16);
   int32_t prefill_layer_first(const std::vector<int32_t>& prompt_tokens, int init_pos = 0);
   void save_prefix_snapshot(const std::vector<int32_t>& prompt_tokens, int prefix_len, int32_t next_tok);
   void restore_prefix_snapshot(const PrefixLeafState& leaf);

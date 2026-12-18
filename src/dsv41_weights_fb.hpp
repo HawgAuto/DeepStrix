@@ -76,7 +76,7 @@ struct LayerWeightsFB {
   Fp8LinearFB eng_wkv;
   FbBuf eng_q_w, eng_k_w;
 
-  FbBuf gate_w, gate_bias;
+  FbBuf gate_w, gate_bias, gate_bias_vl;
   Bf16Zf12FB gate_w_zf12;
   Fp8LinearFB sh_w1, sh_w2, sh_w3;
 
@@ -105,6 +105,28 @@ struct DSparkWeightsFB {
   FbBuf final_norm, markov_embed, markov_head, conf_proj;
 };
 
+// Wave 47: Native Lossless BF16 Vision Tower (deepseek_v41_vision 32L + 3x3 aligner, ~929 MiB lazy-loaded!)
+struct VisionBlockWeightsFB {
+  FbBuf norm1;
+  FbBuf wqkv_w, wqkv_b; // [3072, 1024], [3072] BF16
+  FbBuf wo_w, wo_b;     // [1024, 1024], [1024] BF16
+  FbBuf norm2;
+  FbBuf mlp_w1, mlp_w2; // [5632, 1024], [1024, 2816] BF16
+};
+
+struct VisionWeightsFB {
+  bool loaded = false;
+  FbBuf patch_w_pad; // [1024, 640] BF16 (588 zero-padded to 640 for 128x128x64 WMMA!)
+  FbBuf patch_b;     // [1024] BF16
+  VisionBlockWeightsFB blocks[Config::VISION_NUM_LAYERS];
+  FbBuf norm;        // [1024] BF16
+  FbBuf align_w1_w, align_w1_b; // [5120, 9216], [5120] BF16
+  FbBuf align_w2_w, align_w2_b; // [5120, 5120], [5120] BF16
+  std::vector<uint16_t> image_start;   // [5120] BF16 host copy for zero-latency span assembly
+  std::vector<uint16_t> image_newline; // [5120] BF16
+  std::vector<uint16_t> image_end;     // [5120] BF16
+};
+
 class ModelWeightsFB {
  public:
   ModelWeightsFB() = default;
@@ -114,6 +136,7 @@ class ModelWeightsFB {
 
   void load(IreeFullBox& fb, const CheckpointIndex& ckpt, int layer_start, int layer_end,
             bool load_head, bool load_dspark, bool build_npu_routers);
+  bool load_vision_lazy(const CheckpointIndex& ckpt);
   void ensure_npu_prefill_layer(int l);
   void free_all();
 
@@ -122,6 +145,7 @@ class ModelWeightsFB {
   const LayerWeightsFB& layer(int l) const { return layers_[l]; }
   LayerWeightsFB& layer_mut(int l) { return layers_[l]; }
   const DSparkWeightsFB& dspark() const { return dspark_; }
+  const VisionWeightsFB& vision() const { return vision_; }
   const NpuRouterWindowFB* npu_router_window(int start_l) const;
 
   const FbBuf& final_norm() const { return final_norm_; }
@@ -148,6 +172,7 @@ class ModelWeightsFB {
   IreeFullBox* fb_ = nullptr;
   LayerWeightsFB layers_[Config::NUM_LAYERS];
   DSparkWeightsFB dspark_;
+  VisionWeightsFB vision_;
   FbBuf final_norm_, head_weight_;
   Bf16Zf12FB head_weight_zf12_;
 

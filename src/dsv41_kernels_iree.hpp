@@ -367,6 +367,19 @@ class FullBoxKernels {
       const FbBuf& cos_tab, const FbBuf& sin_tab, const FbBuf& pos_buf,
       int cr, int HD, int ID, int rope_dim, float eps);
 
+  // Wave 47: Native Lossless DeepSeek-V4.1 Vision Tower + VL Prefill Kernels
+  void vit_bias_act_bf16(const FbBuf& dst, const FbBuf* src, const FbBuf* bias, int M, int N, int mode);
+  void vit_rope_2d_bf16(const FbBuf& qkv, const FbBuf& cos_tab, const FbBuf& sin_tab, int N);
+  void vit_sdpa_bf16(const FbBuf& out, const FbBuf& qkv, int N);
+  void vit_swiglu_bf16(const FbBuf& out, const FbBuf& w1_out, int N, int INTER);
+  void vit_unfold3x3_bf16(const FbBuf& out, const FbBuf& x, int n_h, int n_w, int n_llm_h, int n_llm_w);
+  void router_topk_vl(const FbBuf& topk_idx, const FbBuf& topk_w, const FbBuf& rank_idx,
+                      const FbBuf& logits, const FbBuf& bias, const FbBuf& bias_vl,
+                      const FbBuf& image_mask, size_t mask_off,
+                      int T, int E, int K, int R, float route_scale);
+  void engram_gate_masked(const FbBuf& x, const FbBuf& kv, const FbBuf& qw, const FbBuf& kw,
+                          const FbBuf& image_mask, size_t mask_off, int T, int D, float eps);
+
   // Zero-copy GPU <-> XDNA 2 NPU tile packers & unpackers
   uint64_t npu_pack_x_k128_sig(const FbBuf& dst_x, const FbBuf& out_x_sc,
                                const FbBuf& x_bf16, size_t x_off,
@@ -561,6 +574,14 @@ class FullBoxKernels {
   FbKernel k_rmsnorm_bail_;
   FbKernel k_engram_gate_bail_;
   FbKernel k_bf16_t1_bf16_bail_;
+  // Wave 47 Vision & VL kernels
+  FbKernel k_vit_bias_act_;
+  FbKernel k_vit_rope_2d_;
+  FbKernel k_vit_sdpa_;
+  FbKernel k_vit_swiglu_;
+  FbKernel k_vit_unfold3x3_;
+  FbKernel k_router_topk_vl_;
+  FbKernel k_engram_gate_masked_;
 
   // 32-core AIE2P XDNA 2 NPU kernels (compiled by loom-compile!)
   FbKernel k_npu_wo_b_;

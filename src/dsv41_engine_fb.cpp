@@ -878,6 +878,9 @@ void Dsv41EngineFB::init(const Options& opts) {
   if (!opts_.load_hot_experts.empty()) {
     cache_.preload_hot_experts(opts_.load_hot_experts);
   }
+  if (opts_.enable_vision) {
+    weights_.load_vision_lazy(ckpt_);
+  }
 }
 
 size_t Dsv41EngineFB::save_hot_experts(const std::string& path, int max_count) const {
@@ -2913,8 +2916,127 @@ void Dsv41EngineFB::draft_dspark(int32_t last_token, int main_pos, int n_max,
 // ---------------------------------------------------------------------------
 // Layer-Wise FullBox Prefill (M >= 64) with Concurrent GPU + 32-Core XDNA 2 NPU!
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Wave 47: Native Lossless BF16 Vision Tower (32L DeepSeek-ViT + 3x3 Aligner)
+// ---------------------------------------------------------------------------
+void Dsv41EngineFB::encode_image_bf16(const ImageSpanFB& img, std::vector<uint16_t>& out_aligned_bf16) {
+  if (!weights_.vision().loaded) {
+    if (!weights_.load_vision_lazy(ckpt_)) {
+      throw std::runtime_error("Checkpoint does not contain deepseek_v41_vision weights");
+    }
+  }
+  const auto& vw = weights_.vision();
+  constexpr int VD = Config::VISION_HIDDEN_SIZE;      // 1024
+  constexpr int VI = Config::VISION_INTER_SIZE;       // 2816
+  constexpr int PD = Config::VISION_PATCH_DIM;        // 588
+  constexpr int PDP = Config::VISION_PATCH_DIM_PAD;   // 640
+  constexpr int AD = Config::VISION_ALIGN_IN_DIM;     // 9216
+  constexpr int D  = Config::HIDDEN_SIZE;             // 5120
+
+  const int n_h = img.n_vit_h;
+  const int n_w = img.n_vit_w;
+  const int N = n_h * n_w;
+  const int n_llm_h = img.n_llm_h;
+  const int n_llm_w = img.n_llm_w;
+  const int L = n_llm_h * n_llm_w;
+  if (N <= 0 || L <= 0 || static_cast<int>(img.patches_bf16.size()) != N * PD) {
+    throw std::runtime_error("Invalid ImageSpanFB dimensions or patch buffer size");
+  }
+
+  auto t0 = std::chrono::steady_clock::now();
+  std::vector<FbBuf> vtmp;
+  auto valloc = [&](size_t bytes) -> FbBuf {
+    FbBuf b = fb_.alloc_gpu_host(bytes);
+    vtmp.push_back(b);
+    return b;
+  };
+
+  // Allocate temporary GPU working buffers (~120-160 MiB max, freed right after encode!)
+  FbBuf v_in_pad = valloc((size_t)N * PDP * 2);
+  FbBuf v_x      = valloc((size_t)N * VD * 2);
+  FbBuf v_norm   = valloc((size_t)N * VD * 2);
+  FbBuf v_tmp1   = valloc(std::max((size_t)N * (size_t)(2 * VI) * 2, (size_t)L * AD * 2));
+  FbBuf v_tmp2   = valloc(std::max((size_t)N * VI * 2, (size_t)L * D * 2));
+  FbBuf v_out    = valloc((size_t)L * D * 2);
+  FbBuf v_cos    = valloc((size_t)N * 32ULL * 4);
+  FbBuf v_sin    = valloc((size_t)N * 32ULL * 4);
+
+  // 1. Pad [N, 588] -> [N, 640] BF16 for 128x128x64 WMMA + precompute exact FP32 2D-RoPE tables
+  {
+    uint16_t* dst = static_cast<uint16_t*>(v_in_pad.host_ptr);
+    std::memset(dst, 0, (size_t)N * PDP * 2);
+    for (int p = 0; p < N; ++p) {
+      std::memcpy(dst + (size_t)p * PDP, img.patches_bf16.data() + (size_t)p * PD, (size_t)PD * 2);
+    }
+    constexpr int rope_dim = Config::VISION_HEAD_DIM / 2; // 32
+    double inv_freq[16];
+    for (int j = 0; j < 16; ++j) {
+      inv_freq[j] = 1.0 / std::pow(static_cast<double>(Config::VISION_ROPE_THETA),
+                                   static_cast<double>(2 * j) / static_cast<double>(rope_dim));
+    }
+    float* hc = static_cast<float*>(v_cos.host_ptr);
+    float* hs = static_cast<float*>(v_sin.host_ptr);
+    for (int r = 0; r < n_h; ++r) {
+      for (int c = 0; c < n_w; ++c) {
+        const size_t base = (size_t)(r * n_w + c) * 32ULL;
+        for (int j = 0; j < 16; ++j) {
+          double ah = static_cast<double>(r) * inv_freq[j];
+          double aw = static_cast<double>(c) * inv_freq[j];
+          hc[base + j]      = static_cast<float>(std::cos(ah));
+          hs[base + j]      = static_cast<float>(std::sin(ah));
+          hc[base + 16 + j] = static_cast<float>(std::cos(aw));
+          hs[base + 16 + j] = static_cast<float>(std::sin(aw));
+        }
+      }
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+  }
+
+  // 2. PatchEmbed: Linear(588->1024) + bias
+  kern_.bf16_linear(v_x, 0, v_in_pad, 0, vw.patch_w_pad, 0, N, VD, PDP, true);
+  kern_.vit_bias_act_bf16(v_x, nullptr, &vw.patch_b, N, VD, /*mode=0: +bias*/0);
+
+  // 3. 32 ViT Transformer blocks (exact RMSNorm eps=1e-6, 2D RoPE, bidirectional SDPA, SwiGLU)
+  for (int i = 0; i < Config::VISION_NUM_LAYERS; ++i) {
+    const auto& blk = vw.blocks[i];
+    // Attention sub-block
+    kern_.rmsnorm(v_norm, v_x, blk.norm1, N, VD, Config::VISION_RMS_EPS);
+    kern_.bf16_linear(v_tmp1, 0, v_norm, 0, blk.wqkv_w, 0, N, 3 * VD, VD, true);
+    kern_.vit_bias_act_bf16(v_tmp1, nullptr, &blk.wqkv_b, N, 3 * VD, /*mode=0: +bias*/0);
+    kern_.vit_rope_2d_bf16(v_tmp1, v_cos, v_sin, N);
+    kern_.vit_sdpa_bf16(v_tmp2, v_tmp1, N);
+    kern_.bf16_linear(v_norm, 0, v_tmp2, 0, blk.wo_w, 0, N, VD, VD, true);
+    kern_.vit_bias_act_bf16(v_x, &v_norm, &blk.wo_b, N, VD, /*mode=2: x += norm + bias*/2);
+
+    // MLP sub-block
+    kern_.rmsnorm(v_norm, v_x, blk.norm2, N, VD, Config::VISION_RMS_EPS);
+    kern_.bf16_linear(v_tmp1, 0, v_norm, 0, blk.mlp_w1, 0, N, 2 * VI, VD, true);
+    kern_.vit_swiglu_bf16(v_tmp2, v_tmp1, N, VI);
+    kern_.bf16_linear(v_norm, 0, v_tmp2, 0, blk.mlp_w2, 0, N, VD, VI, true);
+    kern_.vit_bias_act_bf16(v_x, &v_norm, nullptr, N, VD, /*mode=3: x += norm*/3);
+  }
+
+  // 4. Final ViT RMSNorm + exact 3x3 channel-major F.unfold + 2-layer GELU Aligner
+  kern_.rmsnorm(v_x, v_x, vw.norm, N, VD, Config::VISION_RMS_EPS);
+  kern_.vit_unfold3x3_bf16(v_tmp1, v_x, n_h, n_w, n_llm_h, n_llm_w);
+  kern_.bf16_linear(v_tmp2, 0, v_tmp1, 0, vw.align_w1_w, 0, L, D, AD, true);
+  kern_.vit_bias_act_bf16(v_tmp2, nullptr, &vw.align_w1_b, L, D, /*mode=1: gelu_exact(x + bias)*/1);
+  kern_.bf16_linear(v_out, 0, v_tmp2, 0, vw.align_w2_w, 0, L, D, D, true);
+  kern_.vit_bias_act_bf16(v_out, nullptr, &vw.align_w2_b, L, D, /*mode=0: +bias*/0);
+
+  fb_.sync_gpu();
+  out_aligned_bf16.resize((size_t)L * D);
+  std::memcpy(out_aligned_bf16.data(), v_out.host_ptr, (size_t)L * D * 2);
+
+  for (auto& b : vtmp) fb_.free_buf(b);
+  double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  std::fprintf(stderr, "[VisionTowerFB] encoded %dx%d patches (%d) -> %dx%d LLM tokens (%d) in %.1f ms (pure libiree.so!)\n",
+               n_h, n_w, N, n_llm_h, n_llm_w, L, ms);
+}
+
 int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_tokens, int init_pos,
-                                         int snap_pos, const std::vector<int32_t>* full_prompt_for_snap) {
+                                         int snap_pos, const std::vector<int32_t>* full_prompt_for_snap,
+                                         const std::vector<ImageSpanFB>* images) {
   constexpr int D = Config::HIDDEN_SIZE;
   constexpr int H = Config::NUM_HEADS;
   constexpr int HD = Config::HEAD_DIM;
@@ -3000,6 +3122,15 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
   iree_hal_command_buffer_t* gcmd[8] = {};
   int gdesc_idx = 0;
   FbBuf p_snap_win = (snap_pos > 0) ? palloc((size_t)Config::NUM_LAYERS * W * HD * 2) : FbBuf{};
+  const bool has_images = (images != nullptr && !images->empty());
+  FbBuf p_img_mask = has_images ? palloc(std::max<size_t>(4096, (size_t)max_chunk)) : FbBuf{};
+  std::vector<std::vector<uint16_t>> encoded_imgs;
+  if (has_images) {
+    encoded_imgs.resize(images->size());
+    for (size_t ii = 0; ii < images->size(); ++ii) {
+      encode_image_bf16((*images)[ii], encoded_imgs[ii]);
+    }
+  }
   uint64_t pfdesc_sig[32] = {};
   int pfdesc_idx = 0;
 
@@ -3151,6 +3282,44 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
 
     std::vector<uint16_t> h_emb((size_t)M * D);
     weights_.read_embed_rows(prompt_tokens.data() + tok_off, M, h_emb.data());
+    bool chunk_has_img = false;
+    if (has_images) {
+      uint8_t* mptr = static_cast<uint8_t*>(p_img_mask.host_ptr);
+      std::memset(mptr, 0, (size_t)M);
+      const auto& vw = weights_.vision();
+      for (size_t ii = 0; ii < images->size(); ++ii) {
+        const auto& im = (*images)[ii];
+        const auto& align_rows = encoded_imgs[ii];
+        const int span_len = im.n_llm_h * (im.n_llm_w + 1) + 2;
+        if (im.start_pos + span_len <= start_pos || im.start_pos >= start_pos + M) continue;
+        chunk_has_img = true;
+        int align_idx = 0;
+        for (int k = 0; k < span_len; ++k) {
+          const int gpos = im.start_pos + k;
+          const uint16_t* src_row = nullptr;
+          if (k == 0) {
+            src_row = vw.image_start.data();
+          } else if (k == span_len - 1) {
+            src_row = vw.image_end.data();
+          } else {
+            const int inner = k - 1;
+            const int col_in_row = inner % (im.n_llm_w + 1);
+            if (col_in_row == im.n_llm_w) {
+              src_row = vw.image_newline.data();
+            } else {
+              src_row = align_rows.data() + (size_t)align_idx * D;
+              align_idx++;
+            }
+          }
+          if (gpos >= start_pos && gpos < start_pos + M) {
+            const int loc = gpos - start_pos;
+            mptr[loc] = 1u;
+            std::memcpy(h_emb.data() + (size_t)loc * D, src_row, (size_t)D * 2);
+          }
+        }
+      }
+      std::atomic_thread_fence(std::memory_order_release);
+    }
     uint16_t* ph = static_cast<uint16_t*>(p_h.host_ptr);
     for (int t = 0; t < M; ++t) {
       for (int c = 0; c < 4; ++c) std::memcpy(ph + ((size_t)t * 4 + c) * D, h_emb.data() + (size_t)t * D, D * 2);
@@ -3245,7 +3414,11 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         kern_.act_quant_fp8_inplace(p_engin, 0, yM, Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM);
         kern_.fp8_wmma_gemm(p_engkv, 0, p_engin, 0, lw.eng_wkv.w, lw.eng_wkv.s,
                             yM, (Config::HC_MULT + 1) * D, Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM, true, false);
-        kern_.engram_gate(h_act, p_engkv, lw.eng_q_w, lw.eng_k_w, yM, D, Config::RMS_EPS);
+        if (chunk_has_img) {
+          kern_.engram_gate_masked(h_act, p_engkv, lw.eng_q_w, lw.eng_k_w, p_img_mask, (size_t)y_start, yM, D, Config::RMS_EPS);
+        } else {
+          kern_.engram_gate(h_act, p_engkv, lw.eng_q_w, lw.eng_k_w, yM, D, Config::RMS_EPS);
+        }
       }
 
       // Wave 37: Tail-window strided hc_mean (at most 2*W+1=257 rows = 7.7 MiB vs 480 MiB!)
@@ -3275,9 +3448,15 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       const int pre_probe_M = (yM >= 1024) ? std::min(yM, 512) : 0;
       if (pre_probe_M > 0) {
         bf16_lin_auto(p_rlog_probe, 0, p_x, 0, lw.gate_w, lw.gate_w_zf12, pre_probe_M, Config::N_ROUTED_EXPERTS, D, false);
-        kern_.router_topk(p_ti, p_tw, FbBuf{}, p_rlog_probe, lw.gate_bias,
-                          pre_probe_M, Config::N_ROUTED_EXPERTS, Config::TOP_K, Config::TOP_K,
-                          Config::ROUTED_SCALING_FACTOR);
+        if (chunk_has_img && lw.gate_bias_vl.valid()) {
+          kern_.router_topk_vl(p_ti, p_tw, FbBuf{}, p_rlog_probe, lw.gate_bias, lw.gate_bias_vl,
+                               p_img_mask, (size_t)y_start, pre_probe_M, Config::N_ROUTED_EXPERTS,
+                               Config::TOP_K, Config::TOP_K, Config::ROUTED_SCALING_FACTOR);
+        } else {
+          kern_.router_topk(p_ti, p_tw, FbBuf{}, p_rlog_probe, lw.gate_bias,
+                            pre_probe_M, Config::N_ROUTED_EXPERTS, Config::TOP_K, Config::TOP_K,
+                            Config::ROUTED_SCALING_FACTOR);
+        }
         pre_probe_sig = fb_.mark_gpu();
       }
 
@@ -3495,8 +3674,14 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
 
       // Run Router FIRST + tiny 0.20 ms next-layer tail probe + mark timeline (ZERO extra GPU wait!)
       bf16_lin_auto(p_rlog, 0, p_x, 0, lw.gate_w, lw.gate_w_zf12, yM, Config::N_ROUTED_EXPERTS, D, false);
-      kern_.router_topk(p_ti, p_tw, FbBuf{}, p_rlog, lw.gate_bias,
-                        yM, Config::N_ROUTED_EXPERTS, Config::TOP_K, Config::TOP_K, Config::ROUTED_SCALING_FACTOR);
+      if (chunk_has_img && lw.gate_bias_vl.valid()) {
+        kern_.router_topk_vl(p_ti, p_tw, FbBuf{}, p_rlog, lw.gate_bias, lw.gate_bias_vl,
+                             p_img_mask, (size_t)y_start, yM, Config::N_ROUTED_EXPERTS,
+                             Config::TOP_K, Config::TOP_K, Config::ROUTED_SCALING_FACTOR);
+      } else {
+        kern_.router_topk(p_ti, p_tw, FbBuf{}, p_rlog, lw.gate_bias,
+                          yM, Config::N_ROUTED_EXPERTS, Config::TOP_K, Config::TOP_K, Config::ROUTED_SCALING_FACTOR);
+      }
       const int next_probe_M = (yM >= 1024 && l + 1 < Config::NUM_LAYERS) ? std::min(yM, 512) : 0;
       if (next_probe_M > 0) {
         const auto& nlw = weights_.layer(l + 1);
@@ -5328,7 +5513,8 @@ void Dsv41EngineFB::restore_prefix_snapshot(const PrefixLeafState& leaf) {
   }
 }
 
-int32_t Dsv41EngineFB::prefill(const std::vector<int32_t>& prompt_tokens) {
+int32_t Dsv41EngineFB::prefill(const std::vector<int32_t>& prompt_tokens,
+                               const std::vector<ImageSpanFB>* images) {
   reset_kv();
   last_prefix_hit_ = 0;
   int n = static_cast<int>(prompt_tokens.size());
@@ -5338,6 +5524,12 @@ int32_t Dsv41EngineFB::prefill(const std::vector<int32_t>& prompt_tokens) {
     prev_tok2_ = prev_tok1_;
     prev_tok1_ = tok;
     sam_.append(tok);
+  }
+
+  // Wave 47: Multimodal prompts bypass token-ID-only prefix cache (all image slots share ID 129264!)
+  // and run directly through prefill_layerwise with exact ViT + Aligner + bias_vl + Engram masking!
+  if (images && !images->empty()) {
+    return prefill_layerwise(prompt_tokens, 0, 0, nullptr, images);
   }
 
   // Block-128 BLAKE3-128 PrefixRingCache + NVMe Tier-2 instant restore!
@@ -5852,7 +6044,8 @@ GenerateStatsFB Dsv41EngineFB::generate(
     int max_new_tokens,
     int32_t eos_id,
     const std::function<void(int32_t)>& on_token,
-    SamplingParams sampling) {
+    SamplingParams sampling,
+    const std::vector<ImageSpanFB>* images) {
   active_sampling_ = sampling;
   if (active_sampling_.temperature > 0.0f) {
     uint64_t sd = active_sampling_.seed;
@@ -5887,7 +6080,7 @@ GenerateStatsFB Dsv41EngineFB::generate(
     for (int d = 0; d < 5; ++d) recorded_preds_[l][d].clear();
 
   auto tp0 = std::chrono::steady_clock::now();
-  int32_t cur_tok = prefill(prompt_tokens);
+  int32_t cur_tok = prefill(prompt_tokens, images);
   st.prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
   st.prefix_hit_tokens = last_prefix_hit_;
 

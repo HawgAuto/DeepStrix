@@ -280,6 +280,13 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
   k_rmsnorm_bail_              = fb.get_kernel(ex_ops, "k_rmsnorm_bail");
   k_engram_gate_bail_          = fb.get_kernel(ex_ops, "k_engram_gate_bail");
   k_bf16_t1_bf16_bail_         = fb.get_kernel(ex_ops, "k_bf16_gemv_t1_bf16_bail");
+  k_vit_bias_act_              = fb.get_kernel(ex_ops, "k_vit_bias_act_bf16");
+  k_vit_rope_2d_               = fb.get_kernel(ex_ops, "k_vit_rope_2d_bf16");
+  k_vit_sdpa_                  = fb.get_kernel(ex_ops, "k_vit_sdpa_bf16");
+  k_vit_swiglu_                = fb.get_kernel(ex_ops, "k_vit_swiglu_bf16");
+  k_vit_unfold3x3_             = fb.get_kernel(ex_ops, "k_vit_unfold3x3_bf16");
+  k_router_topk_vl_            = fb.get_kernel(ex_ops, "k_router_topk_vl");
+  k_engram_gate_masked_        = fb.get_kernel(ex_ops, "k_engram_gate_masked");
 
   // 4. 32-core AIE2P XDNA 2 NPU executables (compiled by loom-compile!)
   if (fb.has_npu()) {
@@ -1974,6 +1981,70 @@ void FullBoxKernels::comp_write_kv_idx_indirect(
   struct { int32_t cr, HD, ID, rd; float eps; } c{cr, HD, ID, rope_dim, eps};
   #pragma pack(pop)
   fb_->dispatch_gpu(k_comp_write_kv_idx_ind_, 2, 1, 1, 256, 1, 1, refs, 9, &c, sizeof(c));
+}
+
+void FullBoxKernels::vit_bias_act_bf16(const FbBuf& dst, const FbBuf* src, const FbBuf* bias,
+                                       int M, int N, int mode) {
+  iree_hal_buffer_ref_t refs[3] = {
+      dst.ref(),
+      (src && src->valid()) ? src->ref() : dummy_buf_.ref(0, 4096),
+      (bias && bias->valid()) ? bias->ref() : dummy_buf_.ref(0, 4096),
+  };
+  int32_t c[3] = {M, N, mode};
+  fb_->dispatch_gpu(k_vit_bias_act_, (N + 255) / 256, M, 1, 256, 1, 1, refs, 3, c, sizeof(c));
+}
+
+void FullBoxKernels::vit_rope_2d_bf16(const FbBuf& qkv, const FbBuf& cos_tab, const FbBuf& sin_tab, int N) {
+  iree_hal_buffer_ref_t refs[3] = { qkv.ref(), cos_tab.ref(), sin_tab.ref() };
+  int32_t c = N;
+  fb_->dispatch_gpu(k_vit_rope_2d_, 16, (N + 7) / 8, 2, 256, 1, 1, refs, 3, &c, sizeof(c));
+}
+
+void FullBoxKernels::vit_sdpa_bf16(const FbBuf& out, const FbBuf& qkv, int N) {
+  iree_hal_buffer_ref_t refs[2] = { out.ref(), qkv.ref() };
+  int32_t c = N;
+  fb_->dispatch_gpu(k_vit_sdpa_, 16, (N + 7) / 8, 1, 256, 1, 1, refs, 2, &c, sizeof(c));
+}
+
+void FullBoxKernels::vit_swiglu_bf16(const FbBuf& out, const FbBuf& w1_out, int N, int INTER) {
+  iree_hal_buffer_ref_t refs[2] = { out.ref(), w1_out.ref() };
+  int32_t c[2] = {N, INTER};
+  fb_->dispatch_gpu(k_vit_swiglu_, (INTER + 255) / 256, N, 1, 256, 1, 1, refs, 2, c, sizeof(c));
+}
+
+void FullBoxKernels::vit_unfold3x3_bf16(const FbBuf& out, const FbBuf& x,
+                                        int n_h, int n_w, int n_llm_h, int n_llm_w) {
+  iree_hal_buffer_ref_t refs[2] = { out.ref(), x.ref() };
+  int32_t c[4] = {n_h, n_w, n_llm_h, n_llm_w};
+  fb_->dispatch_gpu(k_vit_unfold3x3_, n_llm_w, n_llm_h, 1, 256, 1, 1, refs, 2, c, sizeof(c));
+}
+
+void FullBoxKernels::router_topk_vl(const FbBuf& topk_idx, const FbBuf& topk_w, const FbBuf& rank_idx,
+                                    const FbBuf& logits, const FbBuf& bias, const FbBuf& bias_vl,
+                                    const FbBuf& image_mask, size_t mask_off,
+                                    int T, int E, int K, int R, float route_scale) {
+  const int eff_R = rank_idx.valid() ? R : 0;
+  iree_hal_buffer_ref_t refs[7] = {
+      topk_idx.ref(), topk_w.ref(),
+      rank_idx.valid() ? rank_idx.ref() : dummy_buf_.ref(4096, 4096),
+      logits.ref(),
+      bias.valid() ? bias.ref() : dummy_buf_.ref(4096, 4096),
+      bias_vl.valid() ? bias_vl.ref() : (bias.valid() ? bias.ref() : dummy_buf_.ref(4096, 4096)),
+      image_mask.ref(mask_off),
+  };
+  #pragma pack(push, 1)
+  struct { int32_t E, K, R; float rs; } c{E, K, eff_R, route_scale};
+  #pragma pack(pop)
+  fb_->dispatch_gpu(k_router_topk_vl_, T, 1, 1, 32, 1, 1, refs, 7, &c, sizeof(c));
+}
+
+void FullBoxKernels::engram_gate_masked(const FbBuf& x, const FbBuf& kv, const FbBuf& qw, const FbBuf& kw,
+                                        const FbBuf& image_mask, size_t mask_off, int T, int D, float eps) {
+  iree_hal_buffer_ref_t refs[5] = { x.ref(), kv.ref(), qw.ref(), kw.ref(), image_mask.ref(mask_off) };
+  #pragma pack(push, 1)
+  struct { int32_t D; float eps; } c{D, eps};
+  #pragma pack(pop)
+  fb_->dispatch_gpu(k_engram_gate_masked_, 4, T, 1, 256, 1, 1, refs, 5, &c, sizeof(c));
 }
 
 void FullBoxKernels::hc_mean(const FbBuf& out, size_t out_off, const FbBuf& h, size_t h_off, int T, int D) {

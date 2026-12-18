@@ -7,6 +7,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace dsv41;
@@ -44,6 +45,27 @@ static std::vector<int32_t> parse_ids_file(const std::string& path) {
   return parse_ids(ss.str());
 }
 
+static ImageSpanFB load_image_span_bin(int start_pos, int vh, int vw, int lh, int lw,
+                                       const std::string& bin_path, bool unlink_after) {
+  ImageSpanFB sp;
+  sp.start_pos = start_pos;
+  sp.n_vit_h = vh;
+  sp.n_vit_w = vw;
+  sp.n_llm_h = lh;
+  sp.n_llm_w = lw;
+  const size_t n_elems = static_cast<size_t>(vh) * static_cast<size_t>(vw) * Config::VISION_PATCH_DIM;
+  sp.patches_bf16.resize(n_elems);
+  std::ifstream f(bin_path, std::ios::binary);
+  if (!f) throw std::runtime_error("Failed to open image patch bin: " + bin_path);
+  f.read(reinterpret_cast<char*>(sp.patches_bf16.data()), static_cast<std::streamsize>(n_elems * 2));
+  if (!f || static_cast<size_t>(f.gcount()) != n_elems * 2) {
+    throw std::runtime_error("Short read on image patch bin: " + bin_path);
+  }
+  f.close();
+  if (unlink_after) ::unlink(bin_path.c_str());
+  return sp;
+}
+
 static void print_usage(const char* prog) {
   std::fprintf(stderr,
       "DeepStrix (v0.0.1) — 100%% Lossless Full-Precision DeepSeek-V4.1-Flash-1214 (763B) on AMD Strix Halo\n"
@@ -62,7 +84,9 @@ static void print_usage(const char* prog) {
       "  --top-p <float>           Nucleus sampling top_p (DeepSeek default: 1.0)\n"
       "  --top-k <N>               Top-k sampling; 0=disabled (default: 0)\n"
       "  --seed <uint64>           RNG seed for stochastic sampling; 0=random (default: 0)\n"
-      "  --worker                  Run persistent stdin/stdout IPC worker loop (for serve_dsv41.py API)\n\n"
+      "  --worker                  Run persistent stdin/stdout IPC worker loop (for serve_dsv41.py API)\n"
+      "  --enable-vision           Preload ~929 MiB BF16 ViT+Aligner at boot (else lazy-loaded on first image)\n"
+      "  --image-spec <spec>       CLI image patch bin: start:vh:vw:lh:lw:bin_path (repeatable)\n\n"
       "Memory, Cache & Context Sizing:\n"
       "  --cache-gib <GiB>         Total ExpertCache (+6.5 GiB DSpark slab) RAM budget; 0=auto (default: 0)\n"
       "  --headroom-gib <GiB>      Safety RAM clamp headroom; set 0 to disable clamping (default: 10.0)\n"
@@ -114,6 +138,7 @@ int main(int argc, char** argv) {
   int max_new = 64;
   int turns = 1;
   bool worker_mode = false;
+  std::vector<ImageSpanFB> cli_images;
   Dsv41EngineFB::SamplingParams sampling{};
 
   for (int i = 1; i < argc; ++i) {
@@ -140,6 +165,22 @@ int main(int argc, char** argv) {
     else if (a == "--top-k" && i + 1 < argc) sampling.top_k = std::stoi(argv[++i]);
     else if (a == "--seed" && i + 1 < argc) sampling.seed = std::stoull(argv[++i]);
     else if (a == "--worker") worker_mode = true;
+    else if (a == "--enable-vision") opts.enable_vision = true;
+    else if (a == "--image-spec" && i + 1 < argc) {
+      std::string spec = argv[++i];
+      std::vector<std::string> parts;
+      size_t p0 = 0;
+      for (int k = 0; k < 5; ++k) {
+        size_t c = spec.find(':', p0);
+        if (c == std::string::npos) throw std::runtime_error("Bad --image-spec: " + spec);
+        parts.push_back(spec.substr(p0, c - p0));
+        p0 = c + 1;
+      }
+      parts.push_back(spec.substr(p0));
+      cli_images.push_back(load_image_span_bin(
+          std::stoi(parts[0]), std::stoi(parts[1]), std::stoi(parts[2]),
+          std::stoi(parts[3]), std::stoi(parts[4]), parts[5], /*unlink_after=*/false));
+    }
     else if (a == "--prefill-chunk" && i + 1 < argc) opts.prefill_chunk_size = std::stoi(argv[++i]);
     else if (a == "--npu-leads" && i + 1 < argc) opts.npu_look_leads = std::stoi(argv[++i]);
     else if (a == "--npu-router-stride" && i + 1 < argc) opts.npu_router_stride = std::stoi(argv[++i]);
@@ -222,18 +263,32 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         continue;
       }
-      if (line.rfind("REQ ", 0) != 0) {
+      const bool is_req_vl = (line.rfind("REQ_VL ", 0) == 0);
+      if (!is_req_vl && line.rfind("REQ ", 0) != 0) {
         std::printf("ERR unknown_command\n");
         std::fflush(stdout);
         continue;
       }
       try {
-        std::istringstream iss(line.substr(4));
+        std::istringstream iss(line.substr(is_req_vl ? 7 : 4));
         int req_max_new = 256;
         int32_t req_eos = Config::EOS_TOKEN_ID;
         Dsv41EngineFB::SamplingParams sp{};
+        std::vector<ImageSpanFB> req_images;
         std::string ids_csv;
         iss >> req_max_new >> req_eos >> sp.temperature >> sp.top_p >> sp.top_k >> sp.seed;
+        if (is_req_vl) {
+          int n_img = 0;
+          iss >> n_img;
+          for (int ii = 0; ii < n_img; ++ii) {
+            int st_pos = 0, vh = 0, vw = 0, lh = 0, lw = 0;
+            std::string bpath;
+            iss >> st_pos >> vh >> vw >> lh >> lw >> bpath;
+            req_images.push_back(load_image_span_bin(st_pos, vh, vw, lh, lw, bpath, /*unlink_after=*/true));
+          }
+          std::string sep;
+          iss >> sep; // "--"
+        }
         std::getline(iss, ids_csv);
         auto req_ids = parse_ids(ids_csv);
         if (req_ids.empty()) {
@@ -244,7 +299,7 @@ int main(int argc, char** argv) {
         auto st = engine.generate(req_ids, req_max_new, req_eos, [&](int32_t tok) {
           std::printf("TOK %d\n", tok);
           std::fflush(stdout);
-        }, sp);
+        }, sp, req_images.empty() ? nullptr : &req_images);
         std::printf("DONE %d %d %d %.6f %.6f %.4f\n",
                     st.prompt_tokens, st.prefix_hit_tokens, st.generated_tokens,
                     st.prefill_s, st.decode_s, st.avg_tokens_per_pass);
@@ -271,7 +326,7 @@ int main(int argc, char** argv) {
         std::printf("%d ", tok);
         std::fflush(stdout);
       }
-    }, sampling);
+    }, sampling, cli_images.empty() ? nullptr : &cli_images);
     if (print_toks) std::printf("\n");
 
     double gen_tps = (st.decode_s > 0.0) ? ((st.generated_tokens - 1) / st.decode_s) : 0.0;

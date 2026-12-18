@@ -341,6 +341,11 @@ void EngramReader::push_tokens(const int32_t* tokens, int n) {
   if (!ready_) return;
   for (int i = 0; i < n; ++i) {
     int32_t tid = tokens[i];
+    if (tid == Config::IMAGE_TOKEN_ID) {
+      // Exact match to official engram.py NgramHashState.DEAD = -1 (image spans never enter n-grams!)
+      history_.push_back(-1);
+      continue;
+    }
     int32_t cid = (tid >= 0 && tid < static_cast<int32_t>(token_map_.size()))
                       ? token_map_[tid]
                       : pad_id_;
@@ -357,12 +362,15 @@ void EngramReader::read_layer_rows(int li, int n, int hist_len) {
   row_ids_buf_.resize(total);
   const auto& tb = tables_[li];
 
-  // 1. Compute all row indices
+  // 1. Compute all row indices (lookback stops at start-of-seq OR any DEAD = -1 image token!)
   for (int j = 0; j < n; ++j) {
     int p = hist_len - n + j;
     uint64_t rolling = 0;
+    bool blocked = false;
     for (int shift = 0; shift < Config::ENGRAM_MAX_NGRAM; ++shift) {
-      int64_t tok = (p >= shift) ? snap_hist_[p - shift] : pad_id_;
+      int64_t raw = (p >= shift) ? snap_hist_[p - shift] : -1;
+      if (p < shift || raw == -1) blocked = true;
+      int64_t tok = blocked ? pad_id_ : raw;
       uint64_t prod = static_cast<uint64_t>(tok) * mult_[li][shift];
       rolling = (shift == 0) ? prod : (rolling ^ prod);
       if (shift == 0) continue;

@@ -179,6 +179,7 @@ void ModelWeightsFB::free_all() {
   embed_off_ = 0;
   for (auto& l : layers_) l = LayerWeightsFB{};
   dspark_ = DSparkWeightsFB{};
+  vision_ = VisionWeightsFB{};
   head_weight_ = FbBuf{};
   head_weight_zf12_ = Bf16Zf12FB{};
   huff8_raw_bytes_ = 0;
@@ -842,8 +843,9 @@ void ModelWeightsFB::load_layer(const CheckpointIndex& ckpt, LayerWeightsFB& lw,
     lw.eng_k_w = alloc_and_load(ckpt, p + "engram.k_weight");
   }
 
-  lw.gate_w    = alloc_and_load(ckpt, p + "ffn.gate.weight");
-  lw.gate_bias = alloc_and_load(ckpt, p + "ffn.gate.bias");
+  lw.gate_w       = alloc_and_load(ckpt, p + "ffn.gate.weight");
+  lw.gate_bias    = alloc_and_load(ckpt, p + "ffn.gate.bias");
+  lw.gate_bias_vl = alloc_and_load(ckpt, p + "ffn.gate.bias_vl", /*optional=*/true);
   lw.sh_w1 = load_fp8(ckpt, p + "ffn.shared_experts.w1", Config::MOE_INTER_SIZE, Config::HIDDEN_SIZE, false, 32, 1, 7, true);
   lw.sh_w2 = load_fp8(ckpt, p + "ffn.shared_experts.w2", Config::HIDDEN_SIZE, Config::MOE_INTER_SIZE, false, 16, 4, 0, true);
   lw.sh_w3 = load_fp8(ckpt, p + "ffn.shared_experts.w3", Config::MOE_INTER_SIZE, Config::HIDDEN_SIZE, false, 32, 1, 7, true);
@@ -1053,6 +1055,69 @@ void ModelWeightsFB::read_embed_rows(const int32_t* tokens, int n, uint16_t* dst
       std::memcpy(embed_cache_data_.data() + slot * kRowElems, dst16, kRowBytes);
     }
   }
+}
+
+bool ModelWeightsFB::load_vision_lazy(const CheckpointIndex& ckpt) {
+  if (vision_.loaded) return true;
+  if (!fb_ || !ckpt.find("vision.patch_embed.proj.weight")) return false;
+  auto t0 = std::chrono::steady_clock::now();
+  const size_t before_bytes = resident_bytes_;
+
+  // 1. PatchEmbed weight [1024, 588] BF16 -> zero-padded [1024, 640] BF16 for 128x128x64 BF16 WMMA!
+  {
+    const TensorLoc* tl = ckpt.find("vision.patch_embed.proj.weight");
+    std::vector<uint16_t> raw(static_cast<size_t>(Config::VISION_HIDDEN_SIZE) * Config::VISION_PATCH_DIM);
+    ckpt.read_tensor(*tl, raw.data(), raw.size() * 2);
+    const size_t pad_bytes = static_cast<size_t>(Config::VISION_HIDDEN_SIZE) * Config::VISION_PATCH_DIM_PAD * 2;
+    vision_.patch_w_pad = fb_->alloc_gpu_host(pad_bytes);
+    owned_bufs_.push_back(vision_.patch_w_pad);
+    resident_bytes_ += pad_bytes;
+    uint16_t* dst = static_cast<uint16_t*>(vision_.patch_w_pad.host_ptr);
+    std::memset(dst, 0, pad_bytes);
+    for (int r = 0; r < Config::VISION_HIDDEN_SIZE; ++r) {
+      std::memcpy(dst + static_cast<size_t>(r) * Config::VISION_PATCH_DIM_PAD,
+                  raw.data() + static_cast<size_t>(r) * Config::VISION_PATCH_DIM,
+                  static_cast<size_t>(Config::VISION_PATCH_DIM) * 2);
+    }
+  }
+  vision_.patch_b = alloc_and_load(ckpt, "vision.patch_embed.proj.bias");
+
+  // 2. 32 ViT blocks (100% lossless BF16)
+  for (int i = 0; i < Config::VISION_NUM_LAYERS; ++i) {
+    const std::string p = "vision.blocks." + std::to_string(i) + ".";
+    auto& b = vision_.blocks[i];
+    b.norm1  = alloc_and_load(ckpt, p + "norm1.weight");
+    b.wqkv_w = alloc_and_load(ckpt, p + "attn.wqkv.weight");
+    b.wqkv_b = alloc_and_load(ckpt, p + "attn.wqkv.bias");
+    b.wo_w   = alloc_and_load(ckpt, p + "attn.wo.weight");
+    b.wo_b   = alloc_and_load(ckpt, p + "attn.wo.bias");
+    b.norm2  = alloc_and_load(ckpt, p + "norm2.weight");
+    b.mlp_w1 = alloc_and_load(ckpt, p + "mlp.w1.weight");
+    b.mlp_w2 = alloc_and_load(ckpt, p + "mlp.w2.weight");
+  }
+  vision_.norm       = alloc_and_load(ckpt, "vision.norm.weight");
+  vision_.align_w1_w = alloc_and_load(ckpt, "aligner.w1.weight");
+  vision_.align_w1_b = alloc_and_load(ckpt, "aligner.w1.bias");
+  vision_.align_w2_w = alloc_and_load(ckpt, "aligner.w2.weight");
+  vision_.align_w2_b = alloc_and_load(ckpt, "aligner.w2.bias");
+
+  // 3. Learned image span delimiter embeddings [5120] BF16 on host
+  auto read_vec = [&](const std::string& name) -> std::vector<uint16_t> {
+    const TensorLoc* tl = ckpt.find(name);
+    if (!tl) throw std::runtime_error("Missing vision tensor: " + name);
+    std::vector<uint16_t> v(Config::HIDDEN_SIZE);
+    ckpt.read_tensor(*tl, v.data(), v.size() * 2);
+    return v;
+  };
+  vision_.image_start   = read_vec("image_start");
+  vision_.image_newline = read_vec("image_newline");
+  vision_.image_end     = read_vec("image_end");
+
+  vision_.loaded = true;
+  double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  std::fprintf(stderr, "[VisionTowerFB] lazy-loaded 32L DeepSeek-ViT + 3x3 Aligner (%.1f MiB lossless BF16) in %.1f ms\n",
+               (resident_bytes_ - before_bytes) / (1024.0 * 1024.0), ms);
+  return true;
 }
 
 }  // namespace dsv41
