@@ -2,11 +2,16 @@
 #include "dsv41_config.hpp"
 
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -65,9 +70,10 @@ struct PrefixLeafState {
   int32_t next_tok = 0;
   bool has_mtp = false;
 
-  // 2Q LRU promotion metadata
+  // 2Q LRU promotion + Anthropic cache_control ephemeral TTL pin metadata
   uint32_t hits = 0;
   bool promoted = false;
+  int64_t pinned_until_ms = 0;
   size_t leaf_bytes = 0;
 };
 
@@ -89,9 +95,13 @@ class PrefixRingCacheFB {
   static constexpr uint32_t kDiskVersion = 2; // v2: bit-exact NVFP4 (288 B/slot) compressed KV!
 
   explicit PrefixRingCacheFB(size_t max_ram_bytes = 1024ULL << 20);
+  ~PrefixRingCacheFB();
 
   void configure_ram_budget(size_t max_ram_bytes) { max_ram_bytes_ = max_ram_bytes; }
   bool configure_disk_tier(const std::string& dir, size_t max_disk_bytes = 16ULL << 30);
+
+  // Wave 55B: Generic BLAKE3-128 content digest (reused by VisionEmbedCacheFB & multimodal prefix keys!)
+  static Blake3Hash128 blake3_128(const void* data, size_t len, uint64_t domain_lo = 0, uint64_t domain_hi = 0);
 
   // Compute chained BLAKE3-128 block digests for tokens[0 .. floor(N/128)*128)
   static std::vector<Blake3Hash128> hash_blocks(const std::vector<int32_t>& tokens);
@@ -101,12 +111,16 @@ class PrefixRingCacheFB {
   int lookup_longest(const std::vector<int32_t>& prompt_tokens, int max_prefix_len,
                      std::shared_ptr<PrefixLeafState>& out_leaf);
 
-  // Deduplicate blocks against existing DAG & insert leaf into RAM (+ optional NVMe Tier-2).
+  // Deduplicate blocks against existing DAG & insert leaf into RAM (+ optional async NVMe Tier-2).
   void save_leaf(const std::vector<int32_t>& prompt_tokens, int prefix_len,
                  std::shared_ptr<PrefixLeafState> leaf);
 
+  // Wave 55A: Promote & TTL-pin the most recently saved/hit leaf (Anthropic cache_control: ephemeral, default 5 min!)
+  bool pin_last_leaf(int ttl_seconds = 300);
+
   PrefixCacheStatsFB stats() const { return stats_; }
   void clear();
+  void stop_background_io();
 
  private:
   static Blake3Hash128 hash_one_block(const Blake3Hash128& prev, int32_t block_idx,
@@ -121,11 +135,29 @@ class PrefixRingCacheFB {
                                                   const std::vector<int32_t>& tokens,
                                                   int prefix_len);
 
+  struct DiskEntry {
+    size_t bytes = 0;
+    int64_t mtime_ns = 0;
+  };
+  void scan_disk_dir_locked();
+  void evict_disk_if_needed_locked();
+  void disk_worker_loop();
+  void enqueue_disk_save(std::shared_ptr<PrefixLeafState> leaf);
+
   size_t max_ram_bytes_ = 1024ULL << 20;
   size_t used_ram_bytes_ = 0;
 
   std::string disk_dir_;
   size_t max_disk_bytes_ = 0;
+  size_t used_disk_bytes_ = 0;
+  std::mutex disk_mu_;
+  std::condition_variable disk_cv_;
+  std::unordered_map<Blake3Hash128, DiskEntry, Blake3Hash128Hasher> disk_index_;
+  std::deque<std::shared_ptr<PrefixLeafState>> disk_save_q_;
+  std::thread disk_thread_;
+  bool disk_stop_ = false;
+  Blake3Hash128 last_touched_hash_{};
+  bool has_last_touched_ = false;
 
   // Deduplicated immutable block table (weak_ptr so unused blocks auto-reclaim!)
   std::unordered_map<Blake3Hash128, std::weak_ptr<PrefixBlock128>, Blake3Hash128Hasher> block_pool_;

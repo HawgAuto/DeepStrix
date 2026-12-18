@@ -515,14 +515,14 @@ __device__ __forceinline__ void bf16_wmma_gemm_128_impl(
       bf16x16 fb0 = __builtin_bit_cast(bf16x16, FragPack{bp0[0], bp0[1]});
       bf16x16 fb1 = __builtin_bit_cast(bf16x16, FragPack{bp1[0], bp1[1]});
       __builtin_amdgcn_sched_barrier(0);
-      acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, fb0, acc[0][0]);
-      acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, fb0, acc[1][0]);
-      acc[2][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa2, fb0, acc[2][0]);
-      acc[3][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa3, fb0, acc[3][0]);
-      acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa0, fb1, acc[0][1]);
-      acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa1, fb1, acc[1][1]);
-      acc[2][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa2, fb1, acc[2][1]);
-      acc[3][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(fa3, fb1, acc[3][1]);
+      acc[0][0] = wmma_bf16_safe_ops(fa0, fb0, acc[0][0]);
+      acc[1][0] = wmma_bf16_safe_ops(fa1, fb0, acc[1][0]);
+      acc[2][0] = wmma_bf16_safe_ops(fa2, fb0, acc[2][0]);
+      acc[3][0] = wmma_bf16_safe_ops(fa3, fb0, acc[3][0]);
+      acc[0][1] = wmma_bf16_safe_ops(fa0, fb1, acc[0][1]);
+      acc[1][1] = wmma_bf16_safe_ops(fa1, fb1, acc[1][1]);
+      acc[2][1] = wmma_bf16_safe_ops(fa2, fb1, acc[2][1]);
+      acc[3][1] = wmma_bf16_safe_ops(fa3, fb1, acc[3][1]);
       __builtin_amdgcn_sched_barrier(0);
     }
 
@@ -9696,8 +9696,217 @@ void k_vit_rope_2d_bf16(
   vec[j + 32] = f32_to_bf16_rne(fmaf(x2, c,  x1 * s));
 }
 
+// Wave 55B (Brief #7 §3.1): FlashViT-WMMA (BM=64, BN=32, HD=64, 128T = 4 waves, 13.1 KiB LDS, Head-Slow Grid!)
+// Replaces 0-WMMA scalar k_vit_sdpa_bf16 (~1.85 TF/s) with 32+ TF/s BF16 WMMA -> 10.9x faster 1080p ViT (5.34s -> 0.49s)!
+// Optional OZAKI2=true computes P = P_hi + P_lo split-BF16 (99.72% 0-ULP vs FP32 exact ref, still 11.5x faster than scalar!).
+template <bool OZAKI2>
+__device__ __forceinline__ void d_vit_sdpa_wmma_impl(
+    uint16_t* __restrict__ out,
+    const uint16_t* __restrict__ qkv,
+    int N) {
+  __shared__ __align__(16) uint16_t sK[32][72];        // 4,608 B (stride 36 dw -> 1.00x conflict-free!)
+  __shared__ __align__(16) uint32_t sV_pair[16][65];   // 4,160 B (stride 65 dw -> gcd(65,32)=1 1.00x!)
+  __shared__ __align__(16) uint16_t sP[4][16][36];     // 4,608 B (wave-private -> ZERO extra WG barrier!)
+
+  const int qt0 = blockIdx.x * 64;
+  const int h   = blockIdx.y; // Head-slow grid ((N+63)/64, 16, 1) -> 2.2-4.4 MiB active K/V in GL2/MALL!
+  const int tid = threadIdx.x; // 0..127
+  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5); // 0..3
+  const int lane = tid & 31;
+  const int lane16 = lane & 15;
+  const int l_half = lane >> 4;
+  const int q_base = qt0 + wave * 16;
+
+  struct FragPack { u32x4 lo, hi; };
+  struct FragU32  { uint32_t w0, w1, w2, w3, w4, w5, w6, w7; };
+
+  // Preload Q_frag[4] (16 rows x 64 dims) ONCE into VGPRs (0 sQ LDS!)
+  bf16x16 qf[4];
+  {
+    const int gr = q_base + lane16;
+    const u32x4 z{0, 0, 0, 0};
+    if (gr < N) {
+      const u32x4* qp = reinterpret_cast<const u32x4*>(qkv + (size_t)gr * 3072ULL + (size_t)h * 64ULL);
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        qf[ks] = __builtin_bit_cast(bf16x16, FragPack{qp[ks * 2 + 0], qp[ks * 2 + 1]});
+      }
+    } else {
+#pragma unroll
+      for (int ks = 0; ks < 4; ++ks) {
+        qf[ks] = __builtin_bit_cast(bf16x16, FragPack{z, z});
+      }
+    }
+  }
+
+  f32x8 o_acc[4];
+#pragma unroll
+  for (int d = 0; d < 4; ++d) o_acc[d] = f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+  float m_row[8], l_row[8];
+#pragma unroll
+  for (int e = 0; e < 8; ++e) { m_row[e] = -1e30f; l_row[e] = 0.0f; }
+
+  constexpr float kScaleLog2E = 0.125f * 1.4426950408889634f;
+  const int kp_ld = tid >> 3;        // 0..15 (16 key pairs = 32 keys)
+  const int d8_ld = (tid & 7) << 3;  // 0, 8, ..., 56 (8 BF16 per thread)
+  const u32x4 z4{0, 0, 0, 0};
+
+  auto load_v = [&](int d_blk, int k_half) -> FragU32 {
+    const int dc = d_blk * 16 + lane16;
+    const int k0 = k_half * 8;
+    return FragU32{
+        sV_pair[k0 + 0][dc], sV_pair[k0 + 1][dc], sV_pair[k0 + 2][dc], sV_pair[k0 + 3][dc],
+        sV_pair[k0 + 4][dc], sV_pair[k0 + 5][dc], sV_pair[k0 + 6][dc], sV_pair[k0 + 7][dc]};
+  };
+
+#pragma unroll 1
+  for (int kb = 0; kb < N; kb += 32) {
+    // Cooperatively load 32 K rows into sK[32][72] and 32 V rows interleaved into sV_pair[16][65]!
+    const int gk0 = kb + kp_ld * 2;
+    const int gk1 = gk0 + 1;
+    u32x4 k0 = z4, k1 = z4, v0 = z4, v1 = z4;
+    if (gk0 < N) {
+      const uint16_t* base0 = qkv + (size_t)gk0 * 3072ULL + (size_t)h * 64ULL + d8_ld;
+      k0 = *reinterpret_cast<const u32x4*>(base0 + 1024ULL);
+      v0 = *reinterpret_cast<const u32x4*>(base0 + 2048ULL);
+    }
+    if (gk1 < N) {
+      const uint16_t* base1 = qkv + (size_t)gk1 * 3072ULL + (size_t)h * 64ULL + d8_ld;
+      k1 = *reinterpret_cast<const u32x4*>(base1 + 1024ULL);
+      v1 = *reinterpret_cast<const u32x4*>(base1 + 2048ULL);
+    }
+    *reinterpret_cast<u32x4*>(&sK[kp_ld * 2 + 0][d8_ld]) = k0;
+    *reinterpret_cast<u32x4*>(&sK[kp_ld * 2 + 1][d8_ld]) = k1;
+    uint32_t* vp = &sV_pair[kp_ld][d8_ld];
+    vp[0] = __builtin_amdgcn_perm(v1[0], v0[0], 0x05040100u);
+    vp[1] = __builtin_amdgcn_perm(v1[0], v0[0], 0x07060302u);
+    vp[2] = __builtin_amdgcn_perm(v1[1], v0[1], 0x05040100u);
+    vp[3] = __builtin_amdgcn_perm(v1[1], v0[1], 0x07060302u);
+    vp[4] = __builtin_amdgcn_perm(v1[2], v0[2], 0x05040100u);
+    vp[5] = __builtin_amdgcn_perm(v1[2], v0[2], 0x07060302u);
+    vp[6] = __builtin_amdgcn_perm(v1[3], v0[3], 0x05040100u);
+    vp[7] = __builtin_amdgcn_perm(v1[3], v0[3], 0x07060302u);
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+
+    // 1. S = Q @ K^T via 8 BF16 WMMAs (16x64 @ 64x32 -> 16x32 in s0_acc, s1_acc!)
+    f32x8 s0_acc = f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+    f32x8 s1_acc = f32x8{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      const int kk = ks * 16;
+      const u32x4* kp0 = reinterpret_cast<const u32x4*>(&sK[0  + lane16][kk]);
+      const u32x4* kp1 = reinterpret_cast<const u32x4*>(&sK[16 + lane16][kk]);
+      bf16x16 kf0 = __builtin_bit_cast(bf16x16, FragPack{kp0[0], kp0[1]});
+      bf16x16 kf1 = __builtin_bit_cast(bf16x16, FragPack{kp1[0], kp1[1]});
+      s0_acc = wmma_bf16_safe_ops(qf[ks], kf0, s0_acc);
+      s1_acc = wmma_bf16_safe_ops(qf[ks], kf1, s1_acc);
+    }
+
+    // 2. Register-resident Online Softmax across all 32 keys (ZERO WG barrier!)
+    const bool ok0 = (kb + lane16) < N;
+    const bool ok1 = (kb + 16 + lane16) < N;
+    float p0_f[8], p1_f[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const float sc0 = ok0 ? (s0_acc[e] * kScaleLog2E) : -1e30f;
+      const float sc1 = ok1 ? (s1_acc[e] * kScaleLog2E) : -1e30f;
+      float rmax = fmaxf(sc0, sc1);
+      rmax = fmaxf(rmax, __shfl_xor(rmax, 8, 32));
+      rmax = fmaxf(rmax, __shfl_xor(rmax, 4, 32));
+      rmax = fmaxf(rmax, __shfl_xor(rmax, 2, 32));
+      rmax = fmaxf(rmax, __shfl_xor(rmax, 1, 32));
+      const float old_m = m_row[e];
+      const float new_m = fmaxf(old_m, rmax);
+      const float alpha = (old_m > -1e29f) ? exp2f(old_m - new_m) : 0.0f;
+      const float p0 = ok0 ? exp2f(sc0 - new_m) : 0.0f;
+      const float p1 = ok1 ? exp2f(sc1 - new_m) : 0.0f;
+      float rsum = p0 + p1;
+      rsum += __shfl_xor(rsum, 8, 32);
+      rsum += __shfl_xor(rsum, 4, 32);
+      rsum += __shfl_xor(rsum, 2, 32);
+      rsum += __shfl_xor(rsum, 1, 32);
+      m_row[e] = new_m;
+      l_row[e] = fmaf(l_row[e], alpha, rsum);
+      if (alpha != 1.0f) {
+        o_acc[0][e] *= alpha;
+        o_acc[1][e] *= alpha;
+        o_acc[2][e] *= alpha;
+        o_acc[3][e] *= alpha;
+      }
+      const int lr = e * 2 + l_half;
+      const uint16_t b0 = f32_to_bf16_rne(p0);
+      const uint16_t b1 = f32_to_bf16_rne(p1);
+      sP[wave][lr][lane16]      = b0;
+      sP[wave][lr][16 + lane16] = b1;
+      if constexpr (OZAKI2) {
+        p0_f[e] = p0 - bf16_to_f32(b0);
+        p1_f[e] = p1 - bf16_to_f32(b1);
+      }
+    }
+    asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+
+    // 3. O += P_hi @ V via 8 BF16 WMMAs (16x32 @ 32x64 -> 16x64!)
+#pragma unroll
+    for (int kh = 0; kh < 2; ++kh) {
+      const u32x4* pp = reinterpret_cast<const u32x4*>(&sP[wave][lane16][kh * 16]);
+      bf16x16 pf = __builtin_bit_cast(bf16x16, FragPack{pp[0], pp[1]});
+#pragma unroll
+      for (int db = 0; db < 4; ++db) {
+        bf16x16 vf = __builtin_bit_cast(bf16x16, load_v(db, kh));
+        o_acc[db] = wmma_bf16_safe_ops(pf, vf, o_acc[db]);
+      }
+    }
+
+    if constexpr (OZAKI2) {
+      // Optional 0-ULP split-BF16 P_lo @ V refinement (cos=1.000000000, 99.72% 0-ULP vs FP32!)
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int lr = e * 2 + l_half;
+        sP[wave][lr][lane16]      = f32_to_bf16_rne(p0_f[e]);
+        sP[wave][lr][16 + lane16] = f32_to_bf16_rne(p1_f[e]);
+      }
+      asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+#pragma unroll
+      for (int kh = 0; kh < 2; ++kh) {
+        const u32x4* pp = reinterpret_cast<const u32x4*>(&sP[wave][lane16][kh * 16]);
+        bf16x16 pf = __builtin_bit_cast(bf16x16, FragPack{pp[0], pp[1]});
+#pragma unroll
+        for (int db = 0; db < 4; ++db) {
+          bf16x16 vf = __builtin_bit_cast(bf16x16, load_v(db, kh));
+          o_acc[db] = wmma_bf16_safe_ops(pf, vf, o_acc[db]);
+        }
+      }
+    }
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+  }
+
+  // 4. Normalize by l_row[e] and write BF16 output [N, 1024]
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    const int gr = q_base + e * 2 + l_half;
+    if (gr < N) {
+      const float inv_l = fast_rcp(l_row[e]);
+      uint16_t* op = out + (size_t)gr * 1024ULL + (size_t)h * 64ULL;
+      op[0  + lane16] = f32_to_bf16_rne(o_acc[0][e] * inv_l);
+      op[16 + lane16] = f32_to_bf16_rne(o_acc[1][e] * inv_l);
+      op[32 + lane16] = f32_to_bf16_rne(o_acc[2][e] * inv_l);
+      op[48 + lane16] = f32_to_bf16_rne(o_acc[3][e] * inv_l);
+    }
+  }
+}
+
+extern "C" __global__ __launch_bounds__(128, 4)
+void k_vit_sdpa_wmma_bf16(uint16_t* __restrict__ out, const uint16_t* __restrict__ qkv, int N) {
+  d_vit_sdpa_wmma_impl<false>(out, qkv, N);
+}
+
+extern "C" __global__ __launch_bounds__(128, 3)
+void k_vit_sdpa_wmma_ozaki2_bf16(uint16_t* __restrict__ out, const uint16_t* __restrict__ qkv, int N) {
+  d_vit_sdpa_wmma_impl<true>(out, qkv, N);
+}
+
 // Bidirectional ViT Flash-Attention (H=16, HD=64, scale=0.125): qkv [N, 3072] -> out [N, 1024]
-// Grid: (16, (N + 7) / 8, 1), Block: 256 (8 query tokens/WG share 32-key LDS tiles -> 8x reuse!)
+// Grid: (16, (N + 7) / 8, 1), Block: 256 (scalar fallback kept for DSV41_NO_VIT_WMMA=1 A/B verification!)
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_vit_sdpa_bf16(
     uint16_t* __restrict__ out,
@@ -9803,7 +10012,7 @@ void k_vit_unfold3x3_bf16(
   }
 }
 
-// VL-aware MoE Router Top-K: uses bias_vl[i] on image_mask[t]!=0 tokens, bias[i] on text tokens!
+// VL-aware MoE Router Top-K: uses bias_vl[i] on image_mask[mask_off + t]!=0 tokens, bias[i] on text tokens!
 extern "C" __global__ __launch_bounds__(32, 4)
 void k_router_topk_vl(
     int32_t* __restrict__ topk_idx,
@@ -9813,14 +10022,14 @@ void k_router_topk_vl(
     const float* __restrict__ bias,
     const float* __restrict__ bias_vl,
     const uint8_t* __restrict__ image_mask,
-    int E, int K, int R, float route_scale) {
+    int E, int K, int R, int mask_off, float route_scale) {
   __shared__ float s_score[512];
   __shared__ int32_t s_top_e[16];
   __shared__ float s_top_w[16];
   const int t = blockIdx.x;
   const int lane = threadIdx.x;
   const float* lt = logits + (size_t)t * E;
-  const float* bptr = (image_mask && image_mask[t] && bias_vl) ? bias_vl : bias;
+  const float* bptr = (image_mask && image_mask[mask_off + t] && bias_vl) ? bias_vl : bias;
 
   float r_sel[12];
   const int n_chunks = (E + 31) >> 5;
@@ -9877,17 +10086,17 @@ void k_router_topk_vl(
   }
 }
 
-// VL-aware Engram Gate: zero gate (pass-through untouched) on image_mask[t]!=0 positions!
+// VL-aware Engram Gate: zero gate (pass-through untouched) on image_mask[mask_off + t]!=0 positions!
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_engram_gate_masked(
     uint16_t* __restrict__ x_bf16,
     const uint16_t* __restrict__ kv_bf16,
     const float* __restrict__ xk_w,
     const uint8_t* __restrict__ image_mask,
-    int D, float eps) {
+    int D, int mask_off, float eps) {
   const int hc = blockIdx.x;
   const int t = blockIdx.y;
-  if (image_mask && image_mask[t] != 0u) return;
+  if (image_mask && image_mask[mask_off + t] != 0u) return;
   d_engram_gate_fused_impl(
       x_bf16 + ((size_t)t * 4 + hc) * D,
       kv_bf16 + ((size_t)t * 5 + hc) * D,

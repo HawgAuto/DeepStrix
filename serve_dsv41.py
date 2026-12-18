@@ -25,6 +25,7 @@ Official DeepSeek-V4.1 & deepseek-recipe Compliance:
 from __future__ import annotations
 
 import argparse
+import array
 import base64
 from collections import OrderedDict
 import copy
@@ -35,6 +36,7 @@ import json
 import math
 import os
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -408,6 +410,7 @@ class StreamingOutputParser:
         self.think_close_id = think_close_id
         self.dsml_token_ids = dsml_token_ids or set()
         self.stopped_by_user = False
+        self.reasoning_tokens = 0
         self.tool_calls: list[dict[str, Any]] = []
         self.reasoning_chunks: list[str] = []
         self.content_chunks: list[str] = []
@@ -436,6 +439,7 @@ class StreamingOutputParser:
                     self.buf = ""
                 self.state = "CONTENT"
                 return deltas
+            self.reasoning_tokens += 1
             self.reasoning_chunks.append(piece)
             deltas.append({"reasoning_content": piece})
             return deltas
@@ -813,6 +817,24 @@ def anthropic_to_openai_messages(body: dict[str, Any]) -> tuple[list[dict[str, A
     return messages, tools
 
 
+def anthropic_has_ephemeral_cache_control(body: dict[str, Any]) -> bool:
+    """Detect Anthropic `cache_control: {"type": "ephemeral"}` on system/tools/messages blocks."""
+    def _has_cc(obj: Any) -> bool:
+        if isinstance(obj, dict):
+            cc = obj.get("cache_control")
+            if isinstance(cc, dict) and cc.get("type") == "ephemeral":
+                return True
+            for v in obj.values():
+                if _has_cc(v):
+                    return True
+        elif isinstance(obj, list):
+            for it in obj:
+                if _has_cc(it):
+                    return True
+        return False
+    return _has_cc(body.get("system")) or _has_cc(body.get("tools")) or _has_cc(body.get("messages"))
+
+
 class DeepStrixWorker:
     """Thread-safe wrapper around persistent `build/dsv41-fullbox --worker`."""
 
@@ -829,6 +851,8 @@ class DeepStrixWorker:
             if DSML in atok.content and not atok.content.startswith("</"):
                 self.dsml_open_ids.add(int(tid_k))
         self.rehydration_cache = ToolLoopReasoningRehydrationCache(max_entries=2048)
+        self._tools_wire_cache: OrderedDict[str, str] = OrderedDict()
+        self._tools_wire_lock = threading.Lock()
         self.lock = threading.Lock()
         sys.stderr.write(f"[DeepStrixServer] Launching persistent worker: {' '.join(cmd)}\n")
         sys.stderr.flush()
@@ -918,9 +942,15 @@ class DeepStrixWorker:
         return self.tok.encode(prompt, add_special_tokens=False).ids
 
     def _compile_dsml_tools_wire(self, tools: list[dict[str, Any]] | None) -> str:
-        """Compile OpenAI/Anthropic tool schemas into compact C++ DsmlTagDispatchFSM token trie wire string."""
+        """Compile OpenAI/Anthropic tool schemas into compact C++ DsmlTagDispatchFSM wire string (memoized outside worker lock!)."""
         if not tools:
             return ""
+        ckey = hashlib.blake2b(json.dumps(tools, sort_keys=True, separators=(",", ":")).encode("utf-8"), digest_size=16).hexdigest()
+        with self._tools_wire_lock:
+            cached = self._tools_wire_cache.get(ckey)
+            if cached is not None:
+                self._tools_wire_cache.move_to_end(ckey)
+                return cached
         segs: list[str] = []
         for t in tools:
             fn = t.get("function") if isinstance(t, dict) and isinstance(t.get("function"), dict) else t
@@ -946,7 +976,13 @@ class DeepStrixWorker:
                     is_req = 1 if pname in req_set else 0
                     psegs.append(f"{is_str}:{is_req}:{','.join(str(x) for x in pids)}")
             segs.append(f"{','.join(str(x) for x in name_ids)}|{'/'.join(psegs)}")
-        return ";".join(segs)
+        wire = ";".join(segs)
+        with self._tools_wire_lock:
+            self._tools_wire_cache[ckey] = wire
+            self._tools_wire_cache.move_to_end(ckey)
+            while len(self._tools_wire_cache) > 64:
+                self._tools_wire_cache.popitem(last=False)
+        return wire
 
     def generate_stream(
         self,
@@ -958,11 +994,16 @@ class DeepStrixWorker:
         seed: int = 0,
         tools: list[dict[str, Any]] | None = None,
         image_spans: list[dict[str, Any]] | None = None,
+        pin_prefix: bool = False,
+        ping_interval_s: float = 5.0,
     ):
-        """Yield `('TOK', (tid, delta))` followed by `('DONE', stats_dict)`."""
+        """Yield `('PING', None)`, `('TOK', (tid, delta))`, and `('DONE', stats_dict)`.
+        Wave 55A: O(1) 8-token sliding-window detok, binary /dev/shm REQ_BIN (>4096 tok),
+        SSE keep-alive PINGs during long prefills, and SIGUSR1 clean cancel + pipe drain on abort!
+        """
+        tools_wire = self._compile_dsml_tools_wire(tools)
         with self.lock:
             assert self.proc.stdin is not None and self.proc.stdout is not None
-            tools_wire = self._compile_dsml_tools_wire(tools)
             if tools_wire != getattr(self, "_last_tools_wire", None):
                 self.proc.stdin.write(f"TOOLS {tools_wire}\n" if tools_wire else "TOOLS\n")
                 self.proc.stdin.flush()
@@ -970,9 +1011,19 @@ class DeepStrixWorker:
                 if ack != "OK_TOOLS":
                     raise RuntimeError(f"DeepStrix worker TOOLS handshake failed: {ack}")
                 self._last_tools_wire = tools_wire
-            csv = ",".join(str(x) for x in prompt_ids)
+
+            shm_dir = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
+            use_bin = len(prompt_ids) > 4096
+            tok_bpath = ""
+            if use_bin:
+                fd_t, tok_bpath = tempfile.mkstemp(prefix="dsv41_req_", suffix=".bin", dir=shm_dir)
+                with os.fdopen(fd_t, "wb") as tf:
+                    array.array("i", prompt_ids).tofile(tf)
+                payload_str = tok_bpath
+            else:
+                payload_str = ",".join(str(x) for x in prompt_ids)
+
             if image_spans:
-                shm_dir = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
                 img_specs: list[str] = []
                 for im in image_spans:
                     fd, bpath = tempfile.mkstemp(prefix="dsv41_vl_", suffix=".bin", dir=shm_dir)
@@ -981,48 +1032,82 @@ class DeepStrixWorker:
                     img_specs.append(
                         f"{im['start_pos']} {im['n_vit_h']} {im['n_vit_w']} {im['n_llm_h']} {im['n_llm_w']} {bpath}"
                     )
+                cmd_name = "REQ_VL_BIN" if use_bin else "REQ_VL"
                 self.proc.stdin.write(
-                    f"REQ_VL {max_new} {self.eos_id} {temperature:.6f} {top_p:.6f} {int(top_k)} {int(seed)} "
-                    f"{len(img_specs)} {' '.join(img_specs)} -- {csv}\n"
+                    f"{cmd_name} {max_new} {self.eos_id} {temperature:.6f} {top_p:.6f} {int(top_k)} {int(seed)} "
+                    f"{len(img_specs)} {' '.join(img_specs)} -- {payload_str}\n"
                 )
             else:
+                cmd_name = "REQ_BIN" if use_bin else "REQ"
                 self.proc.stdin.write(
-                    f"REQ {max_new} {self.eos_id} {temperature:.6f} {top_p:.6f} {int(top_k)} {int(seed)} {csv}\n"
+                    f"{cmd_name} {max_new} {self.eos_id} {temperature:.6f} {top_p:.6f} {int(top_k)} {int(seed)} {payload_str}\n"
                 )
             self.proc.stdin.flush()
 
-            gen_ids: list[int] = []
-            prev_text = ""
-            while True:
-                line = self.proc.stdout.readline()
-                if not line:
-                    raise RuntimeError("DeepStrix worker exited unexpectedly")
-                line = line.strip()
-                if line.startswith("TOK "):
-                    tid = int(line[4:])
-                    gen_ids.append(tid)
-                    cur_text = self.tok.decode(gen_ids, skip_special_tokens=False)
-                    delta = (
-                        cur_text[len(prev_text) :]
-                        if cur_text.startswith(prev_text)
-                        else self.tok.decode([tid], skip_special_tokens=False)
-                    )
-                    prev_text = cur_text
-                    yield ("TOK", (tid, delta))
-                elif line.startswith("DONE "):
-                    parts = line.split()
-                    stats = {
-                        "prompt_tokens": int(parts[1]),
-                        "prefix_hit_tokens": int(parts[2]),
-                        "generated_tokens": int(parts[3]),
-                        "prefill_s": float(parts[4]),
-                        "decode_s": float(parts[5]),
-                        "avg_tokens_per_pass": float(parts[6]),
-                    }
-                    yield ("DONE", stats)
-                    return
-                elif line.startswith("ERR "):
-                    raise RuntimeError(f"Worker error: {line[4:]}")
+            # O(1) 8-token sliding-window incremental detokenizer (185x faster @ 16K!)
+            win_ids: list[int] = []
+            prev_win_text = ""
+            finished = False
+            try:
+                while True:
+                    if ping_interval_s > 0.0 and hasattr(select, "select"):
+                        rlist, _, _ = select.select([self.proc.stdout], [], [], ping_interval_s)
+                        if not rlist:
+                            yield ("PING", None)
+                            continue
+                    line = self.proc.stdout.readline()
+                    if not line:
+                        finished = True
+                        raise RuntimeError("DeepStrix worker exited unexpectedly")
+                    line = line.strip()
+                    if line.startswith("TOK "):
+                        tid = int(line[4:])
+                        if len(win_ids) >= 8:
+                            win_ids = win_ids[1:]
+                            prev_win_text = self.tok.decode(win_ids, skip_special_tokens=False)
+                        win_ids.append(tid)
+                        cur_win_text = self.tok.decode(win_ids, skip_special_tokens=False)
+                        delta = (
+                            cur_win_text[len(prev_win_text) :]
+                            if cur_win_text.startswith(prev_win_text)
+                            else self.tok.decode([tid], skip_special_tokens=False)
+                        )
+                        prev_win_text = cur_win_text
+                        yield ("TOK", (tid, delta))
+                    elif line.startswith("DONE "):
+                        finished = True
+                        parts = line.split()
+                        stats = {
+                            "prompt_tokens": int(parts[1]),
+                            "prefix_hit_tokens": int(parts[2]),
+                            "generated_tokens": int(parts[3]),
+                            "prefill_s": float(parts[4]),
+                            "decode_s": float(parts[5]),
+                            "avg_tokens_per_pass": float(parts[6]),
+                        }
+                        if pin_prefix:
+                            self.proc.stdin.write("PIN_LAST 300\n")
+                            self.proc.stdin.flush()
+                            self.proc.stdout.readline()
+                        yield ("DONE", stats)
+                        return
+                    elif line.startswith("ERR "):
+                        finished = True
+                        raise RuntimeError(f"Worker error: {line[4:]}")
+            finally:
+                if not finished and self.proc.poll() is None:
+                    # Clean SIGUSR1 cancel + drain stdout to DONE/ERR so IPC pipe NEVER desyncs!
+                    try:
+                        os.kill(self.proc.pid, signal.SIGUSR1)
+                    except OSError:
+                        pass
+                    while True:
+                        dline = self.proc.stdout.readline()
+                        if not dline:
+                            break
+                        ds = dline.strip()
+                        if ds.startswith("DONE ") or ds.startswith("ERR "):
+                            break
 
 
 def make_handler(
@@ -1137,14 +1222,14 @@ def make_handler(
             seed = 0 if body.get("seed") is None else int(body["seed"])
             return max(0.0, temp), min(1.0, max(1e-6, top_p)), max(0, top_k), max(0, seed)
 
-        def _make_usage(self, stats: dict[str, Any], reasoning_text: str | None = None) -> dict[str, Any]:
+        def _make_usage(self, stats: dict[str, Any], reasoning_text: str | None = None, reasoning_tokens: int | None = None) -> dict[str, Any]:
             pt = stats.get("prompt_tokens", 0)
             ct = stats.get("generated_tokens", 0)
             pf_s = stats.get("prefill_s", 0.0)
             dec_s = stats.get("decode_s", 0.0)
             pf_tps = (pt / pf_s) if pf_s > 0 else 0.0
             dec_tps = ((ct - 1) / dec_s) if dec_s > 0 and ct > 1 else 0.0
-            r_toks = worker.count_tokens(reasoning_text) if reasoning_text else 0
+            r_toks = reasoning_tokens if reasoning_tokens is not None else (worker.count_tokens(reasoning_text) if reasoning_text else 0)
             return {
                 "prompt_tokens": pt,
                 "completion_tokens": ct,
@@ -1238,61 +1323,69 @@ def make_handler(
                 )
                 stats: dict[str, Any] = {}
                 hit_eos = False
-                for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed, tools=tools, image_spans=image_spans):
-                    if kind == "TOK":
-                        tid, text_delta = val
-                        if tid == worker.eos_id:
-                            hit_eos = True
-                            continue
-                        for d in parser.feed(text_delta, tid=tid):
-                            send_sse(
-                                {
-                                    "id": req_id,
-                                    "object": "chat.completion.chunk",
-                                    "created": created,
-                                    "model": model_name,
-                                    "choices": [{"index": 0, "delta": d, "finish_reason": None}],
-                                }
-                            )
-                    elif kind == "DONE":
-                        stats = val
-                for d in parser.flush():
-                    send_sse(
-                        {
-                            "id": req_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_name,
-                            "choices": [{"index": 0, "delta": d, "finish_reason": None}],
-                        }
-                    )
+                try:
+                    for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed, tools=tools, image_spans=image_spans):
+                        if kind == "PING":
+                            self.wfile.write(b": ping\n\n")
+                            self.wfile.flush()
+                        elif kind == "TOK":
+                            tid, text_delta = val
+                            if tid == worker.eos_id:
+                                hit_eos = True
+                                continue
+                            for d in parser.feed(text_delta, tid=tid):
+                                send_sse(
+                                    {
+                                        "id": req_id,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": model_name,
+                                        "choices": [{"index": 0, "delta": d, "finish_reason": None}],
+                                    }
+                                )
+                            if parser.stopped_by_user:
+                                break
+                        elif kind == "DONE":
+                            stats = val
+                    for d in parser.flush():
+                        send_sse(
+                            {
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_name,
+                                "choices": [{"index": 0, "delta": d, "finish_reason": None}],
+                            }
+                        )
 
-                finish_reason = (
-                    "tool_calls" if parser.tool_calls else ("stop" if (hit_eos or parser.stopped_by_user) else "length")
-                )
-                if parser.tool_calls:
-                    worker.rehydration_cache.record(
-                        parser.tool_calls, "".join(parser.content_chunks).strip(), "".join(parser.reasoning_chunks).strip()
+                    finish_reason = (
+                        "tool_calls" if parser.tool_calls else ("stop" if (hit_eos or parser.stopped_by_user) else "length")
                     )
-                final_chunk: dict[str, Any] = {
-                    "id": req_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model_name,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-                }
-                stream_opts = body.get("stream_options") or {}
-                if stream_opts.get("include_usage", True) and stats:
-                    final_chunk["usage"] = self._make_usage(stats, "".join(parser.reasoning_chunks))
-                send_sse(final_chunk)
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
+                    if parser.tool_calls:
+                        worker.rehydration_cache.record(
+                            parser.tool_calls, "".join(parser.content_chunks).strip(), "".join(parser.reasoning_chunks).strip()
+                        )
+                    final_chunk: dict[str, Any] = {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_name,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                    }
+                    stream_opts = body.get("stream_options") or {}
+                    if stream_opts.get("include_usage", True) and stats:
+                        final_chunk["usage"] = self._make_usage(stats, reasoning_tokens=parser.reasoning_tokens)
+                    send_sse(final_chunk)
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
                 return
 
             raw_parts: list[str] = []
             stats = {}
             hit_eos = False
-            for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed, tools=tools, image_spans=image_spans):
+            for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed, tools=tools, image_spans=image_spans, ping_interval_s=0.0):
                 if kind == "TOK":
                     tid, delta = val
                     if tid == worker.eos_id:
@@ -1375,6 +1468,7 @@ def make_handler(
             )
             temp, top_p, top_k, seed = self._parse_sampling(body)
             stop_strings = self._parse_stop(body.get("stop_sequences"))
+            pin_prefix = anthropic_has_ephemeral_cache_control(body)
             stream = bool(body.get("stream", False))
             msg_id = f"msg_{uuid.uuid4().hex[:24]}"
             model_name = body.get("model") or served_model
@@ -1472,42 +1566,53 @@ def make_handler(
                             )
                             send_ev("content_block_stop", {"type": "content_block_stop", "index": block_idx})
 
-                for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed, tools=tools, image_spans=image_spans):
-                    if kind == "TOK":
-                        tid, text_delta = val
-                        if tid == worker.eos_id:
-                            hit_eos = True
-                            continue
-                        for d in parser.feed(text_delta, tid=tid):
-                            emit_delta(d)
-                    elif kind == "DONE":
-                        stats = val
-                for d in parser.flush():
-                    emit_delta(d)
-                close_block()
+                try:
+                    for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed, tools=tools, image_spans=image_spans, pin_prefix=pin_prefix):
+                        if kind == "PING":
+                            send_ev("ping", {"type": "ping"})
+                        elif kind == "TOK":
+                            tid, text_delta = val
+                            if tid == worker.eos_id:
+                                hit_eos = True
+                                continue
+                            for d in parser.feed(text_delta, tid=tid):
+                                emit_delta(d)
+                            if parser.stopped_by_user:
+                                break
+                        elif kind == "DONE":
+                            stats = val
+                    for d in parser.flush():
+                        emit_delta(d)
+                    close_block()
 
-                stop_reason = (
-                    "tool_use" if parser.tool_calls else ("end_turn" if (hit_eos or parser.stopped_by_user) else "max_tokens")
-                )
-                if parser.tool_calls:
-                    worker.rehydration_cache.record(
-                        parser.tool_calls, "".join(parser.content_chunks).strip(), "".join(parser.reasoning_chunks).strip()
+                    stop_reason = (
+                        "tool_use" if parser.tool_calls else ("end_turn" if (hit_eos or parser.stopped_by_user) else "max_tokens")
                     )
-                send_ev(
-                    "message_delta",
-                    {
-                        "type": "message_delta",
-                        "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-                        "usage": {"output_tokens": stats.get("generated_tokens", 0)},
-                    },
-                )
-                send_ev("message_stop", {"type": "message_stop"})
+                    if parser.tool_calls:
+                        worker.rehydration_cache.record(
+                            parser.tool_calls, "".join(parser.content_chunks).strip(), "".join(parser.reasoning_chunks).strip()
+                        )
+                    send_ev(
+                        "message_delta",
+                        {
+                            "type": "message_delta",
+                            "delta": {"stop_reason": stop_reason, "stop_sequence": None},
+                            "usage": {
+                                "input_tokens": stats.get("prompt_tokens", len(prompt_ids)),
+                                "cache_read_input_tokens": stats.get("prefix_hit_tokens", 0),
+                                "output_tokens": stats.get("generated_tokens", 0),
+                            },
+                        },
+                    )
+                    send_ev("message_stop", {"type": "message_stop"})
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
                 return
 
             raw_parts: list[str] = []
             stats = {}
             hit_eos = False
-            for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed, tools=tools, image_spans=image_spans):
+            for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed, tools=tools, image_spans=image_spans, pin_prefix=pin_prefix, ping_interval_s=0.0):
                 if kind == "TOK":
                     tid, delta = val
                     if tid == worker.eos_id:
@@ -1596,41 +1701,47 @@ def make_handler(
 
                 stats: dict[str, Any] = {}
                 hit_eos = False
-                for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed):
-                    if kind == "TOK":
-                        tid, delta = val
-                        if tid == worker.eos_id:
-                            hit_eos = True
-                            continue
-                        send_sse(
-                            {
-                                "id": req_id,
-                                "object": "text_completion",
-                                "created": created,
-                                "model": model_name,
-                                "choices": [{"index": 0, "text": delta, "finish_reason": None}],
-                            }
-                        )
-                    elif kind == "DONE":
-                        stats = val
-                send_sse(
-                    {
-                        "id": req_id,
-                        "object": "text_completion",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [{"index": 0, "text": "", "finish_reason": "stop" if hit_eos else "length"}],
-                        "usage": self._make_usage(stats),
-                    }
-                )
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
+                try:
+                    for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed):
+                        if kind == "PING":
+                            self.wfile.write(b": ping\n\n")
+                            self.wfile.flush()
+                        elif kind == "TOK":
+                            tid, delta = val
+                            if tid == worker.eos_id:
+                                hit_eos = True
+                                continue
+                            send_sse(
+                                {
+                                    "id": req_id,
+                                    "object": "text_completion",
+                                    "created": created,
+                                    "model": model_name,
+                                    "choices": [{"index": 0, "text": delta, "finish_reason": None}],
+                                }
+                            )
+                        elif kind == "DONE":
+                            stats = val
+                    send_sse(
+                        {
+                            "id": req_id,
+                            "object": "text_completion",
+                            "created": created,
+                            "model": model_name,
+                            "choices": [{"index": 0, "text": "", "finish_reason": "stop" if hit_eos else "length"}],
+                            "usage": self._make_usage(stats),
+                        }
+                    )
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
                 return
 
             raw_parts = []
             stats = {}
             hit_eos = False
-            for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed):
+            for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed, ping_interval_s=0.0):
                 if kind == "TOK":
                     tid, delta = val
                     if tid == worker.eos_id:

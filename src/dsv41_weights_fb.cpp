@@ -1096,24 +1096,36 @@ bool ModelWeightsFB::load_vision_lazy(const CheckpointIndex& ckpt) {
   }
   vision_.patch_b = alloc_and_load(ckpt, "vision.patch_embed.proj.bias");
 
-  // 2. 32 ViT blocks (100% lossless BF16)
+  // 2. 32 ViT blocks + Aligner (100% lossless BF16; ZipFusion-12 on all K%512==0 matrices saves -186.5 MiB UMA!)
+  const bool use_zf12_vit = (std::getenv("DSV41_NO_ZF12") == nullptr);
   for (int i = 0; i < Config::VISION_NUM_LAYERS; ++i) {
     const std::string p = "vision.blocks." + std::to_string(i) + ".";
     auto& b = vision_.blocks[i];
     b.norm1  = alloc_and_load(ckpt, p + "norm1.weight");
-    b.wqkv_w = alloc_and_load(ckpt, p + "attn.wqkv.weight");
     b.wqkv_b = alloc_and_load(ckpt, p + "attn.wqkv.bias");
-    b.wo_w   = alloc_and_load(ckpt, p + "attn.wo.weight");
     b.wo_b   = alloc_and_load(ckpt, p + "attn.wo.bias");
     b.norm2  = alloc_and_load(ckpt, p + "norm2.weight");
-    b.mlp_w1 = alloc_and_load(ckpt, p + "mlp.w1.weight");
     b.mlp_w2 = alloc_and_load(ckpt, p + "mlp.w2.weight");
+    if (use_zf12_vit) {
+      b.wqkv_w_zf12 = load_bf16_zf12(ckpt, p + "attn.wqkv.weight", 3 * Config::VISION_HIDDEN_SIZE, Config::VISION_HIDDEN_SIZE);
+      b.wo_w_zf12   = load_bf16_zf12(ckpt, p + "attn.wo.weight", Config::VISION_HIDDEN_SIZE, Config::VISION_HIDDEN_SIZE);
+      b.mlp_w1_zf12 = load_bf16_zf12(ckpt, p + "mlp.w1.weight", 2 * Config::VISION_INTER_SIZE, Config::VISION_HIDDEN_SIZE);
+    } else {
+      b.wqkv_w = alloc_and_load(ckpt, p + "attn.wqkv.weight");
+      b.wo_w   = alloc_and_load(ckpt, p + "attn.wo.weight");
+      b.mlp_w1 = alloc_and_load(ckpt, p + "mlp.w1.weight");
+    }
   }
   vision_.norm       = alloc_and_load(ckpt, "vision.norm.weight");
-  vision_.align_w1_w = alloc_and_load(ckpt, "aligner.w1.weight");
   vision_.align_w1_b = alloc_and_load(ckpt, "aligner.w1.bias");
-  vision_.align_w2_w = alloc_and_load(ckpt, "aligner.w2.weight");
   vision_.align_w2_b = alloc_and_load(ckpt, "aligner.w2.bias");
+  if (use_zf12_vit) {
+    vision_.align_w1_w_zf12 = load_bf16_zf12(ckpt, "aligner.w1.weight", Config::HIDDEN_SIZE, Config::VISION_ALIGN_IN_DIM);
+    vision_.align_w2_w_zf12 = load_bf16_zf12(ckpt, "aligner.w2.weight", Config::HIDDEN_SIZE, Config::HIDDEN_SIZE);
+  } else {
+    vision_.align_w1_w = alloc_and_load(ckpt, "aligner.w1.weight");
+    vision_.align_w2_w = alloc_and_load(ckpt, "aligner.w2.weight");
+  }
 
   // 3. Learned image span delimiter embeddings [5120] BF16 on host
   auto read_vec = [&](const std::string& name) -> std::vector<uint16_t> {

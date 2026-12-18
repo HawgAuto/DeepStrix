@@ -10,14 +10,19 @@
 #include "repo_sam.hpp"
 #include "safetensors.hpp"
 
+#include <csignal>
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace dsv41 {
+
+// Wave 55A: Lock-free async-signal-safe SIGUSR1 request cancellation flag (cures BrokenPipe/stop_sequences burn!)
+extern volatile sig_atomic_t g_dsv41_cancel_flag;
 
 // Halogen 5.2 Online Empirical spec_cost Calibrator (16-bin confidence -> P(accept) + fast EWMA verify cost!)
 struct DynamicVerifyModelFB {
@@ -294,6 +299,9 @@ class Dsv41EngineFB {
 
   void set_dsml_tools(std::vector<DsmlToolSpec> tools) { dsml_fsm_.set_tools(std::move(tools)); }
   bool load_repo_sam(const std::string& bin_path) { return repo_sam_.load_binary_file(bin_path); }
+  bool pin_last_prefix(int ttl_seconds = 300) { return prefix_cache_.pin_last_leaf(ttl_seconds); }
+  static inline bool is_cancelled() noexcept { return g_dsv41_cancel_flag != 0; }
+  static inline void clear_cancel() noexcept { g_dsv41_cancel_flag = 0; }
 
   int32_t prefill(const std::vector<int32_t>& prompt_tokens,
                   const std::vector<ImageSpanFB>* images = nullptr);
@@ -328,6 +336,9 @@ class Dsv41EngineFB {
                             int snap_pos = 0, const std::vector<int32_t>* full_prompt_for_snap = nullptr,
                             const std::vector<ImageSpanFB>* images = nullptr);
   void encode_image_bf16(const ImageSpanFB& img, std::vector<uint16_t>& out_aligned_bf16);
+  static Blake3Hash128 image_digest(const ImageSpanFB& img);
+  static std::vector<int32_t> build_prefix_hash_keys(const std::vector<int32_t>& prompt_tokens,
+                                                     const std::vector<ImageSpanFB>* images);
   int32_t prefill_layer_first(const std::vector<int32_t>& prompt_tokens, int init_pos = 0);
   void save_prefix_snapshot(const std::vector<int32_t>& prompt_tokens, int prefix_len, int32_t next_tok);
   void restore_prefix_snapshot(const PrefixLeafState& leaf);
@@ -358,6 +369,15 @@ class Dsv41EngineFB {
   FbBuf cache_buf_; // zero-copy HOST_POINTER import of ExpertCache mmap(2M THP)!
   EngramReader engram_;
   PrefixRingCacheFB prefix_cache_;
+  // Wave 55B: 128 MiB BLAKE3-128 Content-Addressed Vision Embedding Cache (0.00 ms ViT on Turn 2+!)
+  struct VisionCacheEntry {
+    std::vector<uint16_t> aligned_bf16;
+    std::list<Blake3Hash128>::iterator lru_it;
+  };
+  static constexpr size_t kVisionCacheMaxBytes = 128ULL << 20;
+  std::unordered_map<Blake3Hash128, VisionCacheEntry, Blake3Hash128Hasher> vision_cache_;
+  std::list<Blake3Hash128> vision_lru_;
+  size_t vision_cache_bytes_ = 0;
   DynamicVerifyModelFB dvm_;
   SuffixDrafterFB sam_;
   RecycleTableFB recycle_;

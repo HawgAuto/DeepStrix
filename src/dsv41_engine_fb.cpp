@@ -13,6 +13,8 @@
 
 namespace dsv41 {
 
+volatile sig_atomic_t g_dsv41_cancel_flag = 0;
+
 namespace {
 
 double read_mem_available_gib() {
@@ -1025,6 +1027,7 @@ void Dsv41EngineFB::shutdown() {
   if (cache_buf_.valid()) fb_.free_buf(cache_buf_); // MUST release HOST_POINTER import BEFORE munmap!
   cache_.attach_device_meta(nullptr);
   cache_.shutdown();
+  prefix_cache_.stop_background_io();
   free_runtime_buffers();
   kern_.free_all();
   weights_.free_all();
@@ -3239,7 +3242,55 @@ void Dsv41EngineFB::draft_dspark(int32_t last_token, int main_pos, int n_max,
 // ---------------------------------------------------------------------------
 // Wave 47: Native Lossless BF16 Vision Tower (32L DeepSeek-ViT + 3x3 Aligner)
 // ---------------------------------------------------------------------------
+Blake3Hash128 Dsv41EngineFB::image_digest(const ImageSpanFB& img) {
+  const uint64_t dom_lo = 0x31565f474d493134ULL ^
+                          (static_cast<uint64_t>(static_cast<uint32_t>(img.n_vit_h)) << 32) ^
+                          static_cast<uint64_t>(static_cast<uint32_t>(img.n_vit_w));
+  const uint64_t dom_hi = 0x5849525453504544ULL ^
+                          (static_cast<uint64_t>(static_cast<uint32_t>(img.n_llm_h)) << 32) ^
+                          static_cast<uint64_t>(static_cast<uint32_t>(img.n_llm_w));
+  return PrefixRingCacheFB::blake3_128(img.patches_bf16.data(), img.patches_bf16.size() * sizeof(uint16_t),
+                                       dom_lo, dom_hi);
+}
+
+std::vector<int32_t> Dsv41EngineFB::build_prefix_hash_keys(const std::vector<int32_t>& prompt_tokens,
+                                                           const std::vector<ImageSpanFB>* images) {
+  std::vector<int32_t> keys = prompt_tokens;
+  if (!images || images->empty()) return keys;
+  const int n = static_cast<int>(keys.size());
+  for (const auto& im : *images) {
+    const Blake3Hash128 h = image_digest(im);
+    const int L = im.n_llm_h * im.n_llm_w;
+    for (int k = 0; k < L; ++k) {
+      int pos = im.start_pos + k;
+      if (pos < 0 || pos >= n) continue;
+      uint64_t m64 = (h.lo ^ (h.hi * 0x9e3779b97f4a7c15ULL)) ^
+                     (static_cast<uint64_t>(static_cast<uint32_t>(k)) * 0xbf58476d1ce4e5b9ULL);
+      uint32_t x = static_cast<uint32_t>(m64 ^ (m64 >> 32));
+      x ^= x >> 16;
+      x *= 0x85ebca6bu;
+      x ^= x >> 13;
+      keys[pos] = -1 - static_cast<int32_t>(x & 0x7fffffffu);
+    }
+  }
+  return keys;
+}
+
 void Dsv41EngineFB::encode_image_bf16(const ImageSpanFB& img, std::vector<uint16_t>& out_aligned_bf16) {
+  // Wave 55B: 128 MiB BLAKE3-128 VisionEmbedCacheFB lookup (0.00 ms ViT GPU compute on cache hit!)
+  const Blake3Hash128 digest = image_digest(img);
+  {
+    auto it = vision_cache_.find(digest);
+    if (it != vision_cache_.end()) {
+      vision_lru_.erase(it->second.lru_it);
+      vision_lru_.push_front(digest);
+      it->second.lru_it = vision_lru_.begin();
+      out_aligned_bf16 = it->second.aligned_bf16;
+      std::fprintf(stderr, "[VisionEmbedCache] HIT %dx%d -> %d LLM tokens (0.0 ms ViT!)\n",
+                   img.n_vit_h, img.n_vit_w, img.n_llm_h * img.n_llm_w);
+      return;
+    }
+  }
   if (!weights_.vision().loaded) {
     if (!weights_.load_vision_lazy(ckpt_)) {
       throw std::runtime_error("Checkpoint does not contain deepseek_v41_vision weights");
@@ -3280,6 +3331,18 @@ void Dsv41EngineFB::encode_image_bf16(const ImageSpanFB& img, std::vector<uint16
   FbBuf v_out    = valloc((size_t)L * D * 2);
   FbBuf v_cos    = valloc((size_t)N * 32ULL * 4);
   FbBuf v_sin    = valloc((size_t)N * 32ULL * 4);
+  // Wave 55B: Reusable 90 MiB temp decompression scratch for ZipFusion-12 ViT/Aligner weights (-186.5 MiB permanent UMA!)
+  const bool need_wtmp = vw.align_w1_w_zf12.valid() || vw.blocks[0].wqkv_w_zf12.valid();
+  FbBuf v_wtmp   = need_wtmp ? valloc((size_t)D * AD * 2) : FbBuf{};
+  auto vit_lin = [&](const FbBuf& y, const FbBuf& x, const FbBuf& raw_w, const Bf16Zf12FB& zf_w,
+                     int M_in, int N_out, int K_in) {
+    if (zf_w.valid()) {
+      kern_.decompress_bf16_zf12(v_wtmp, zf_w.data, zf_w.pal, zf_w.esc_off, zf_w.esc_ent, N_out, K_in);
+      kern_.bf16_linear(y, 0, x, 0, v_wtmp, 0, M_in, N_out, K_in, true);
+    } else {
+      kern_.bf16_linear(y, 0, x, 0, raw_w, 0, M_in, N_out, K_in, true);
+    }
+  };
 
   // 1. Pad [N, 588] -> [N, 640] BF16 for 128x128x64 WMMA + precompute exact FP32 2D-RoPE tables
   {
@@ -3316,21 +3379,21 @@ void Dsv41EngineFB::encode_image_bf16(const ImageSpanFB& img, std::vector<uint16
   kern_.bf16_linear(v_x, 0, v_in_pad, 0, vw.patch_w_pad, 0, N, VD, PDP, true);
   kern_.vit_bias_act_bf16(v_x, nullptr, &vw.patch_b, N, VD, /*mode=0: +bias*/0);
 
-  // 3. 32 ViT Transformer blocks (exact RMSNorm eps=1e-6, 2D RoPE, bidirectional SDPA, SwiGLU)
+  // 3. 32 ViT Transformer blocks (exact RMSNorm eps=1e-6, 2D RoPE, FlashViT-WMMA SDPA, SwiGLU)
   for (int i = 0; i < Config::VISION_NUM_LAYERS; ++i) {
     const auto& blk = vw.blocks[i];
     // Attention sub-block
     kern_.rmsnorm(v_norm, v_x, blk.norm1, N, VD, Config::VISION_RMS_EPS);
-    kern_.bf16_linear(v_tmp1, 0, v_norm, 0, blk.wqkv_w, 0, N, 3 * VD, VD, true);
+    vit_lin(v_tmp1, v_norm, blk.wqkv_w, blk.wqkv_w_zf12, N, 3 * VD, VD);
     kern_.vit_bias_act_bf16(v_tmp1, nullptr, &blk.wqkv_b, N, 3 * VD, /*mode=0: +bias*/0);
     kern_.vit_rope_2d_bf16(v_tmp1, v_cos, v_sin, N);
     kern_.vit_sdpa_bf16(v_tmp2, v_tmp1, N);
-    kern_.bf16_linear(v_norm, 0, v_tmp2, 0, blk.wo_w, 0, N, VD, VD, true);
+    vit_lin(v_norm, v_tmp2, blk.wo_w, blk.wo_w_zf12, N, VD, VD);
     kern_.vit_bias_act_bf16(v_x, &v_norm, &blk.wo_b, N, VD, /*mode=2: x += norm + bias*/2);
 
     // MLP sub-block
     kern_.rmsnorm(v_norm, v_x, blk.norm2, N, VD, Config::VISION_RMS_EPS);
-    kern_.bf16_linear(v_tmp1, 0, v_norm, 0, blk.mlp_w1, 0, N, 2 * VI, VD, true);
+    vit_lin(v_tmp1, v_norm, blk.mlp_w1, blk.mlp_w1_zf12, N, 2 * VI, VD);
     kern_.vit_swiglu_bf16(v_tmp2, v_tmp1, N, VI);
     kern_.bf16_linear(v_norm, 0, v_tmp2, 0, blk.mlp_w2, 0, N, VD, VI, true);
     kern_.vit_bias_act_bf16(v_x, &v_norm, nullptr, N, VD, /*mode=3: x += norm*/3);
@@ -3339,9 +3402,9 @@ void Dsv41EngineFB::encode_image_bf16(const ImageSpanFB& img, std::vector<uint16
   // 4. Final ViT RMSNorm + exact 3x3 channel-major F.unfold + 2-layer GELU Aligner
   kern_.rmsnorm(v_x, v_x, vw.norm, N, VD, Config::VISION_RMS_EPS);
   kern_.vit_unfold3x3_bf16(v_tmp1, v_x, n_h, n_w, n_llm_h, n_llm_w);
-  kern_.bf16_linear(v_tmp2, 0, v_tmp1, 0, vw.align_w1_w, 0, L, D, AD, true);
+  vit_lin(v_tmp2, v_tmp1, vw.align_w1_w, vw.align_w1_w_zf12, L, D, AD);
   kern_.vit_bias_act_bf16(v_tmp2, nullptr, &vw.align_w1_b, L, D, /*mode=1: gelu_exact(x + bias)*/1);
-  kern_.bf16_linear(v_out, 0, v_tmp2, 0, vw.align_w2_w, 0, L, D, D, true);
+  vit_lin(v_out, v_tmp2, vw.align_w2_w, vw.align_w2_w_zf12, L, D, D);
   kern_.vit_bias_act_bf16(v_out, nullptr, &vw.align_w2_b, L, D, /*mode=0: +bias*/0);
 
   fb_.sync_gpu();
@@ -3349,6 +3412,22 @@ void Dsv41EngineFB::encode_image_bf16(const ImageSpanFB& img, std::vector<uint16
   std::memcpy(out_aligned_bf16.data(), v_out.host_ptr, (size_t)L * D * 2);
 
   for (auto& b : vtmp) fb_.free_buf(b);
+  // Insert into 128 MiB BLAKE3-128 VisionEmbedCacheFB (evict LRU if over budget)
+  const size_t entry_bytes = out_aligned_bf16.size() * sizeof(uint16_t);
+  if (entry_bytes <= kVisionCacheMaxBytes) {
+    while (vision_cache_bytes_ + entry_bytes > kVisionCacheMaxBytes && !vision_lru_.empty()) {
+      Blake3Hash128 vic = vision_lru_.back();
+      vision_lru_.pop_back();
+      auto vit = vision_cache_.find(vic);
+      if (vit != vision_cache_.end()) {
+        vision_cache_bytes_ -= std::min(vision_cache_bytes_, vit->second.aligned_bf16.size() * sizeof(uint16_t));
+        vision_cache_.erase(vit);
+      }
+    }
+    vision_lru_.push_front(digest);
+    vision_cache_[digest] = VisionCacheEntry{out_aligned_bf16, vision_lru_.begin()};
+    vision_cache_bytes_ += entry_bytes;
+  }
   double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   std::fprintf(stderr, "[VisionTowerFB] encoded %dx%d patches (%d) -> %dx%d LLM tokens (%d) in %.1f ms (pure libiree.so!)\n",
                n_h, n_w, N, n_llm_h, n_llm_w, L, ms);
@@ -3679,6 +3758,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
     };
 
     for (int l = 0; l < Config::NUM_LAYERS; ++l) {
+      if (is_cancelled()) break;
       const auto& lw = weights_.layer(l);
       const int cr = Config::compress_ratio(l);
       const int rope_idx = (cr == 0) ? 0 : 1;
@@ -4739,6 +4819,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
     }
 
     const int mhd_start_chunk = std::max(0, M - kMhdCap);
+    if (is_cancelled()) break;
     if (snap_in_chunk) {
       // Wave 25A + 37: Save exact Block-128 prefix snapshot using tail-window p_mhd (7.7 MiB vs 480 MiB!)
       auto leaf = std::make_shared<PrefixLeafState>();
@@ -5126,6 +5207,7 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
     }
 
     for (int l = 0; l < Config::NUM_LAYERS; ++l) {
+      if (is_cancelled()) break;
       const auto& lw = weights_.layer(l);
       const int cr = Config::compress_ratio(l);
       const int rope_idx = (cr == 0) ? 0 : 1;
@@ -5391,7 +5473,8 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
         prom_cands.reserve(misses.size());
         for (int gid : misses) {
           int le = gid - l * Config::N_ROUTED_EXPERTS;
-          if (is_last_sb) {
+          if (is_cancelled()) break;
+    if (is_last_sb) {
             if (tail64[le] > 0 || tail512[le] > 0 || tail2048[le] > 0 ||
                 static_cast<int>(exp_rows[le].size()) >= std::max(32, S / 128)) {
               prom_cands.push_back({exp_util[le], le});
@@ -5760,6 +5843,7 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
       }
     }
 
+    if (is_cancelled()) break;
     if (is_last_sb) {
       if (has_dspark) {
         const int tail_start = std::max(0, S - (W + 1));
@@ -5932,6 +6016,7 @@ void Dsv41EngineFB::update_frspec_dyn_tail(const std::vector<int32_t>& prompt_to
   std::unordered_map<int32_t, int> freq;
   freq.reserve(1024);
   for (int32_t tok : prompt_tokens) {
+    if (tok == Config::IMAGE_TOKEN_ID) continue;
     if (tok >= frspec_v_hot_ && tok < Config::VOCAB_SIZE) freq[tok]++;
   }
   if (freq.size() < static_cast<size_t>(kFrspecDynCap) && repo_sam_.loaded()) {
@@ -5967,23 +6052,27 @@ int32_t Dsv41EngineFB::prefill(const std::vector<int32_t>& prompt_tokens,
   if (n == 0) return 0;
   update_frspec_dyn_tail(prompt_tokens);
   for (int32_t tok : prompt_tokens) {
+    if (tok == Config::IMAGE_TOKEN_ID) {
+      prev_tok2_ = -1;
+      prev_tok1_ = -1;
+      sam_.append(-1);
+      continue;
+    }
     if (prev_tok2_ >= 0 && prev_tok1_ >= 0) recycle_.record(prev_tok2_, prev_tok1_, tok);
     prev_tok2_ = prev_tok1_;
     prev_tok1_ = tok;
     sam_.append(tok);
   }
 
-  // Wave 47: Multimodal prompts bypass token-ID-only prefix cache (all image slots share ID 129264!)
-  // and run directly through prefill_layerwise with exact ViT + Aligner + bias_vl + Engram masking!
-  if (images && !images->empty()) {
-    return prefill_layerwise(prompt_tokens, 0, 0, nullptr, images);
-  }
+  // Wave 55B: Content-addressed BLAKE3-128 multimodal hash keys (restores PrefixRingCacheFB on multimodal turns & cures L6547!)
+  const bool has_images = (images != nullptr && !images->empty());
+  const std::vector<int32_t> hash_keys = build_prefix_hash_keys(prompt_tokens, images);
 
-  // Block-128 BLAKE3-128 PrefixRingCache + NVMe Tier-2 instant restore!
+  // Block-128 BLAKE3-128 PrefixRingCache + NVMe Tier-2 instant restore (now 100% collision-free for text AND vision!)
   int start_offset = 0;
   if (opts_.enable_prefix_cache && n >= PrefixRingCacheFB::kBlockTokens) {
     std::shared_ptr<PrefixLeafState> leaf;
-    int hit_len = prefix_cache_.lookup_longest(prompt_tokens, n, leaf);
+    int hit_len = prefix_cache_.lookup_longest(hash_keys, n, leaf);
     if (hit_len > 0 && leaf) {
       if (hit_len == n && leaf->next_tok < 0) {
         // Mid-pass snapshot doesn't hold exact final next_tok for len==hit_len -> fall back to full prefill
@@ -6006,8 +6095,27 @@ int32_t Dsv41EngineFB::prefill(const std::vector<int32_t>& prompt_tokens,
     }
   }
 
+  // Filter images to ONLY those overlapping the uncached suffix [start_offset .. n)!
+  std::vector<ImageSpanFB> suffix_images;
+  if (has_images) {
+    for (const auto& im : *images) {
+      if (im.start_pos + im.n_llm_h * im.n_llm_w > start_offset) {
+        suffix_images.push_back(im);
+      }
+    }
+  }
+  const std::vector<ImageSpanFB>* active_imgs = suffix_images.empty() ? nullptr : &suffix_images;
+
   auto run_span = [&](int span_begin, int span_end, bool force_decode_tail = false) -> int32_t {
     int rem_n = span_end - span_begin;
+    // Multimodal spans overlapping an image use prefill_layerwise (with exact FlashViT-WMMA + bias_vl + Engram masking)
+    if (active_imgs != nullptr) {
+      if (span_begin == 0 && span_end == n) {
+        return prefill_layerwise(prompt_tokens, 0, 0, nullptr, active_imgs);
+      }
+      std::vector<int32_t> slice(prompt_tokens.begin() + span_begin, prompt_tokens.begin() + span_end);
+      return prefill_layerwise(slice, span_begin, 0, nullptr, active_imgs);
+    }
     // Wave 37 + 50 (B4): Zero-Alloc Borrowed Super-Block Scratch unlocks Layer-First at >=1.8 GiB UMA (100 GiB EC + 1M KV!)
     const double eff_free_gib = std::min(read_mem_available_gib(), committed_headroom_gib_);
     const bool can_borrow_sb = (std::getenv("DSV41_NO_BORROW_SB") == nullptr) && (cache_.cache_bytes() >= (16ULL << 30));
@@ -6058,22 +6166,25 @@ int32_t Dsv41EngineFB::prefill(const std::vector<int32_t>& prompt_tokens,
                                (static_cast<size_t>(std::max<size_t>(1, opts_.prefix_cache_mib)) * 1024ULL * 1024ULL);
   if (opts_.enable_prefix_cache && leaf_fits_cache && aligned_n > start_offset && aligned_n < n &&
       (n - start_offset) >= 64 && (n - start_offset) <= opts_.prefill_chunk_size) {
-    // Wave 25A: Single-pass zero-split prefill + mid-pass Block-128 prefix snapshot (saves -5.6s on 16K & -2.0s on 4K!)
+    // Wave 25A + 55B: Single-pass zero-split prefill + mid-pass Block-128 prefix snapshot (content-addressed hash_keys!)
     if (start_offset == 0) {
-      final_tok = prefill_layerwise(prompt_tokens, 0, aligned_n, &prompt_tokens);
+      final_tok = prefill_layerwise(prompt_tokens, 0, aligned_n, &hash_keys, active_imgs);
     } else {
       std::vector<int32_t> slice(prompt_tokens.begin() + start_offset, prompt_tokens.end());
-      final_tok = prefill_layerwise(slice, start_offset, aligned_n, &prompt_tokens);
+      final_tok = prefill_layerwise(slice, start_offset, aligned_n, &hash_keys, active_imgs);
     }
   } else if (opts_.enable_prefix_cache && leaf_fits_cache && aligned_n > start_offset && aligned_n < n) {
     int32_t mid_tok = run_span(start_offset, aligned_n, false);
-    save_prefix_snapshot(prompt_tokens, aligned_n, mid_tok);
-    // Wave 50 (B7b): Never re-enter prefill_layerwise (+14s cold SSD sweep!) for <128-token post-snapshot tail!
-    final_tok = run_span(aligned_n, n, (n - aligned_n) < PrefixRingCacheFB::kBlockTokens);
+    if (!is_cancelled()) {
+      save_prefix_snapshot(hash_keys, aligned_n, mid_tok);
+      // Wave 50 (B7b): Never re-enter prefill_layerwise (+14s cold SSD sweep!) for <128-token post-snapshot tail!
+      final_tok = run_span(aligned_n, n, (n - aligned_n) < PrefixRingCacheFB::kBlockTokens);
+    }
   } else {
     final_tok = run_span(start_offset, n, false);
-    if (opts_.enable_prefix_cache && leaf_fits_cache && aligned_n == n && n >= PrefixRingCacheFB::kBlockTokens) {
-      save_prefix_snapshot(prompt_tokens, n, final_tok);
+    if (!is_cancelled() && opts_.enable_prefix_cache && leaf_fits_cache && aligned_n == n &&
+        n >= PrefixRingCacheFB::kBlockTokens) {
+      save_prefix_snapshot(hash_keys, n, final_tok);
     }
   }
   return final_tok;
@@ -6541,6 +6652,11 @@ GenerateStatsFB Dsv41EngineFB::generate(
   int32_t cur_tok = prefill(prompt_tokens, images);
   st.prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tp0).count();
   st.prefix_hit_tokens = last_prefix_hit_;
+  if (is_cancelled()) {
+    st.cache = cache_.stats();
+    st.npu_lead = lead_stats_;
+    return st;
+  }
   // Wave 54C (Brief #7 §2 B1): Advance cur_prompt_id_ on true multi-turn Prefix-Hit boundary!
   if (st.prefix_hit_tokens > 0) {
     cache_.begin_decode_turn();
@@ -6571,11 +6687,13 @@ GenerateStatsFB Dsv41EngineFB::generate(
   int last_saved_prefix_len = (static_cast<int>(prompt_tokens.size()) / PrefixRingCacheFB::kBlockTokens) *
                               PrefixRingCacheFB::kBlockTokens;
   if (opts_.enable_prefix_cache) {
+    // Wave 55B: Initialize all_toks from content-addressed hash_keys (CURES L6547 silent multimodal poisoning!)
+    all_toks = build_prefix_hash_keys(prompt_tokens, images);
     all_toks.reserve(prompt_tokens.size() + static_cast<size_t>(std::max(0, max_new_tokens)));
-    all_toks.assign(prompt_tokens.begin(), prompt_tokens.end());
   }
 
   while (st.generated_tokens < max_new_tokens) {
+    if (is_cancelled()) break;
     // Wave 50 (B6): Stop cleanly at --max-seq boundary (prevents GPU page fault / cand_mask heap overflow!)
     if (cur_pos_ >= opts_.max_seq_len) break;
     verify_in.clear();

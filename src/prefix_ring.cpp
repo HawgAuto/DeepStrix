@@ -1,5 +1,7 @@
 #include "prefix_ring.hpp"
 
+#include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -71,12 +73,132 @@ size_t leaf_fixed_bytes(const PrefixLeafState& leaf) {
          leaf.last_main_hiddens.size();
 }
 
+inline int64_t now_ms_steady() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
 }  // namespace
 
 PrefixRingCacheFB::PrefixRingCacheFB(size_t max_ram_bytes)
     : max_ram_bytes_(max_ram_bytes) {}
 
+PrefixRingCacheFB::~PrefixRingCacheFB() {
+  stop_background_io();
+}
+
+void PrefixRingCacheFB::stop_background_io() {
+  {
+    std::lock_guard<std::mutex> lk(disk_mu_);
+    disk_stop_ = true;
+  }
+  disk_cv_.notify_all();
+  if (disk_thread_.joinable()) disk_thread_.join();
+}
+
+Blake3Hash128 PrefixRingCacheFB::blake3_128(const void* data, size_t len, uint64_t domain_lo, uint64_t domain_hi) {
+  uint32_t cv[8];
+  std::memcpy(cv, kB3Iv, sizeof(cv));
+  cv[0] ^= static_cast<uint32_t>(domain_lo & 0xffffffffu);
+  cv[1] ^= static_cast<uint32_t>(domain_lo >> 32);
+  cv[2] ^= static_cast<uint32_t>(domain_hi & 0xffffffffu);
+  cv[3] ^= static_cast<uint32_t>(domain_hi >> 32);
+  cv[4] ^= static_cast<uint32_t>(len & 0xffffffffu);
+  cv[5] ^= static_cast<uint32_t>(len >> 32);
+
+  const uint8_t* p = static_cast<const uint8_t*>(data);
+  if (len == 0) {
+    uint32_t blk[16] = {};
+    b3_compress(cv, blk, 0u, 1u | 2u | 8u);
+  } else {
+    size_t off = 0;
+    while (off < len) {
+      size_t take = std::min<size_t>(64, len - off);
+      uint32_t blk[16] = {};
+      std::memcpy(blk, p + off, take);
+      uint32_t flags = (off == 0 ? 1u : 0u) | ((off + take >= len) ? (2u | 8u) : 0u);
+      b3_compress(cv, blk, static_cast<uint32_t>(take), flags);
+      off += take;
+    }
+  }
+  Blake3Hash128 out;
+  out.lo = static_cast<uint64_t>(cv[0]) | (static_cast<uint64_t>(cv[1]) << 32);
+  out.hi = static_cast<uint64_t>(cv[2]) | (static_cast<uint64_t>(cv[3]) << 32);
+  return out;
+}
+
+void PrefixRingCacheFB::scan_disk_dir_locked() {
+  disk_index_.clear();
+  used_disk_bytes_ = 0;
+  if (disk_dir_.empty()) return;
+  DIR* d = ::opendir(disk_dir_.c_str());
+  if (!d) return;
+  while (struct dirent* ent = ::readdir(d)) {
+    const char* name = ent->d_name;
+    unsigned long long lo = 0, hi = 0;
+    char tail[16] = {};
+    if (std::sscanf(name, "%16llx_%16llx.%15s", &lo, &hi, tail) == 3 &&
+        std::strcmp(tail, "dsv41kv") == 0) {
+      std::string full = disk_dir_ + "/" + name;
+      struct stat st {};
+      if (::stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+        Blake3Hash128 h{static_cast<uint64_t>(lo), static_cast<uint64_t>(hi)};
+        int64_t mns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
+                      static_cast<int64_t>(st.st_mtim.tv_nsec);
+        disk_index_[h] = DiskEntry{static_cast<size_t>(st.st_size), mns};
+        used_disk_bytes_ += static_cast<size_t>(st.st_size);
+      }
+    }
+  }
+  ::closedir(d);
+  evict_disk_if_needed_locked();
+}
+
+void PrefixRingCacheFB::evict_disk_if_needed_locked() {
+  if (max_disk_bytes_ == 0 || used_disk_bytes_ <= max_disk_bytes_) return;
+  std::vector<std::pair<int64_t, Blake3Hash128>> order;
+  order.reserve(disk_index_.size());
+  for (const auto& kv : disk_index_) order.push_back({kv.second.mtime_ns, kv.first});
+  std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  for (const auto& item : order) {
+    if (used_disk_bytes_ <= max_disk_bytes_) break;
+    auto it = disk_index_.find(item.second);
+    if (it == disk_index_.end()) continue;
+    ::unlink(disk_path_for(item.second).c_str());
+    used_disk_bytes_ -= std::min(used_disk_bytes_, it->second.bytes);
+    disk_index_.erase(it);
+  }
+}
+
+void PrefixRingCacheFB::disk_worker_loop() {
+  while (true) {
+    std::shared_ptr<PrefixLeafState> leaf;
+    {
+      std::unique_lock<std::mutex> lk(disk_mu_);
+      disk_cv_.wait(lk, [&]() { return disk_stop_ || !disk_save_q_.empty(); });
+      if (disk_stop_ && disk_save_q_.empty()) return;
+      leaf = std::move(disk_save_q_.front());
+      disk_save_q_.pop_front();
+    }
+    if (leaf) save_to_disk(*leaf);
+  }
+}
+
+void PrefixRingCacheFB::enqueue_disk_save(std::shared_ptr<PrefixLeafState> leaf) {
+  if (!leaf || disk_dir_.empty()) return;
+  {
+    std::lock_guard<std::mutex> lk(disk_mu_);
+    if (disk_stop_) return;
+    if (disk_index_.find(leaf->hash) != disk_index_.end()) return; // already on NVMe!
+    if (disk_save_q_.size() >= 16) disk_save_q_.pop_front();       // bounded backpressure!
+    disk_save_q_.push_back(std::move(leaf));
+  }
+  disk_cv_.notify_one();
+}
+
 bool PrefixRingCacheFB::configure_disk_tier(const std::string& dir, size_t max_disk_bytes) {
+  stop_background_io();
   if (dir.empty() || max_disk_bytes == 0) {
     disk_dir_.clear();
     max_disk_bytes_ = 0;
@@ -88,10 +210,33 @@ bool PrefixRingCacheFB::configure_disk_tier(const std::string& dir, size_t max_d
     std::fprintf(stderr, "[PrefixRing] warning: cannot access disk tier dir %s\n", dir.c_str());
     return false;
   }
-  disk_dir_ = dir;
-  max_disk_bytes_ = max_disk_bytes;
-  std::fprintf(stderr, "[PrefixRing] NVMe Tier-2 KV cache enabled: %s (budget %.1f GiB)\n",
-               disk_dir_.c_str(), max_disk_bytes_ / (1024.0 * 1024.0 * 1024.0));
+  {
+    std::lock_guard<std::mutex> lk(disk_mu_);
+    disk_dir_ = dir;
+    max_disk_bytes_ = max_disk_bytes;
+    disk_stop_ = false;
+    scan_disk_dir_locked();
+  }
+  disk_thread_ = std::thread(&PrefixRingCacheFB::disk_worker_loop, this);
+  std::fprintf(stderr, "[PrefixRing] NVMe Tier-2 KV cache enabled: %s (budget %.1f GiB, %zu indexed, %.1f MiB used, async DONTNEED)\n",
+               disk_dir_.c_str(), max_disk_bytes_ / (1024.0 * 1024.0 * 1024.0),
+               disk_index_.size(), used_disk_bytes_ / (1024.0 * 1024.0));
+  return true;
+}
+
+bool PrefixRingCacheFB::pin_last_leaf(int ttl_seconds) {
+  if (!has_last_touched_) return false;
+  auto it = leaves_.find(last_touched_hash_);
+  if (it == leaves_.end() || !it->second) return false;
+  it->second->pinned_until_ms = now_ms_steady() + static_cast<int64_t>(std::max(1, ttl_seconds)) * 1000LL;
+  it->second->hits = std::max<uint32_t>(it->second->hits, 2u);
+  if (!it->second->promoted) {
+    auto pit = lru_pos_.find(last_touched_hash_);
+    if (pit != lru_pos_.end()) q_a1in_.erase(pit->second);
+    it->second->promoted = true;
+    q_am_.push_front(last_touched_hash_);
+    lru_pos_[last_touched_hash_] = q_am_.begin();
+  }
   return true;
 }
 
@@ -171,15 +316,37 @@ void PrefixRingCacheFB::touch_lru(const Blake3Hash128& h) {
 }
 
 void PrefixRingCacheFB::evict_if_needed() {
+  const int64_t now_ms = now_ms_steady();
   while (used_ram_bytes_ > max_ram_bytes_ && (!q_a1in_.empty() || !q_am_.empty())) {
     Blake3Hash128 victim{};
+    bool found = false;
+    // Prefer unpinned A1in, then unpinned Am, then oldest Am if everything is pinned!
     if (!q_a1in_.empty() && (q_a1in_.size() * 4 >= (q_a1in_.size() + q_am_.size()) || q_am_.empty())) {
       victim = q_a1in_.back();
       q_a1in_.pop_back();
-    } else {
-      victim = q_am_.back();
-      q_am_.pop_back();
+      found = true;
+    } else if (!q_am_.empty()) {
+      for (auto rit = q_am_.rbegin(); rit != q_am_.rend(); ++rit) {
+        auto lit = leaves_.find(*rit);
+        if (lit == leaves_.end() || !lit->second || lit->second->pinned_until_ms <= now_ms) {
+          victim = *rit;
+          q_am_.erase(std::next(rit).base());
+          found = true;
+          break;
+        }
+      }
+      if (!found && !q_a1in_.empty()) {
+        victim = q_a1in_.back();
+        q_a1in_.pop_back();
+        found = true;
+      }
+      if (!found) {
+        victim = q_am_.back();
+        q_am_.pop_back();
+        found = true;
+      }
     }
+    if (!found) break;
     lru_pos_.erase(victim);
     auto it = leaves_.find(victim);
     if (it != leaves_.end()) {
@@ -261,6 +428,26 @@ bool PrefixRingCacheFB::save_to_disk(const PrefixLeafState& leaf) {
     ::unlink(tmp_path.c_str());
     return false;
   }
+  // Wave 55A: Evict written snapshot from Linux page cache (ZERO UMA bloat!) + update O(1) disk_index_ & LRU!
+  int fd = ::open(final_path.c_str(), O_RDONLY);
+  size_t fsz = 0;
+  if (fd >= 0) {
+    struct stat fst {};
+    if (::fstat(fd, &fst) == 0) fsz = static_cast<size_t>(fst.st_size);
+    ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    ::close(fd);
+  }
+  {
+    std::lock_guard<std::mutex> lk(disk_mu_);
+    auto it = disk_index_.find(leaf.hash);
+    if (it != disk_index_.end()) used_disk_bytes_ -= std::min(used_disk_bytes_, it->second.bytes);
+    int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    disk_index_[leaf.hash] = DiskEntry{fsz, now_ns};
+    used_disk_bytes_ += fsz;
+    evict_disk_if_needed_locked();
+  }
   stats_.disk_saves++;
   return true;
 }
@@ -329,6 +516,12 @@ std::shared_ptr<PrefixLeafState> PrefixRingCacheFB::load_from_disk(
     leaf->blocks[b] = blk;
     parent = blk;
   }
+  in.close();
+  int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd >= 0) {
+    ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    ::close(fd);
+  }
   return leaf;
 }
 
@@ -349,19 +542,35 @@ int PrefixRingCacheFB::lookup_longest(const std::vector<int32_t>& prompt_tokens,
     auto it = leaves_.find(hashes[b]);
     if (it != leaves_.end() && matches_tokens(*it->second, prompt_tokens, plen)) {
       touch_lru(hashes[b]);
+      last_touched_hash_ = hashes[b];
+      has_last_touched_ = true;
       out_leaf = it->second;
       stats_.ram_hits++;
       return plen;
     }
   }
-  // 2. Check NVMe Tier-2 persistent KV snapshots from longest down!
+  // 2. Check NVMe Tier-2 persistent KV snapshots via O(1) in-memory disk_index_ (0 syscalls on miss!)
   if (!disk_dir_.empty()) {
     for (int b = max_blks - 1; b >= 0; --b) {
+      bool on_disk = false;
+      {
+        std::lock_guard<std::mutex> lk(disk_mu_);
+        auto dit = disk_index_.find(hashes[b]);
+        if (dit != disk_index_.end()) {
+          on_disk = true;
+          dit->second.mtime_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::system_clock::now().time_since_epoch())
+                                     .count();
+        }
+      }
+      if (!on_disk) continue;
       int plen = (b + 1) * kBlockTokens;
       auto disk_leaf = load_from_disk(hashes[b], prompt_tokens, plen);
       if (disk_leaf) {
         stats_.disk_hits++;
         save_leaf(prompt_tokens, plen, disk_leaf);
+        last_touched_hash_ = hashes[b];
+        has_last_touched_ = true;
         out_leaf = disk_leaf;
         return plen;
       }
@@ -406,8 +615,11 @@ void PrefixRingCacheFB::save_leaf(const std::vector<int32_t>& prompt_tokens, int
     parent = leaf->blocks[b];
   }
 
-  // Persist to NVMe Tier-2 if configured
-  if (!disk_dir_.empty()) save_to_disk(*leaf);
+  // Persist asynchronously to NVMe Tier-2 (ZERO TTFT stall, POSIX_FADV_DONTNEED!)
+  if (!disk_dir_.empty()) enqueue_disk_save(leaf);
+
+  last_touched_hash_ = leaf->hash;
+  has_last_touched_ = true;
 
   if (max_ram_bytes_ == 0) return;
   auto old_it = leaves_.find(leaf->hash);

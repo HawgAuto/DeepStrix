@@ -1,5 +1,6 @@
 #include "dsv41_engine_fb.hpp"
 
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -43,6 +44,27 @@ static std::vector<int32_t> parse_ids_file(const std::string& path) {
   std::ostringstream ss;
   ss << f.rdbuf();
   return parse_ids(ss.str());
+}
+
+static void on_sigusr1(int) {
+  dsv41::g_dsv41_cancel_flag = 1;
+}
+
+static std::vector<int32_t> load_ids_bin(const std::string& bin_path, bool unlink_after) {
+  std::ifstream f(bin_path, std::ios::binary | std::ios::ate);
+  if (!f) throw std::runtime_error("Failed to open prompt bin: " + bin_path);
+  std::streamsize sz = f.tellg();
+  if (sz < 0 || (sz % 4) != 0) {
+    f.close();
+    if (unlink_after) ::unlink(bin_path.c_str());
+    throw std::runtime_error("Invalid prompt bin size: " + bin_path);
+  }
+  std::vector<int32_t> out(static_cast<size_t>(sz / 4));
+  f.seekg(0, std::ios::beg);
+  if (sz > 0) f.read(reinterpret_cast<char*>(out.data()), sz);
+  f.close();
+  if (unlink_after) ::unlink(bin_path.c_str());
+  return out;
 }
 
 static ImageSpanFB load_image_span_bin(int start_pos, int vh, int vw, int lh, int lw,
@@ -216,10 +238,18 @@ int main(int argc, char** argv) {
   engine.init(opts);
 
   if (worker_mode) {
+    // Wave 55A: Install async-signal-safe SIGUSR1 handler for instant client-abort / stop-sequence cancellation!
+    struct sigaction sa {};
+    sa.sa_handler = on_sigusr1;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    ::sigaction(SIGUSR1, &sa, nullptr);
+
     // Persistent line-oriented IPC worker for serve_dsv41.py (keeps ExpertCache, DSpark slab, Engram & PrefixKV hot!)
     // Protocol:
     //   stdout -> READY
-    //   stdin  <- REQ <max_new> <eos_id> <temp> <top_p> <top_k> <seed> <id0,id1,...>
+    //   stdin  <- REQ|REQ_BIN|REQ_VL|REQ_VL_BIN <max_new> <eos_id> <temp> <top_p> <top_k> <seed> ...
+    //   stdin  <- PIN_LAST [ttl_seconds]
     //   stdout -> TOK <id>   (streamed immediately per token)
     //   stdout -> DONE <prompt_tok> <prefix_hit> <gen_tok> <prefill_s> <decode_s> <avg_tok_per_pass>
     //   stdin  <- QUIT
@@ -229,6 +259,14 @@ int main(int argc, char** argv) {
     while (std::getline(std::cin, line)) {
       if (line.empty()) continue;
       if (line == "QUIT") break;
+      if (line.rfind("PIN_LAST", 0) == 0) {
+        int ttl = 300;
+        if (line.size() > 9) ttl = std::max(1, std::atoi(line.c_str() + 9));
+        engine.pin_last_prefix(ttl);
+        std::printf("OK_PIN\n");
+        std::fflush(stdout);
+        continue;
+      }
       if (line.rfind("REPO_INDEX ", 0) == 0) {
         std::string rpath = line.substr(11);
         bool ok = engine.load_repo_sam(rpath);
@@ -271,21 +309,24 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         continue;
       }
-      const bool is_req_vl = (line.rfind("REQ_VL ", 0) == 0);
-      if (!is_req_vl && line.rfind("REQ ", 0) != 0) {
+      const bool is_req_vl_bin = (line.rfind("REQ_VL_BIN ", 0) == 0);
+      const bool is_req_vl     = !is_req_vl_bin && (line.rfind("REQ_VL ", 0) == 0);
+      const bool is_req_bin    = !is_req_vl_bin && !is_req_vl && (line.rfind("REQ_BIN ", 0) == 0);
+      const bool is_req        = !is_req_vl_bin && !is_req_vl && !is_req_bin && (line.rfind("REQ ", 0) == 0);
+      if (!is_req_vl_bin && !is_req_vl && !is_req_bin && !is_req) {
         std::printf("ERR unknown_command\n");
         std::fflush(stdout);
         continue;
       }
       try {
-        std::istringstream iss(line.substr(is_req_vl ? 7 : 4));
+        const size_t cmd_len = is_req_vl_bin ? 11 : (is_req_bin ? 8 : (is_req_vl ? 7 : 4));
+        std::istringstream iss(line.substr(cmd_len));
         int req_max_new = 256;
         int32_t req_eos = Config::EOS_TOKEN_ID;
         Dsv41EngineFB::SamplingParams sp{};
         std::vector<ImageSpanFB> req_images;
-        std::string ids_csv;
         iss >> req_max_new >> req_eos >> sp.temperature >> sp.top_p >> sp.top_k >> sp.seed;
-        if (is_req_vl) {
+        if (is_req_vl || is_req_vl_bin) {
           int n_img = 0;
           iss >> n_img;
           for (int ii = 0; ii < n_img; ++ii) {
@@ -297,17 +338,27 @@ int main(int argc, char** argv) {
           std::string sep;
           iss >> sep; // "--"
         }
-        std::getline(iss, ids_csv);
-        auto req_ids = parse_ids(ids_csv);
+        std::vector<int32_t> req_ids;
+        if (is_req_bin || is_req_vl_bin) {
+          std::string tok_bin;
+          iss >> tok_bin;
+          req_ids = load_ids_bin(tok_bin, /*unlink_after=*/true);
+        } else {
+          std::string ids_csv;
+          std::getline(iss, ids_csv);
+          req_ids = parse_ids(ids_csv);
+        }
         if (req_ids.empty()) {
           std::printf("ERR empty_prompt\n");
           std::fflush(stdout);
           continue;
         }
+        Dsv41EngineFB::clear_cancel();
         auto st = engine.generate(req_ids, req_max_new, req_eos, [&](int32_t tok) {
           std::printf("TOK %d\n", tok);
           std::fflush(stdout);
         }, sp, req_images.empty() ? nullptr : &req_images);
+        Dsv41EngineFB::clear_cancel();
         std::printf("DONE %d %d %d %.6f %.6f %.4f\n",
                     st.prompt_tokens, st.prefix_hit_tokens, st.generated_tokens,
                     st.prefill_s, st.decode_s, st.avg_tokens_per_pass);

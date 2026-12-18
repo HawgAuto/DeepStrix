@@ -616,6 +616,8 @@ class FullBoxKernels {
   FbKernel k_vit_bias_act_;
   FbKernel k_vit_rope_2d_;
   FbKernel k_vit_sdpa_;
+  FbKernel k_vit_sdpa_wmma_;
+  FbKernel k_vit_sdpa_wmma_ozaki2_;
   FbKernel k_vit_swiglu_;
   FbKernel k_vit_unfold3x3_;
   FbKernel k_router_topk_vl_;

@@ -105,13 +105,16 @@ struct DSparkWeightsFB {
   FbBuf final_norm, markov_embed, markov_head, conf_proj;
 };
 
-// Wave 47: Native Lossless BF16 Vision Tower (deepseek_v41_vision 32L + 3x3 aligner, ~929 MiB lazy-loaded!)
+// Wave 47 + 55B: Native Lossless BF16 Vision Tower (deepseek_v41_vision 32L + 3x3 aligner, ZipFusion-12 -186.5 MiB UMA!)
 struct VisionBlockWeightsFB {
   FbBuf norm1;
   FbBuf wqkv_w, wqkv_b; // [3072, 1024], [3072] BF16
+  Bf16Zf12FB wqkv_w_zf12;
   FbBuf wo_w, wo_b;     // [1024, 1024], [1024] BF16
+  Bf16Zf12FB wo_w_zf12;
   FbBuf norm2;
   FbBuf mlp_w1, mlp_w2; // [5632, 1024], [1024, 2816] BF16
+  Bf16Zf12FB mlp_w1_zf12;
 };
 
 struct VisionWeightsFB {
@@ -121,7 +124,9 @@ struct VisionWeightsFB {
   VisionBlockWeightsFB blocks[Config::VISION_NUM_LAYERS];
   FbBuf norm;        // [1024] BF16
   FbBuf align_w1_w, align_w1_b; // [5120, 9216], [5120] BF16
+  Bf16Zf12FB align_w1_w_zf12;
   FbBuf align_w2_w, align_w2_b; // [5120, 5120], [5120] BF16
+  Bf16Zf12FB align_w2_w_zf12;
   std::vector<uint16_t> image_start;   // [5120] BF16 host copy for zero-latency span assembly
   std::vector<uint16_t> image_newline; // [5120] BF16
   std::vector<uint16_t> image_end;     // [5120] BF16
