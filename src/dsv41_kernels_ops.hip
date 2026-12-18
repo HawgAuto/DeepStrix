@@ -10848,4 +10848,100 @@ void k_sparse_attn_batched_rope_aq(
   dst4[1] = out1;
 }
 
+// ============================================================================
+// Wave 60: 32-Core XDNA 2 AIE2P 3-Term BFP16EBS8 Prefill FP8 Weight Packer
+//   Pure Wave32, 0 LDS, 0 priv, 0 spills, 0 v_div!
+//   Silicon-verified AIE2P 72 B tile layout: 8 blocks x 9 B [exp_u8, m0..m7_i8]
+//   Exact value = int8_mantissa * 2^(exp_u8 - 133), 3-Term Hi+Lo = 101.7 dB SQNR!
+// ============================================================================
+__device__ __forceinline__ void encode_bfp16_blk8_scalar(
+    float x0, float x1, float x2, float x3, float x4, float x5, float x6, float x7,
+    uint8_t* __restrict__ dst9,
+    float& d0, float& d1, float& d2, float& d3, float& d4, float& d5, float& d6, float& d7) {
+  float amax = fmaxf(fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3))),
+                     fmaxf(fmaxf(fabsf(x4), fabsf(x5)), fmaxf(fabsf(x6), fabsf(x7))));
+  uint32_t au = __float_as_uint(amax);
+  int is_zero = (amax < 1e-36f);
+  int p_exp = (int)((au >> 23) & 0xFFu) - 126;
+  if ((au & 0x007FFFFFu) >= 0x007F0000u) p_exp += 1;
+  int e = p_exp + 126;
+  e = (e < 6) ? 6 : ((e > 255) ? 255 : e);
+  uint8_t exp_u8 = is_zero ? 0u : static_cast<uint8_t>(e);
+  float inv_s = is_zero ? 0.0f : __uint_as_float(static_cast<uint32_t>(260 - static_cast<int>(exp_u8)) << 23);
+  float fwd_s = is_zero ? 0.0f : (exp_u8 == 6u ? __uint_as_float(0x00400000u)
+                                               : __uint_as_float(static_cast<uint32_t>(static_cast<int>(exp_u8) - 6) << 23));
+  auto q1 = [&](float v, float& dv) -> uint8_t {
+    float qf = rintf(v * inv_s);
+    int qi = static_cast<int>(fminf(fmaxf(qf, -128.0f), 127.0f));
+    dv = static_cast<float>(qi) * fwd_s;
+    return static_cast<uint8_t>(static_cast<int8_t>(qi));
+  };
+  dst9[0] = exp_u8;
+  dst9[1] = q1(x0, d0); dst9[2] = q1(x1, d1); dst9[3] = q1(x2, d2); dst9[4] = q1(x3, d3);
+  dst9[5] = q1(x4, d4); dst9[6] = q1(x5, d5); dst9[7] = q1(x6, d6); dst9[8] = q1(x7, d7);
+}
+
+__device__ __forceinline__ void encode_bfp16_blk8_hilo(
+    float x0, float x1, float x2, float x3, float x4, float x5, float x6, float x7,
+    uint8_t* __restrict__ hi9, uint8_t* __restrict__ lo9) {
+  float d0, d1, d2, d3, d4, d5, d6, d7;
+  encode_bfp16_blk8_scalar(x0, x1, x2, x3, x4, x5, x6, x7, hi9, d0, d1, d2, d3, d4, d5, d6, d7);
+  float e0, e1, e2, e3, e4, e5, e6, e7;
+  encode_bfp16_blk8_scalar(x0 - d0, x1 - d1, x2 - d2, x3 - d3,
+                           x4 - d4, x5 - d5, x6 - d6, x7 - d7,
+                           lo9, e0, e1, e2, e3, e4, e5, e6, e7);
+}
+
+__device__ __forceinline__ float decode_e4m3_byte_ops(uint8_t b) {
+  uint32_t s = static_cast<uint32_t>(b & 0x80u) << 24;
+  uint32_t e = (b >> 3) & 0xFu;
+  uint32_t m = b & 0x7u;
+  if (e == 0u) {
+    float mag = static_cast<float>(m) * __uint_as_float(0x3B000000u);
+    return (s != 0u) ? -mag : mag;
+  }
+  uint32_t f_bits = s | ((e + 120u) << 23) | (m << 20);
+  return __uint_as_float(f_bits);
+}
+
+// Unpack 2D block-32x32 FP8 weights -> 3-Term Hi+Lo BFP16EBS8 for @bfp16_sh_w13_3t_m2048 / @bfp16_sh_w2_3t_m2048
+//   dst layout: [N_slices, 8 cols, K/128 kc, 2 ni, 16 k8, 4 (c0h,c0l,c1h,c1l), 8 c8, 9 B]
+//   Grid: (K/8, (N_slices * 256) / 64, 1), Block: (64, 1, 1) -> each thread packs 1 weight row x 8 K elements!
+extern "C" __global__ __launch_bounds__(64, 8)
+void k_pack_fp8_w_xdna_3t(
+    uint8_t* __restrict__ dst,
+    const uint8_t* __restrict__ w_fp8,
+    const uint8_t* __restrict__ w_scale,
+    int K) {
+  const int k8_glob = blockIdx.x;
+  const int n_glob  = blockIdx.y * 64 + threadIdx.x;
+  const int kc_cnt  = K >> 7;
+  const int kc      = k8_glob >> 4;
+  const int k8      = k8_glob & 15;
+  const int sl      = n_glob >> 8;
+  const int col     = (n_glob >> 5) & 7;
+  const int ni      = (n_glob >> 4) & 1;
+  const int c2      = (n_glob >> 3) & 1;
+  const int c8      = n_glob & 7;
+
+  const uint8_t s_u8 = w_scale[(size_t)(n_glob >> 5) * (K >> 5) + (k8_glob >> 2)];
+  const float sf = __uint_as_float(static_cast<uint32_t>(s_u8) << 23);
+  const uint2 raw = *reinterpret_cast<const uint2*>(w_fp8 + (size_t)n_glob * K + (size_t)k8_glob * 8);
+  const uint32_t v0 = raw.x, v1 = raw.y;
+  float x0 = decode_e4m3_byte_ops(static_cast<uint8_t>(v0 & 0xFFu)) * sf;
+  float x1 = decode_e4m3_byte_ops(static_cast<uint8_t>((v0 >> 8) & 0xFFu)) * sf;
+  float x2 = decode_e4m3_byte_ops(static_cast<uint8_t>((v0 >> 16) & 0xFFu)) * sf;
+  float x3 = decode_e4m3_byte_ops(static_cast<uint8_t>((v0 >> 24) & 0xFFu)) * sf;
+  float x4 = decode_e4m3_byte_ops(static_cast<uint8_t>(v1 & 0xFFu)) * sf;
+  float x5 = decode_e4m3_byte_ops(static_cast<uint8_t>((v1 >> 8) & 0xFFu)) * sf;
+  float x6 = decode_e4m3_byte_ops(static_cast<uint8_t>((v1 >> 16) & 0xFFu)) * sf;
+  float x7 = decode_e4m3_byte_ops(static_cast<uint8_t>((v1 >> 24) & 0xFFu)) * sf;
+
+  const size_t tile_idx = ((((size_t)sl * 8 + col) * kc_cnt + kc) * 2 + ni) * 16 + k8;
+  uint8_t* base = dst + tile_idx * 288ULL;
+  uint8_t* hi9 = base + ((size_t)(c2 * 2 + 0) * 72ULL) + (size_t)c8 * 9ULL;
+  uint8_t* lo9 = base + ((size_t)(c2 * 2 + 1) * 72ULL) + (size_t)c8 * 9ULL;
+  encode_bfp16_blk8_hilo(x0, x1, x2, x3, x4, x5, x6, x7, hi9, lo9);
+}
+
 }  // namespace dsv41

@@ -331,6 +331,7 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
   k_comp_write_kv_idx_batched_   = fb.get_kernel(ex_ops, "k_comp_write_kv_idx_batched");
   k_idx_scores_batched_split_    = fb.get_kernel(ex_ops, "k_indexer_scores_batched_split");
   k_sparse_attn_batched_rope_aq_ = fb.get_kernel(ex_ops, "k_sparse_attn_batched_rope_aq");
+  k_pack_fp8_w_xdna_3t_          = fb.get_kernel(ex_ops, "k_pack_fp8_w_xdna_3t");
 
   // 4. 32-core AIE2P XDNA 2 NPU executables (compiled by loom-compile!)
   if (fb.has_npu()) {
@@ -346,9 +347,18 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
     k_npu_sh_w13_      = try_npu(build_dir + "/xdna/i8_pf512_128_5120x5120.xdna",  "i8_pf512_128_5120x5120");
     k_npu_sh_w2_       = try_npu(build_dir + "/xdna/i8_pf512_128_5120x2304.xdna",  "i8_pf512_128_5120x2304");
     k_npu_dec_router5_ = try_npu(build_dir + "/xdna/i8_dec8_2048x5120.xdna",       "i8_dec8_2048x5120");
-    std::fprintf(stderr, "[FullBoxKernels] Loaded XDNA2 AIE2P .xdna: wo_b=%d wq_b=%d sh13=%d sh2=%d router5=%d\n",
-                 (int)k_npu_wo_b_.valid(), (int)k_npu_wq_b_.valid(),
-                 (int)k_npu_sh_w13_.valid(), (int)k_npu_sh_w2_.valid(),
+    {
+      // Wave 60: Single-hwctx multi-entry 32-core BFP16EBS8 prefill PDI (~0.1 ms CP swap!)
+      std::string pf_path = build_dir + "/xdna/deepstrix_prefill_8col.xdna";
+      if (FILE* f = std::fopen(pf_path.c_str(), "rb")) {
+        std::fclose(f);
+        FbExec* ex_pf = fb.load_npu_xdna(pf_path);
+        k_npu_sh_w13_3t_ = fb.get_kernel(ex_pf, "bfp16_sh_w13_3t_m2048");
+        k_npu_sh_w2_3t_  = fb.get_kernel(ex_pf, "bfp16_sh_w2_3t_m2048");
+      }
+    }
+    std::fprintf(stderr, "[FullBoxKernels] Loaded XDNA2 AIE2P .xdna: sh13_3t=%d sh2_3t=%d router5=%d\n",
+                 (int)k_npu_sh_w13_3t_.valid(), (int)k_npu_sh_w2_3t_.valid(),
                  (int)k_npu_dec_router5_.valid());
   }
 }
@@ -2528,6 +2538,22 @@ uint64_t FullBoxKernels::npu_pack_x_dec8_sig(const FbBuf& dst_x, const FbBuf& ou
   int32_t c[2] = {T, K};
   return fb_->dispatch_gpu_signal(k_npu_pack_dec8_, 8, 1, 1, 256, 1, 1, refs, 3, c, sizeof(c),
                                   nullptr, 0, fb_->sem_pack(), fb_->v_pack());
+}
+
+void FullBoxKernels::pack_fp8_w_xdna_3t(
+    const FbBuf& dst, size_t dst_off, const FbBuf& w_fp8, const FbBuf& w_scale, int n_slices, int K) {
+  const size_t N = static_cast<size_t>(n_slices) * 256ULL;
+  const size_t dst_bytes = static_cast<size_t>(n_slices) * 8ULL * static_cast<size_t>(K >> 7) * 9216ULL;
+  iree_hal_buffer_ref_t refs[3] = {
+      dst.ref(dst_off, dst_bytes),
+      w_fp8.ref(0, N * static_cast<size_t>(K)),
+      w_scale.ref(0, (N >> 5) * static_cast<size_t>(K >> 5))};
+  #pragma pack(push, 1)
+  struct { int32_t K; } c{K};
+  #pragma pack(pop)
+  fb_->dispatch_gpu(k_pack_fp8_w_xdna_3t_,
+                    static_cast<uint32_t>(K >> 3), static_cast<uint32_t>(N / 64ULL), 1u, 64u, 1u, 1u,
+                    refs, 3, &c, sizeof(c));
 }
 
 }  // namespace dsv41

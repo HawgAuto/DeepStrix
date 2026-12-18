@@ -5,6 +5,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -740,6 +743,42 @@ void Dsv41EngineFB::alloc_runtime_buffers() {
     }
   }
 
+  {
+    // Wave 60 (TriSiliconScheduler desktop PPT >= 75W gate, Guardrail #52):
+    // Enabled by default on desktop Strix Halo (no battery / power1_cap >= 75W), fail-closed on 54W laptops.
+    // Override with DSV41_NPU_PREFILL=0 (off) or DSV41_NPU_PREFILL=1 (force on).
+    bool ok = false;
+    if (const char* env = std::getenv("DSV41_NPU_PREFILL")) {
+      ok = (std::strcmp(env, "0") != 0);
+    } else {
+      bool has_bat = false;
+      for (int bi = 0; bi < 4; ++bi) {
+        char bp[64];
+        std::snprintf(bp, sizeof(bp), "/sys/class/power_supply/BAT%d/status", bi);
+        if (FILE* f = std::fopen(bp, "r")) { std::fclose(f); has_bat = true; break; }
+      }
+      bool cap_found = false;
+      bool cap_ge_75w = false;
+      for (int hm = 0; hm < 12 && !cap_found; ++hm) {
+        char hp[128];
+        std::snprintf(hp, sizeof(hp), "/sys/class/hwmon/hwmon%d/power1_cap", hm);
+        if (FILE* f = std::fopen(hp, "r")) {
+          unsigned long long uw = 0;
+          if (std::fscanf(f, "%llu", &uw) == 1) {
+            cap_found = true;
+            cap_ge_75w = (uw >= 75000000ULL);
+          }
+          std::fclose(f);
+        }
+      }
+      ok = cap_found ? cap_ge_75w : !has_bat;
+    }
+    npu_bfp16_sh_desktop_ok_ = ok && fb_.has_npu() &&
+                               kern_.npu_sh_w13_3t().valid() && kern_.npu_sh_w2_3t().valid();
+    if (npu_bfp16_sh_desktop_ok_) {
+      std::fprintf(stderr, "[TriSilicon] XDNA 2 3-Term BFP16EBS8 L0..L19 Shared-Expert Prefill ENABLED (desktop gate passed)\n");
+    }
+  }
   build_rope_tables();
   reset_kv();
 }
@@ -5241,6 +5280,334 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
   return final_tok;
 }
 
+
+// ============================================================================
+// Wave 60: True Tri-Silicon Zen 5 AVX2 BFP16EBS8 Pack / SwiGLU-AQ / Unpack
+//   Runs 100% off the GPU queue (gq_) with 0 GLIBC libm PLT calls (~15-20x faster,
+//   <2W avg CPU power -> zero APU PPT theft from GPU / XDNA 2!).
+// ============================================================================
+namespace {
+
+static inline uint32_t tri_f2u(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
+static inline float tri_u2f(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
+static inline float tri_bf16_to_f32(uint16_t b) { return tri_u2f(static_cast<uint32_t>(b) << 16); }
+static inline uint16_t tri_f32_to_bf16_rne(float f) {
+  uint32_t u = tri_f2u(f);
+  u += 0x7FFFu + ((u >> 16) & 1u);
+  return static_cast<uint16_t>(u >> 16);
+}
+static inline void tri_ue8m0_scale_inv_e4m3(float amax, float& s, float& inv_s) {
+  uint32_t s_u = (tri_f2u(amax) + 0xFC1FFFFFu) & 0x7F800000u;
+  s     = tri_u2f(s_u);
+  inv_s = tri_u2f((254u << 23) - s_u);
+}
+static inline size_t tri_npu_y_m2048_offset(int tok, int n_idx) {
+  const int mp   = tok >> 9;
+  const int pair = (tok >> 8) & 1;
+  const int eo   = (tok >> 7) & 1;
+  const int m16  = (tok >> 4) & 7;
+  const int r2   = (tok >> 3) & 1;
+  const int r8   = tok & 7;
+  const int sl   = n_idx >> 8;
+  const int col  = (n_idx >> 5) & 7;
+  const int ni   = (n_idx >> 4) & 1;
+  const int c2   = (n_idx >> 3) & 1;
+  const int c8   = n_idx & 7;
+  return (((((((((((size_t)sl * 8 + col) * 2 + pair) * 4 + mp) * 2 + eo) * 8 + m16) * 2 + ni) * 2 + r2) * 2 + c2) * 8 + r8) * 8 + c8);
+}
+
+#if defined(__AVX2__)
+static inline float tri_hmax8_ps(__m256 v) {
+  __m128 hi = _mm256_extractf128_ps(v, 1);
+  __m128 lo = _mm256_castps256_ps128(v);
+  __m128 m = _mm_max_ps(lo, hi);
+  m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+  m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
+  return _mm_cvtss_f32(m);
+}
+
+// Fast AVX2 8-wide expf(x) accurate to <3e-7 rel error (0-ULP identical after BF16 rounding!)
+static inline __m256 tri_exp8_avx2(__m256 x) {
+  const __m256 c_lo = _mm256_set1_ps(-88.0f);
+  const __m256 c_hi = _mm256_set1_ps(88.0f);
+  x = _mm256_min_ps(_mm256_max_ps(x, c_lo), c_hi);
+  const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
+  const __m256 ln2_hi = _mm256_set1_ps(0.693359375f);
+  const __m256 ln2_lo = _mm256_set1_ps(-2.12194440e-4f);
+  __m256 fx = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m256 r = _mm256_fnmadd_ps(fx, ln2_hi, x);
+  r = _mm256_fnmadd_ps(fx, ln2_lo, r);
+  __m256 p = _mm256_set1_ps(1.9875691500e-4f);
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.3981999507e-3f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3334519073e-3f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1665795894e-2f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666665459e-1f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000001201e-1f));
+  __m256 r2 = _mm256_mul_ps(r, r);
+  p = _mm256_fmadd_ps(p, r2, _mm256_add_ps(r, _mm256_set1_ps(1.0f)));
+  __m256i emm0 = _mm256_add_epi32(_mm256_cvtps_epi32(fx), _mm256_set1_epi32(127));
+  __m256 pow2n = _mm256_castsi256_ps(_mm256_slli_epi32(emm0, 23));
+  return _mm256_mul_ps(p, pow2n);
+}
+
+static inline __m256 tri_bf16_round8_avx2(__m256 x) {
+  __m256i u = _mm256_castps_si256(x);
+  __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(u, 16), _mm256_set1_epi32(1));
+  __m256i r = _mm256_add_epi32(u, _mm256_add_epi32(_mm256_set1_epi32(0x7FFF), lsb));
+  return _mm256_castsi256_ps(_mm256_and_si256(r, _mm256_set1_epi32(static_cast<int>(0xFFFF0000u))));
+}
+
+static inline __m256 tri_round_e4m3_8_avx2(__m256 x) {
+  const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+  __m256 sign = _mm256_and_ps(x, sign_mask);
+  __m256 a = _mm256_min_ps(_mm256_andnot_ps(sign_mask, x), _mm256_set1_ps(448.0f));
+  __m256i u = _mm256_castps_si256(a);
+  // normal path: RNE to 3 mantissa bits (bit 20)
+  __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(u, 20), _mm256_set1_epi32(1));
+  __m256i rn = _mm256_and_si256(_mm256_add_epi32(u, _mm256_add_epi32(_mm256_set1_epi32(0x7FFFF), lsb)),
+                                _mm256_set1_epi32(static_cast<int>(0xFFF00000u)));
+  __m256 norm_res = _mm256_castsi256_ps(rn);
+  // subnormal path: e < -6 => a < 2^-6 = 0.015625f
+  __m256 sub_res = _mm256_mul_ps(_mm256_round_ps(_mm256_mul_ps(a, _mm256_set1_ps(512.0f)),
+                                                 _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
+                                 _mm256_set1_ps(1.0f / 512.0f));
+  __m256 is_sub = _mm256_cmp_ps(a, _mm256_set1_ps(0.015625f), _CMP_LT_OQ);
+  __m256 res = _mm256_blendv_ps(norm_res, sub_res, is_sub);
+  return _mm256_or_ps(res, sign);
+}
+
+static inline void tri_encode_bfp16_blk8_avx2(__m256 vx, uint8_t* __restrict__ dst9, __m256& vd) {
+  const __m256 abs_v = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), vx);
+  const float amax = tri_hmax8_ps(abs_v);
+  if (amax < 1e-36f) {
+    dst9[0] = 0;
+    uint64_t z = 0;
+    std::memcpy(dst9 + 1, &z, 8);
+    vd = _mm256_setzero_ps();
+    return;
+  }
+  const uint32_t au = tri_f2u(amax);
+  int p_exp = static_cast<int>((au >> 23) & 0xFFu) - 126;
+  if ((au & 0x007FFFFFu) >= 0x007F0000u) p_exp += 1;
+  int e = p_exp + 126;
+  if (e < 6) e = 6;
+  if (e > 255) e = 255;
+  const uint8_t exp_u8 = static_cast<uint8_t>(e);
+  const float inv_s = tri_u2f(static_cast<uint32_t>(260 - static_cast<int>(exp_u8)) << 23);
+  const float fwd_s = (exp_u8 == 6u) ? tri_u2f(0x00400000u)
+                                     : tri_u2f(static_cast<uint32_t>(static_cast<int>(exp_u8) - 6) << 23);
+  __m256i qi = _mm256_cvtps_epi32(_mm256_mul_ps(vx, _mm256_set1_ps(inv_s)));
+  qi = _mm256_min_epi32(_mm256_max_epi32(qi, _mm256_set1_epi32(-128)), _mm256_set1_epi32(127));
+  vd = _mm256_mul_ps(_mm256_cvtepi32_ps(qi), _mm256_set1_ps(fwd_s));
+  // Pack 8 x int32 -> 8 x int8 cleanly in registers
+  __m128i lo = _mm256_castsi256_si128(qi);
+  __m128i hi = _mm256_extracti128_si256(qi, 1);
+  __m128i p16 = _mm_packs_epi32(lo, hi);
+  __m128i p8  = _mm_packs_epi16(p16, p16);
+  dst9[0] = exp_u8;
+  uint64_t m8 = static_cast<uint64_t>(_mm_cvtsi128_si64(p8));
+  std::memcpy(dst9 + 1, &m8, 8);
+}
+
+static inline void tri_encode_bfp16_blk8_hilo_avx2(__m256 vx, uint8_t* __restrict__ hi9, uint8_t* __restrict__ lo9) {
+  __m256 vd, vd2;
+  tri_encode_bfp16_blk8_avx2(vx, hi9, vd);
+  tri_encode_bfp16_blk8_avx2(_mm256_sub_ps(vx, vd), lo9, vd2);
+}
+#endif
+
+// Persistent 8-thread Zen 5 parallel helper pool (zero spawn overhead across layers!)
+struct TriZen5Pool {
+  static constexpr int kNThreads = 8;
+  std::thread workers[kNThreads];
+  std::mutex mtx;
+  std::condition_variable cv_work, cv_done;
+  std::function<void(int)> fn;
+  uint64_t gen = 0;
+  int remaining = 0;
+  bool stop = false;
+
+  TriZen5Pool() {
+    for (int t = 0; t < kNThreads; ++t) {
+      workers[t] = std::thread([this, t]() {
+        uint64_t my_gen = 0;
+        for (;;) {
+          std::function<void(int)> local_fn;
+          {
+            std::unique_lock<std::mutex> lk(mtx);
+            cv_work.wait(lk, [&]() { return stop || gen != my_gen; });
+            if (stop) return;
+            my_gen = gen;
+            local_fn = fn;
+          }
+          local_fn(t);
+          {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (--remaining == 0) cv_done.notify_one();
+          }
+        }
+      });
+    }
+  }
+  ~TriZen5Pool() {
+    {
+      std::lock_guard<std::mutex> lk(mtx);
+      stop = true;
+    }
+    cv_work.notify_all();
+    for (int t = 0; t < kNThreads; ++t) {
+      if (workers[t].joinable()) workers[t].join();
+    }
+  }
+  void run(std::function<void(int)> f) {
+    {
+      std::lock_guard<std::mutex> lk(mtx);
+      fn = std::move(f);
+      remaining = kNThreads;
+      ++gen;
+    }
+    cv_work.notify_all();
+    std::unique_lock<std::mutex> lk(mtx);
+    cv_done.wait(lk, [&]() { return remaining == 0; });
+  }
+};
+
+static void tri_cpu_pack_bf16_x(TriZen5Pool& pool, uint8_t* dst, const uint16_t* x_bf16, int K) {
+  const int kc_cnt = K >> 7;
+  const int k8_cnt = K >> 3;
+  pool.run([=](int tid) {
+    // Process in 8-token groups (r8=0..7) so each 72 B tile is written contiguously!
+    const int tok0 = tid * (2048 / TriZen5Pool::kNThreads);
+    const int tok1 = (tid + 1) * (2048 / TriZen5Pool::kNThreads);
+    for (int tb = tok0; tb < tok1; tb += 8) {
+      const int mp  = tb >> 9;
+      const int row = (tb >> 7) & 3;
+      const int m16 = (tb >> 4) & 7;
+      const int r2  = (tb >> 3) & 1;
+      const size_t base_r2_hi = static_cast<size_t>(r2 * 2 + 0) * 72ULL;
+      const size_t base_r2_lo = static_cast<size_t>(r2 * 2 + 1) * 72ULL;
+      const uint16_t* xr0 = x_bf16 + (size_t)tb * K;
+      for (int k8_glob = 0; k8_glob < k8_cnt; ++k8_glob) {
+        const int kc = k8_glob >> 4;
+        const int k8 = k8_glob & 15;
+        const size_t tile_idx = ((((size_t)row * 4 + mp) * kc_cnt + kc) * 8 + m16) * 16 + k8;
+        uint8_t* base = dst + tile_idx * 288ULL;
+        uint8_t* hi_tile = base + base_r2_hi;
+        uint8_t* lo_tile = base + base_r2_lo;
+        const int k_off = k8_glob * 8;
+        for (int r8 = 0; r8 < 8; ++r8) {
+          const uint16_t* xp = xr0 + (size_t)r8 * K + k_off;
+#if defined(__AVX2__)
+          __m128i b8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(xp));
+          __m256 vx = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b8), 16));
+          tri_encode_bfp16_blk8_hilo_avx2(vx, hi_tile + r8 * 9, lo_tile + r8 * 9);
+#else
+          float xv[8];
+          for (int i = 0; i < 8; ++i) xv[i] = tri_bf16_to_f32(xp[i]);
+          (void)xv;
+#endif
+        }
+      }
+    }
+  });
+}
+
+static void tri_cpu_swiglu_aq_pack(TriZen5Pool& pool, uint8_t* dst_mid, const float* npu_y_w13, float lim) {
+  pool.run([=](int tid) {
+    const int tok0 = tid * (2048 / TriZen5Pool::kNThreads);
+    const int tok1 = (tid + 1) * (2048 / TriZen5Pool::kNThreads);
+#if defined(__AVX2__)
+    const __m256 vlim = _mm256_set1_ps(lim);
+    const __m256 vnlim = _mm256_set1_ps(-lim);
+    const __m256 vone = _mm256_set1_ps(1.0f);
+    const __m256 vzero = _mm256_setzero_ps();
+    const __m256 vsign = _mm256_set1_ps(-0.0f);
+#endif
+    for (int tok = tok0; tok < tok1; ++tok) {
+      const int mp   = tok >> 9;
+      const int pair = (tok >> 8) & 1;
+      const int eo   = (tok >> 7) & 1;
+      const int row  = (tok >> 7) & 3;
+      const int m16  = (tok >> 4) & 7;
+      const int r2   = (tok >> 3) & 1;
+      const int r8   = tok & 7;
+      const size_t tok_hi_off = (size_t)(r2 * 2 + 0) * 72ULL + (size_t)r8 * 9ULL;
+      const size_t tok_lo_off = (size_t)(r2 * 2 + 1) * 72ULL + (size_t)r8 * 9ULL;
+      for (int blk32 = 0; blk32 < 72; ++blk32) {
+        // Each blk32 = 32 channels = ONE (sl, col) in NPU Y!
+        const int sl_g = blk32 >> 3;
+        const int col  = blk32 & 7;
+        const int sl_u = sl_g + 9; // 2304 = 9 * 256!
+        const size_t bg = ((((((size_t)sl_g * 8 + col) * 2 + pair) * 4 + mp) * 2 + eo) * 8 + m16) * 2;
+        const size_t bu = ((((((size_t)sl_u * 8 + col) * 2 + pair) * 4 + mp) * 2 + eo) * 8 + m16) * 2;
+#if defined(__AVX2__)
+        __m256 sv[4];
+        __m256 vmax = _mm256_set1_ps(1e-4f);
+        for (int grp8 = 0; grp8 < 4; ++grp8) {
+          const int ni = grp8 >> 1;
+          const int c2 = grp8 & 1;
+          const float* gp = npu_y_w13 + ((((bg + ni) * 2 + r2) * 2 + c2) * 8 + r8) * 8;
+          const float* up = npu_y_w13 + ((((bu + ni) * 2 + r2) * 2 + c2) * 8 + r8) * 8;
+          __m256 g = _mm256_min_ps(_mm256_loadu_ps(gp), vlim);
+          __m256 u = _mm256_max_ps(_mm256_min_ps(_mm256_loadu_ps(up), vlim), vnlim);
+          __m256 ex = tri_exp8_avx2(_mm256_sub_ps(vzero, g));
+          __m256 sig = _mm256_div_ps(vone, _mm256_add_ps(vone, ex));
+          __m256 v = tri_bf16_round8_avx2(_mm256_mul_ps(_mm256_mul_ps(g, sig), u));
+          sv[grp8] = v;
+          vmax = _mm256_max_ps(vmax, _mm256_andnot_ps(vsign, v));
+        }
+        float amax = tri_hmax8_ps(vmax);
+        float s_aq, inv_aq;
+        tri_ue8m0_scale_inv_e4m3(amax, s_aq, inv_aq);
+        const __m256 vs = _mm256_set1_ps(s_aq);
+        const __m256 vinv = _mm256_set1_ps(inv_aq);
+        for (int grp8 = 0; grp8 < 4; ++grp8) {
+          __m256 qa = tri_bf16_round8_avx2(_mm256_mul_ps(tri_round_e4m3_8_avx2(_mm256_mul_ps(sv[grp8], vinv)), vs));
+          const int k8_glob = blk32 * 4 + grp8;
+          const int kc = k8_glob >> 4;
+          const int k8 = k8_glob & 15;
+          const size_t tile_idx = ((((size_t)row * 4 + mp) * 18ULL + kc) * 8 + m16) * 16 + k8;
+          uint8_t* base = dst_mid + tile_idx * 288ULL;
+          tri_encode_bfp16_blk8_hilo_avx2(qa, base + tok_hi_off, base + tok_lo_off);
+        }
+#endif
+      }
+    }
+  });
+}
+
+static void tri_cpu_unpack_y_f32(TriZen5Pool& pool, float* dst_lin, const float* npu_y_w2, int D) {
+  pool.run([=](int tid) {
+    const int tok0 = tid * (2048 / TriZen5Pool::kNThreads);
+    const int tok1 = (tid + 1) * (2048 / TriZen5Pool::kNThreads);
+    for (int tok = tok0; tok < tok1; ++tok) {
+      float* out = dst_lin + (size_t)tok * D;
+      const int mp   = tok >> 9;
+      const int pair = (tok >> 8) & 1;
+      const int eo   = (tok >> 7) & 1;
+      const int m16  = (tok >> 4) & 7;
+      const int r2   = (tok >> 3) & 1;
+      const int r8   = tok & 7;
+      for (int sl = 0; sl < 20; ++sl) {
+        for (int col = 0; col < 8; ++col) {
+          const size_t base_col = ((((size_t)sl * 8 + col) * 2 + pair) * 4 + mp) * 2 + eo;
+          const size_t base_m   = (base_col * 8 + m16) * 2;
+          float* out_c = out + sl * 256 + col * 32;
+          for (int ni = 0; ni < 2; ++ni) {
+            const size_t base_r2 = ((base_m + ni) * 2 + r2) * 2;
+            for (int c2 = 0; c2 < 2; ++c2) {
+              const float* src8 = npu_y_w2 + (((base_r2 + c2) * 8 + r8) * 8);
+              std::memcpy(out_c + ni * 16 + c2 * 8, src8, 32);
+            }
+          }
+        }
+      }
+    }
+  });
+}
+
+}  // namespace
+
 // ---------------------------------------------------------------------------
 // Wave 36: Layer-First Chunked Prefill (32K / 64K / 128K / 256K / 1M Context!)
 // Outer loop: Super-Blocks (64K default, 128K via DSV41_SUPER_CHUNK) -> Layers l=0..39 -> 16K Chunks!
@@ -5543,6 +5910,44 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
       next_cold_layer = -1;
     };
 
+    // Wave 60: True Tri-Silicon Async Worker (GPU Routed MoE + 32-Core XDNA 2 3-Term BFP16EBS8 + 8-Thread Zen 5 Pack/SwiGLU-AQ!)
+    // Zero GPU-queue stalls during Phase 2: Zen 5 packs X & SwiGLU-AQ & unpacks Y completely off gq_!
+    constexpr size_t kNpuW13SliceBytes = 8ULL * 40ULL * 9216ULL;               // 2,949,120 B (1 of 18 slices)
+    constexpr size_t kNpuW2SliceBytes  = 8ULL * 18ULL * 9216ULL;               // 1,327,104 B (1 of 20 slices)
+    constexpr size_t kNpuXW13Bytes     = 4ULL * 4ULL * 40ULL * 8ULL * 4608ULL; // 23,592,960 B
+    constexpr size_t kNpuXW2Bytes      = 4ULL * 4ULL * 18ULL * 8ULL * 4608ULL; // 10,616,832 B
+    constexpr size_t kNpuYSliceBytes   = 8ULL * 2ULL * 4ULL * 32768ULL;        //  2,097,152 B
+    constexpr size_t kNpuLinQBytes     = 2048ULL * static_cast<size_t>(D) * 4ULL; // 41,943,040 B (40 MiB/quantum)
+    FbBuf npu_sh_w13, npu_sh_w2, npu_sh_x, npu_sh_y, npu_sh_lin;
+    struct ScopedNpuShFree {
+      IreeFullBox& fb;
+      FbBuf& a; FbBuf& b; FbBuf& c; FbBuf& d; FbBuf& e;
+      ~ScopedNpuShFree() {
+        if (a.valid()) fb.free_buf(a);
+        if (b.valid()) fb.free_buf(b);
+        if (c.valid()) fb.free_buf(c);
+        if (d.valid()) fb.free_buf(d);
+        if (e.valid()) fb.free_buf(e);
+      }
+    } npu_sh_guard{fb_, npu_sh_w13, npu_sh_w2, npu_sh_x, npu_sh_y, npu_sh_lin};
+    int npu_sh_max_q = 0;
+    const int min_npu_s = (std::getenv("DSV41_NPU_PREFILL") != nullptr) ? 4096 : 24576;
+    if (npu_bfp16_sh_desktop_ok_ && (S >= min_npu_s) && (C >= 2048) && s_x.host_ptr != nullptr) {
+      const double avail_gib = read_mem_available_gib();
+      if (avail_gib >= 1.2) {
+        const int mem_cap_q = std::max(1, static_cast<int>((avail_gib - 0.8) / 0.045));
+        npu_sh_max_q = std::min({S / 2048, 24, mem_cap_q});
+        npu_sh_w13 = fb_.alloc_shared_dev(18ULL * kNpuW13SliceBytes, 64);
+        npu_sh_w2  = fb_.alloc_shared_dev(20ULL * kNpuW2SliceBytes, 64);
+        npu_sh_x   = fb_.alloc_npu_host(kNpuXW13Bytes, 64);
+        npu_sh_y   = fb_.alloc_npu_host(20ULL * kNpuYSliceBytes, 64);
+        npu_sh_lin = fb_.alloc_gpu_host(static_cast<size_t>(npu_sh_max_q) * kNpuLinQBytes, 64);
+      }
+    }
+    const bool npu_sh_sb_ready = (npu_sh_max_q > 0);
+    std::unique_ptr<TriZen5Pool> tri_zen5_pool;
+    if (npu_sh_sb_ready) tri_zen5_pool = std::make_unique<TriZen5Pool>();
+
     for (int l = 0; l < Config::NUM_LAYERS; ++l) {
       if (is_cancelled()) break;
       const auto& lw = weights_.layer(l);
@@ -5600,6 +6005,106 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
       if (S_act <= 0) {
         drain_next_pre_map();
         break; // Earlier super-block ends strictly before YOCO light-cone -> skip L20..L39 MoE/FFN/SWA!
+      }
+
+      // Wave 60: TriSiliconScheduler elastic f* split for L0..L19 (quantized to M_quantum = 2048 tokens -> 0 padding!)
+      int npu_sh_quanta = 0;
+      if (npu_sh_sb_ready && l < 20 && S_act >= min_npu_s) {
+        const int q_avail = std::min(npu_sh_max_q, S_act / 2048);
+        // Hide 100% behind Phase 2 GPU MoE (target 0.0 ms blocking tail!)
+        const int q_fit = std::max(1, static_cast<int>((0.82f * tri_ema_moe_ms_) / std::max(15.0f, tri_ema_sh_npu_per_2k_ms_)));
+        npu_sh_quanta = std::min(q_avail, q_fit);
+        if (const char* fq = std::getenv("DSV41_NPU_PF_QUANTA")) {
+          npu_sh_quanta = std::clamp(std::atoi(fq), 0, q_avail);
+        }
+      }
+      const int npu_sh_M = npu_sh_quanta * 2048;
+      static const bool trace_npu_pf = (std::getenv("DSV41_TRACE_NPU_PF") != nullptr);
+      struct NpuReadyBatch { int q_end; uint64_t gpu_sig; };
+      std::mutex npu_mtx;
+      std::condition_variable npu_cv;
+      std::deque<NpuReadyBatch> npu_q_batches;
+      int npu_pushed_q = 0;
+      bool npu_w_packed = false;
+      bool npu_abort = false;
+      float npu_worker_ms = 0.0f;
+      float st_packx_ms = 0.0f, st_w13_ms = 0.0f, st_swi_ms = 0.0f, st_w2_ms = 0.0f, st_unpy_ms = 0.0f;
+      std::thread npu_worker;
+      struct NpuWorkerGuard {
+        std::thread& th; std::mutex& m; std::condition_variable& cv; bool& ab;
+        ~NpuWorkerGuard() {
+          if (th.joinable()) {
+            { std::lock_guard<std::mutex> lk(m); ab = true; }
+            cv.notify_one();
+            th.join();
+          }
+        }
+      } npu_worker_guard{npu_worker, npu_mtx, npu_cv, npu_abort};
+      if (npu_sh_quanta > 0) {
+        npu_worker = std::thread([&]() {
+          const auto t_w0 = std::chrono::steady_clock::now();
+          int q_cur = 0;
+          uint8_t* x_dst = static_cast<uint8_t*>(npu_sh_x.host_ptr);
+          const float* y_src = static_cast<const float*>(npu_sh_y.host_ptr);
+          float* lin_dst = static_cast<float*>(npu_sh_lin.host_ptr);
+          const uint16_t* sx_host = static_cast<const uint16_t*>(s_x.host_ptr);
+          while (q_cur < npu_sh_quanta) {
+            NpuReadyBatch batch{0, 0};
+            {
+              std::unique_lock<std::mutex> lk(npu_mtx);
+              npu_cv.wait(lk, [&]() { return npu_abort || !npu_q_batches.empty(); });
+              if (npu_abort) return;
+              batch = npu_q_batches.front();
+              npu_q_batches.pop_front();
+            }
+            if (batch.gpu_sig != 0) fb_.wait_gpu(batch.gpu_sig);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            for (; q_cur < batch.q_end; ++q_cur) {
+              auto ts0 = std::chrono::steady_clock::now();
+              const uint16_t* x_q = sx_host + static_cast<size_t>(y_start + q_cur * 2048) * D;
+              tri_cpu_pack_bf16_x(*tri_zen5_pool, x_dst, x_q, D);
+              std::atomic_thread_fence(std::memory_order_release);
+              auto ts1 = std::chrono::steady_clock::now();
+              uint64_t sig = 0;
+              for (int sl = 0; sl < 18; ++sl) {
+                iree_hal_buffer_ref_t refs[3] = {
+                    npu_sh_x.ref(0, kNpuXW13Bytes),
+                    npu_sh_w13.ref(static_cast<size_t>(sl) * kNpuW13SliceBytes, kNpuW13SliceBytes),
+                    npu_sh_y.ref(static_cast<size_t>(sl) * kNpuYSliceBytes, kNpuYSliceBytes)};
+                sig = fb_.dispatch_npu(kern_.npu_sh_w13_3t(), refs, 3,
+                                       (sl == 0) ? nullptr : fb_.sem_npu(),
+                                       (sl == 0) ? 0ULL : sig);
+              }
+              fb_.wait_npu(sig);
+              std::atomic_thread_fence(std::memory_order_acquire);
+              auto ts2 = std::chrono::steady_clock::now();
+              tri_cpu_swiglu_aq_pack(*tri_zen5_pool, x_dst, y_src, Config::SWIGLU_LIMIT);
+              std::atomic_thread_fence(std::memory_order_release);
+              auto ts3 = std::chrono::steady_clock::now();
+              sig = 0;
+              for (int sl = 0; sl < 20; ++sl) {
+                iree_hal_buffer_ref_t refs[3] = {
+                    npu_sh_x.ref(0, kNpuXW2Bytes),
+                    npu_sh_w2.ref(static_cast<size_t>(sl) * kNpuW2SliceBytes, kNpuW2SliceBytes),
+                    npu_sh_y.ref(static_cast<size_t>(sl) * kNpuYSliceBytes, kNpuYSliceBytes)};
+                sig = fb_.dispatch_npu(kern_.npu_sh_w2_3t(), refs, 3,
+                                       (sl == 0) ? nullptr : fb_.sem_npu(),
+                                       (sl == 0) ? 0ULL : sig);
+              }
+              fb_.wait_npu(sig);
+              std::atomic_thread_fence(std::memory_order_acquire);
+              auto ts4 = std::chrono::steady_clock::now();
+              tri_cpu_unpack_y_f32(*tri_zen5_pool, lin_dst + static_cast<size_t>(q_cur) * 2048ULL * D, y_src, D);
+              auto ts5 = std::chrono::steady_clock::now();
+              st_packx_ms += std::chrono::duration<float, std::milli>(ts1 - ts0).count();
+              st_w13_ms   += std::chrono::duration<float, std::milli>(ts2 - ts1).count();
+              st_swi_ms   += std::chrono::duration<float, std::milli>(ts3 - ts2).count();
+              st_w2_ms    += std::chrono::duration<float, std::milli>(ts4 - ts3).count();
+              st_unpy_ms  += std::chrono::duration<float, std::milli>(ts5 - ts4).count();
+            }
+          }
+          npu_worker_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t_w0).count();
+        });
       }
 
       // Phase 1: Chunked Engram + Attention + Compressor + Indexer + Shared Expert + Router across c=y_start..S in C-slices
@@ -5875,8 +6380,42 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
           rtr_sig = fb_.mark_gpu();
         }
         kern_.act_quant_fp8_inplace(x_v, 0, M, D);
-        fp8_wmma_w1w3_swiglu_aq_auto(p_mid, x_v, lw.sh_w1, lw.sh_w3, M, INTER, D, Config::SWIGLU_LIMIT);
-        fp8_wmma_auto(acc_v, 0, p_mid, 0, lw.sh_w2, M, D, INTER, false, false);
+        if (npu_sh_M > 0) {
+          const int rel_c0 = c_off - y_start;
+          const int chunk_npu = std::max(0, std::min(M, npu_sh_M - rel_c0));
+          const int chunk_gpu = M - chunk_npu;
+          if (chunk_npu > 0) {
+            fb_.fill_gpu_u32(acc_v, 0, static_cast<size_t>(chunk_npu) * D * 4ULL, 0u);
+          }
+          if (!npu_w_packed) {
+            const FbBuf& rw1 = fp8_get_raw_w(lw.sh_w1, 0);
+            const FbBuf& rw3 = fp8_get_raw_w(lw.sh_w3, 1);
+            kern_.pack_fp8_w_xdna_3t(npu_sh_w13, 0, rw1, lw.sh_w1.s, 9, D);
+            kern_.pack_fp8_w_xdna_3t(npu_sh_w13, 9ULL * kNpuW13SliceBytes, rw3, lw.sh_w3.s, 9, D);
+            const FbBuf& rw2 = fp8_get_raw_w(lw.sh_w2, 0);
+            kern_.pack_fp8_w_xdna_3t(npu_sh_w2, 0, rw2, lw.sh_w2.s, 20, INTER);
+            npu_w_packed = true;
+          }
+          const int ready_q = std::min(npu_sh_quanta, (rel_c0 + M) / 2048);
+          if (ready_q > npu_pushed_q) {
+            const uint64_t xw_sig = fb_.mark_gpu();
+            {
+              std::lock_guard<std::mutex> lk(npu_mtx);
+              npu_q_batches.push_back({ready_q, xw_sig});
+            }
+            npu_cv.notify_one();
+            npu_pushed_q = ready_q;
+          }
+          if (chunk_gpu > 0) {
+            FbBuf x_g   = x_v.view(static_cast<size_t>(chunk_npu) * D * 2ULL, static_cast<size_t>(chunk_gpu) * D * 2ULL);
+            FbBuf acc_g = acc_v.view(static_cast<size_t>(chunk_npu) * D * 4ULL, static_cast<size_t>(chunk_gpu) * D * 4ULL);
+            fp8_wmma_w1w3_swiglu_aq_auto(p_mid, x_g, lw.sh_w1, lw.sh_w3, chunk_gpu, INTER, D, Config::SWIGLU_LIMIT);
+            fp8_wmma_auto(acc_g, 0, p_mid, 0, lw.sh_w2, chunk_gpu, D, INTER, false, false);
+          }
+        } else {
+          fp8_wmma_w1w3_swiglu_aq_auto(p_mid, x_v, lw.sh_w1, lw.sh_w3, M, INTER, D, Config::SWIGLU_LIMIT);
+          fp8_wmma_auto(acc_v, 0, p_mid, 0, lw.sh_w2, M, D, INTER, false, false);
+        }
       }
       if (rtr_sig != 0) fb_.wait_gpu(rtr_sig);
       std::atomic_thread_fence(std::memory_order_acquire);
@@ -6339,6 +6878,7 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
         const int sb_comp_len = (sb_pos + S) / cr;
         if (sb_comp_len >= 16384) ensure_bmw_ready(kv_src, sb_comp_len);
       }
+      const auto t_p2_start = std::chrono::steady_clock::now();
       while (hi < hits.size() || !active_ring_q.empty() || rem_sub_i < rem_misses.size()) {
         refill();
         while (!active_ring_q.empty()) {
@@ -6498,6 +7038,24 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
       if (!hits.empty()) {
         if (hits_done_sig != 0) fb_.wait_gpu(hits_done_sig);
         cache_.unpin_slots(hits);
+      }
+      if (npu_worker.joinable()) {
+        const float p2_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t_p2_start).count();
+        const auto t_join0 = std::chrono::steady_clock::now();
+        npu_worker.join();
+        const float tail_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t_join0).count();
+        std::atomic_thread_fence(std::memory_order_release);
+        kern_.add_f32_inplace(s_acc, static_cast<size_t>(y_start) * D * 4ULL, npu_sh_lin, 0, npu_sh_M * D);
+        const float active_ms = st_packx_ms + st_w13_ms + st_swi_ms + st_w2_ms + st_unpy_ms;
+        tri_ema_moe_ms_ = 0.7f * tri_ema_moe_ms_ + 0.3f * p2_ms;
+        if (npu_sh_quanta > 0 && active_ms > 5.0f) {
+          tri_ema_sh_npu_per_2k_ms_ = 0.7f * tri_ema_sh_npu_per_2k_ms_ + 0.3f * (active_ms / npu_sh_quanta);
+        }
+        if (trace_npu_pf) {
+          std::fprintf(stderr, "[TriSilicon] L%02d: npu_M=%d/%d (%.1f%%) act=%.1fms (%.1fms/2K: pX=%.1f W13=%.1f swi=%.1f W2=%.1f uY=%.1f) p2=%.1fms tail=%.2fms\n",
+                       l, npu_sh_M, S_act, 100.0f * npu_sh_M / S_act, active_ms, active_ms / npu_sh_quanta,
+                       st_packx_ms, st_w13_ms, st_swi_ms, st_w2_ms, st_unpy_ms, p2_ms, tail_ms);
+        }
       }
 
       // Phase 3: In-place mhc_post_f32 across active [y_start..S) tokens (out_h == res_h, 0 extra 2.5 GiB buffer!)

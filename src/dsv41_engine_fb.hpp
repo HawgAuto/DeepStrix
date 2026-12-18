@@ -696,6 +696,9 @@ class Dsv41EngineFB {
   uint32_t cur_session_id_ = 0;
   uint8_t cur_domain_id_ = 0;
   uint16_t session_exp_hits_[Config::NUM_LAYERS][Config::N_ROUTED_EXPERTS] = {}; // 30 KiB per-session manifest tracker
+  bool npu_bfp16_sh_desktop_ok_ = false;
+  float tri_ema_moe_ms_ = 450.0f;
+  float tri_ema_sh_npu_per_2k_ms_ = 32.0f;
   std::vector<FbBuf> rt_bufs_;
 };
 

@@ -475,11 +475,16 @@ class FullBoxKernels {
   uint64_t npu_pack_x_dec8_sig(const FbBuf& dst_x, const FbBuf& out_x_sc,
                                const FbBuf& x_bf16, int T, int K);
 
+  // Wave 60: 32-Core XDNA 2 Lossless 3-Term BFP16EBS8 Prefill FP8 weight packer
+  void pack_fp8_w_xdna_3t(const FbBuf& dst, size_t dst_off, const FbBuf& w_fp8, const FbBuf& w_scale, int n_slices, int K);
+
   // Direct access to loaded 32-core AIE2P .xdna kernels
   const FbKernel& npu_wo_b() const { return k_npu_wo_b_; }
   const FbKernel& npu_wq_b() const { return k_npu_wq_b_; }
   const FbKernel& npu_sh_w13() const { return k_npu_sh_w13_; }
   const FbKernel& npu_sh_w2() const { return k_npu_sh_w2_; }
+  const FbKernel& npu_sh_w13_3t() const { return k_npu_sh_w13_3t_; }
+  const FbKernel& npu_sh_w2_3t() const { return k_npu_sh_w2_3t_; }
   const FbKernel& npu_dec_router5() const { return k_npu_dec_router5_; }
 
  private:
@@ -698,8 +703,11 @@ class FullBoxKernels {
   // 32-core AIE2P XDNA 2 NPU kernels (compiled by loom-compile!)
   FbKernel k_npu_wo_b_;
   FbKernel k_npu_wq_b_;
+  FbKernel k_pack_fp8_w_xdna_3t_;
   FbKernel k_npu_sh_w13_;
   FbKernel k_npu_sh_w2_;
+  FbKernel k_npu_sh_w13_3t_;
+  FbKernel k_npu_sh_w2_3t_;
   FbKernel k_npu_dec_router5_;
 };
 

@@ -25,6 +25,7 @@ IreeFullBox::~IreeFullBox() {
   if (sem_pack_) iree_hal_semaphore_release(sem_pack_);
   if (sem_npu_) iree_hal_semaphore_release(sem_npu_);
   if (pool_shared_dev_) iree_hal_pool_release(pool_shared_dev_);
+  if (pool_npu_host_) iree_hal_pool_release(pool_npu_host_);
   if (pool_shared_host_) iree_hal_pool_release(pool_shared_host_);
   if (pool_host_mailbox_) iree_hal_pool_release(pool_host_mailbox_);
   if (pool_gpu_host_) iree_hal_pool_release(pool_gpu_host_);
@@ -148,6 +149,19 @@ void IreeFullBox::init(bool enable_npu) {
     ds.host.access = IREE_HAL_MEMORY_ACCESS_NONE;
     ds.host.modes = 0;
     check(iree_hal_slab_pool_create(grp_, ds, &po, iree_allocator_system(), &pool_shared_dev_), "pool_shared_dev");
+
+    // Wave 60: Dedicated WB-cached CPU+XDNA2 Shim-DMA pool (avoids uncached WC CPU reads/writes!)
+    iree_hal_pool_scope_t ns{};
+    ns.family_count = 1;
+    ns.families = &fams[1];
+    ns.host.access = IREE_HAL_MEMORY_ACCESS_ALL;
+    ns.host.modes = IREE_HAL_MAPPING_MODE_SCOPED | IREE_HAL_MAPPING_MODE_PERSISTENT;
+    ns.host.properties = IREE_HAL_HOST_MEMORY_PROPERTY_READ_CACHED | IREE_HAL_HOST_MEMORY_PROPERTY_WRITE_BACK;
+    iree_status_t st_nh = iree_hal_slab_pool_create(grp_, ns, &po, iree_allocator_system(), &pool_npu_host_);
+    if (!iree_status_is_ok(st_nh)) {
+      iree_status_ignore(st_nh);
+      pool_npu_host_ = nullptr;
+    }
   }
 
   check(iree_hal_semaphore_create(gpu_, IREE_HAL_QUEUE_FAMILY_AFFINITY_ANY, 0,
@@ -192,6 +206,11 @@ FbBuf IreeFullBox::alloc_host_mailbox(size_t bytes, size_t align) {
 FbBuf IreeFullBox::alloc_shared_host(size_t bytes, size_t align) {
   if (!pool_shared_host_) return alloc_gpu_host(bytes, align);
   return alloc_from_pool(pool_shared_host_, bytes, align, true);
+}
+
+FbBuf IreeFullBox::alloc_npu_host(size_t bytes, size_t align) {
+  if (pool_npu_host_) return alloc_from_pool(pool_npu_host_, bytes, align, true);
+  return alloc_shared_host(bytes, align);
 }
 
 FbBuf IreeFullBox::alloc_shared_dev(size_t bytes, size_t align) {
@@ -503,6 +522,17 @@ void IreeFullBox::sync_gpu() {
 void IreeFullBox::wait_npu(uint64_t val) {
   if (!npu_ || val == 0) return;
   check(iree_hal_semaphore_wait(sem_npu_, val, iree_infinite_timeout(), IREE_ASYNC_WAIT_FLAG_NONE), "wait_npu");
+}
+
+bool IreeFullBox::is_npu_done(uint64_t val) const {
+  if (!npu_ || !sem_npu_ || val == 0) return true;
+  uint64_t cur = 0;
+  iree_status_t st = iree_hal_semaphore_query(sem_npu_, &cur);
+  if (!iree_status_is_ok(st)) {
+    iree_status_ignore(st);
+    return false;
+  }
+  return cur >= val;
 }
 
 void IreeFullBox::sync_npu() {
