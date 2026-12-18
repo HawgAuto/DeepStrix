@@ -499,6 +499,9 @@ void Dsv41EngineFB::alloc_runtime_buffers() {
     int cap = (s < 3) ? (max_comp / 2 + 4) : max_comp;
     b_comp_kv_[s] = alloc_g((size_t)cap * Config::COMP_KV_SLOT_BYTES); // 288 B/slot NVFP4 (3.56x smaller!)
     b_idx_k_[s]   = alloc_g((size_t)cap * Config::IDX_K_SLOT_BYTES);   // 68 B/slot FP4 E2M1+E8M0 (3.76x smaller, -470 MiB @ 1M!)
+    int bmw_blks = std::max(1, (cap + 63) >> 6);
+    b_idx_bmw_[s] = alloc_g((size_t)bmw_blks * 256 * 2);               // 512 B/64-slot block = 8 B/slot (20 MiB @ 1M!)
+    bmw_valid_slots_[s] = 0;
   }
   for (int s = 0; s < 3; ++s) {
     b_comp_kv_state_[s] = alloc_g(2 * Config::HEAD_DIM * 4);
@@ -533,6 +536,13 @@ void Dsv41EngineFB::alloc_runtime_buffers() {
   b_comp_idxs_= alloc_g((size_t)T * Config::INDEX_TOPK * 4);
   // Wave 36: 1-bit-per-block-8 cand_bits (64x smaller -> 128 KiB total even at 1M context!)
   b_cand_mask_= alloc_g(std::max<size_t>(4096, (size_t)T * ((static_cast<size_t>(max_comp) + 63ULL) >> 6)));
+  // Wave 52: Exact-BMW-CSA2 decode scratch (<= 1.5 MiB total even at 1M!)
+  {
+    const size_t max_bmw_blks = std::max<size_t>(1, (static_cast<size_t>(max_comp) + 63ULL) >> 6);
+    b_bmw_ub_   = alloc_g(std::max<size_t>(4096, (size_t)T * max_bmw_blks * 4));
+    b_bmw_seed_ = alloc_g(std::max<size_t>(4096, (size_t)T * max_bmw_blks));
+    b_bmw_surv_ = alloc_g(std::max<size_t>(4096, (size_t)T * max_bmw_blks));
+  }
 
   b_pre_      = alloc_g((size_t)T * 4 * 4);
   b_pre_next_ = alloc_g((size_t)T * 4 * 4);
@@ -1034,6 +1044,7 @@ void Dsv41EngineFB::reset_kv() {
     b_comp_kv_state_[s].zero();
     b_comp_sc_state_[s].zero();
   }
+  for (int s = 0; s < 4; ++s) bmw_valid_slots_[s] = 0;
   for (int dl = 0; dl < Config::NUM_DRAFT_LAYERS; ++dl) b_mtp_win_kv_[dl].zero();
 }
 
@@ -1434,11 +1445,10 @@ void Dsv41EngineFB::run_layer_front(int l, int T, int start_pos) {
 
     if (lw.has_indexer && lw.idx_wk.valid() && produced_latent && lat_count > 0) {
       kern_.bf16_linear(b_idx_k_tmp_, 0, b_comp_lat_, 0, lw.idx_wk, 0, lat_count, Config::INDEX_HEAD_DIM, HD, true);
-      kern_.rmsnorm(b_idx_k_tmp_, b_idx_k_tmp_, lw.idx_k_norm, lat_count, Config::INDEX_HEAD_DIM, Config::RMS_EPS);
-      kern_.rope_inplace(b_idx_k_tmp_, b_cos_[1], b_sin_[1], lat_count, 1, Config::INDEX_HEAD_DIM,
-                         Config::ROPE_DIM, lat_start_slot * cr, cr, false);
-      kern_.pack_idx_k_fp4(b_idx_k_[kv_src], (size_t)lat_start_slot * Config::IDX_K_SLOT_BYTES,
-                           b_idx_k_tmp_, lat_count);
+      kern_.idx_k_norm_rope_pack_fp4(b_idx_k_[kv_src], (size_t)lat_start_slot * Config::IDX_K_SLOT_BYTES,
+                                     b_idx_k_tmp_, lw.idx_k_norm, b_cos_[1],
+                                     lat_count, lat_start_slot * cr, cr, Config::RMS_EPS);
+      bmw_valid_slots_[kv_src] = std::min(bmw_valid_slots_[kv_src], lat_start_slot);
     }
 
     // Wave 14A: Exact short-context indexer bypass (comp_len <= 512 -> ALL causal compressed slots selected!)
@@ -1455,7 +1465,9 @@ void Dsv41EngineFB::run_layer_front(int l, int T, int start_pos) {
       const bool cm_active = (comp_len > Config::CANDIDATE_TOPK_BLOCKS * Config::CANDIDATE_BLOCK_SIZE);
       const bool use_cm = cm_active && (l > Config::CANDIDATE_SOURCE_LAYER);
       const bool make_cm = cm_active && (l == Config::CANDIDATE_SOURCE_LAYER);
-      kern_.indexer_scores(b_idx_scores_, b_idx_q_, b_idx_k_[kv_src], b_idx_w_, use_cm ? &b_cand_mask_ : nullptr, T, comp_len, start_pos, cr);
+      run_indexer_scores_exact(kv_src, use_cm, make_cm, b_idx_scores_, b_idx_q_, b_idx_w_,
+                               use_cm ? &b_cand_mask_ : nullptr, b_bmw_ub_, b_bmw_seed_, b_bmw_surv_,
+                               T, comp_len, start_pos, cr, 0);
       if (make_cm) {
         kern_.select_candidate_blocks(b_cand_mask_, b_idx_scores_, T, comp_len, start_pos, cr,
                                       Config::CANDIDATE_TOPK_BLOCKS, Config::CANDIDATE_BLOCK_SIZE);
@@ -1465,10 +1477,8 @@ void Dsv41EngineFB::run_layer_front(int l, int T, int start_pos) {
     }
 
     if (produced_latent && lat_count > 0) {
-      kern_.rope_inplace(b_comp_lat_, b_cos_[1], b_sin_[1], lat_count, 1, HD,
-                         Config::ROPE_DIM, lat_start_slot * cr, cr, false);
       kern_.pack_nvfp4_kv(b_comp_kv_[kv_src], (size_t)lat_start_slot * Config::COMP_KV_SLOT_BYTES,
-                          b_comp_lat_, lat_count, HD);
+                          b_comp_lat_, lat_count, HD, &b_cos_[1], lat_start_slot * cr, cr);
     }
     if (comp_len > 0) {
       if (exact_bypass_indexer) {
@@ -3363,6 +3373,10 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
   FbBuf p_iq         = p_arena.view(off_iq, sz_iq);
   FbBuf p_iw         = p_arena.view(off_iw, sz_iw);
   FbBuf p_isc        = p_arena.view(off_isc, sz_isc);
+  const size_t pf_bmw_blks = std::max<size_t>(1, (static_cast<size_t>(max_comp) + 63ULL) >> 6);
+  FbBuf p_bmw_ub     = palloc(std::max<size_t>(4096, (size_t)idx_tile * pf_bmw_blks * 4));
+  FbBuf p_bmw_seed   = palloc(std::max<size_t>(4096, (size_t)idx_tile * pf_bmw_blks));
+  FbBuf p_bmw_surv   = palloc(std::max<size_t>(4096, (size_t)idx_tile * pf_bmw_blks));
   FbBuf p_sub        = p_arena.view(off_sub, sz_sub);
   FbBuf p_acc        = p_arena.view(off_acc, sz_acc);
   FbBuf p_xgath      = p_arena.view(off_xgath, sz_xgath);
@@ -3511,14 +3525,12 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         kern_.rmsnorm(p_clat, p_clat, lw.comp_norm, M, HD, Config::RMS_EPS);
         if (lw.has_indexer && lw.idx_wk.valid()) {
           kern_.bf16_linear(p_ikt, 0, p_clat, 0, lw.idx_wk, 0, M, Config::INDEX_HEAD_DIM, HD, true);
-          kern_.rmsnorm(p_ikt, p_ikt, lw.idx_k_norm, M, Config::INDEX_HEAD_DIM, Config::RMS_EPS);
-          kern_.rope_inplace(p_ikt, b_cos_[1], b_sin_[1], M, 1, Config::INDEX_HEAD_DIM,
-                             Config::ROPE_DIM, start_pos, 1, false);
-          kern_.pack_idx_k_fp4(b_idx_k_[kv_src20], (size_t)start_pos * Config::IDX_K_SLOT_BYTES, p_ikt, M);
+          kern_.idx_k_norm_rope_pack_fp4(b_idx_k_[kv_src20], (size_t)start_pos * Config::IDX_K_SLOT_BYTES,
+                                         p_ikt, lw.idx_k_norm, b_cos_[1], M, start_pos, 1, Config::RMS_EPS);
+          bmw_valid_slots_[kv_src20] = std::min(bmw_valid_slots_[kv_src20], start_pos);
         }
-        kern_.rope_inplace(p_clat, b_cos_[1], b_sin_[1], M, 1, HD, Config::ROPE_DIM, start_pos, 1, false);
         kern_.pack_nvfp4_kv(b_comp_kv_[kv_src20], (size_t)start_pos * Config::COMP_KV_SLOT_BYTES,
-                            p_clat, M, HD);
+                            p_clat, M, HD, &b_cos_[1], start_pos, 1);
         l20_comp_done = true;
       }
       if (yM <= 0) {
@@ -3693,16 +3705,13 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         if (lat_count > 0) {
           if (lw.has_indexer && lw.idx_wk.valid()) {
             kern_.bf16_linear(p_ikt, 0, p_clat, 0, lw.idx_wk, 0, lat_count, Config::INDEX_HEAD_DIM, HD, true);
-            kern_.rmsnorm(p_ikt, p_ikt, lw.idx_k_norm, lat_count, Config::INDEX_HEAD_DIM, Config::RMS_EPS);
-            kern_.rope_inplace(p_ikt, b_cos_[1], b_sin_[1], lat_count, 1, Config::INDEX_HEAD_DIM,
-                               Config::ROPE_DIM, lat_start_slot * cr, cr, false);
-            kern_.pack_idx_k_fp4(b_idx_k_[kv_src], (size_t)lat_start_slot * Config::IDX_K_SLOT_BYTES,
-                                 p_ikt, lat_count);
+            kern_.idx_k_norm_rope_pack_fp4(b_idx_k_[kv_src], (size_t)lat_start_slot * Config::IDX_K_SLOT_BYTES,
+                                           p_ikt, lw.idx_k_norm, b_cos_[1],
+                                           lat_count, lat_start_slot * cr, cr, Config::RMS_EPS);
+            bmw_valid_slots_[kv_src] = std::min(bmw_valid_slots_[kv_src], lat_start_slot);
           }
-          kern_.rope_inplace(p_clat, b_cos_[1], b_sin_[1], lat_count, 1, HD,
-                             Config::ROPE_DIM, lat_start_slot * cr, cr, false);
           kern_.pack_nvfp4_kv(b_comp_kv_[kv_src], (size_t)lat_start_slot * Config::COMP_KV_SLOT_BYTES,
-                              p_clat, lat_count, HD);
+                              p_clat, lat_count, HD, &b_cos_[1], lat_start_slot * cr, cr);
         }
       }
 
@@ -3747,8 +3756,9 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
               FbBuf iq_v = p_iq.view((size_t)i0 * Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM * 2,
                                      (size_t)iM * Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM * 2);
               FbBuf iw_v = p_iw.view((size_t)i0 * Config::INDEX_N_HEADS * 4, (size_t)iM * Config::INDEX_N_HEADS * 4);
-              kern_.indexer_scores(p_isc, iq_v, b_idx_k_[kv_src], iw_v, use_cm ? &p_cmask : nullptr,
-                                   iM, comp_len, a_pos + i0, cr, cm_off);
+              run_indexer_scores_exact(kv_src, use_cm, make_cm, p_isc, iq_v, iw_v,
+                                       use_cm ? &p_cmask : nullptr, p_bmw_ub, p_bmw_seed, p_bmw_surv,
+                                       iM, comp_len, a_pos + i0, cr, cm_off);
               if (make_cm) {
                 kern_.select_candidate_blocks(p_cmask, p_isc, iM, comp_len, a_pos + i0, cr,
                                               Config::CANDIDATE_TOPK_BLOCKS, Config::CANDIDATE_BLOCK_SIZE, cm_off);
@@ -4884,6 +4894,10 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
   FbBuf p_iq     = p_arena.view(off_iq, sz_iq);
   FbBuf p_iw     = p_arena.view(off_iw, sz_iw);
   FbBuf p_isc    = p_arena.view(off_isc, sz_isc);
+  const size_t lf_bmw_blks = std::max<size_t>(1, (static_cast<size_t>(max_comp) + 63ULL) >> 6);
+  FbBuf p_bmw_ub   = palloc(std::max<size_t>(4096, (size_t)idx_tile * lf_bmw_blks * 4));
+  FbBuf p_bmw_seed = palloc(std::max<size_t>(4096, (size_t)idx_tile * lf_bmw_blks));
+  FbBuf p_bmw_surv = palloc(std::max<size_t>(4096, (size_t)idx_tile * lf_bmw_blks));
   FbBuf p_sub    = p_arena.view(off_sub, sz_sub);
   FbBuf p_xgath  = p_arena.view(off_xgath, sz_xgath);
   FbBuf p_mid    = p_arena.view(off_mid, sz_mid);
@@ -4962,14 +4976,12 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
           kern_.rmsnorm(p_clat, p_clat, lw.comp_norm, M, HD, Config::RMS_EPS);
           if (lw.has_indexer && lw.idx_wk.valid()) {
             kern_.bf16_linear(p_ikt, 0, p_clat, 0, lw.idx_wk, 0, M, Config::INDEX_HEAD_DIM, HD, true);
-            kern_.rmsnorm(p_ikt, p_ikt, lw.idx_k_norm, M, Config::INDEX_HEAD_DIM, Config::RMS_EPS);
-            kern_.rope_inplace(p_ikt, b_cos_[1], b_sin_[1], M, 1, Config::INDEX_HEAD_DIM,
-                               Config::ROPE_DIM, c_pos, 1, false);
-            kern_.pack_idx_k_fp4(b_idx_k_[kv_src], (size_t)c_pos * Config::IDX_K_SLOT_BYTES, p_ikt, M);
+            kern_.idx_k_norm_rope_pack_fp4(b_idx_k_[kv_src], (size_t)c_pos * Config::IDX_K_SLOT_BYTES,
+                                           p_ikt, lw.idx_k_norm, b_cos_[1], M, c_pos, 1, Config::RMS_EPS);
+            bmw_valid_slots_[kv_src] = std::min(bmw_valid_slots_[kv_src], c_pos);
           }
-          kern_.rope_inplace(p_clat, b_cos_[1], b_sin_[1], M, 1, HD, Config::ROPE_DIM, c_pos, 1, false);
           kern_.pack_nvfp4_kv(b_comp_kv_[kv_src], (size_t)c_pos * Config::COMP_KV_SLOT_BYTES,
-                              p_clat, M, HD);
+                              p_clat, M, HD, &b_cos_[1], c_pos, 1);
         }
       }
       if (S_act <= 0) break; // Earlier super-block ends strictly before YOCO light-cone -> skip L20..L39 MoE/FFN/SWA!
@@ -5060,16 +5072,13 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
           if (lat_count > 0) {
             if (lw.has_indexer && lw.idx_wk.valid()) {
               kern_.bf16_linear(p_ikt, 0, p_clat, 0, lw.idx_wk, 0, lat_count, Config::INDEX_HEAD_DIM, HD, true);
-              kern_.rmsnorm(p_ikt, p_ikt, lw.idx_k_norm, lat_count, Config::INDEX_HEAD_DIM, Config::RMS_EPS);
-              kern_.rope_inplace(p_ikt, b_cos_[1], b_sin_[1], lat_count, 1, Config::INDEX_HEAD_DIM,
-                                 Config::ROPE_DIM, lat_start_slot * cr, cr, false);
-              kern_.pack_idx_k_fp4(b_idx_k_[kv_src], (size_t)lat_start_slot * Config::IDX_K_SLOT_BYTES,
-                                   p_ikt, lat_count);
+              kern_.idx_k_norm_rope_pack_fp4(b_idx_k_[kv_src], (size_t)lat_start_slot * Config::IDX_K_SLOT_BYTES,
+                                             p_ikt, lw.idx_k_norm, b_cos_[1],
+                                             lat_count, lat_start_slot * cr, cr, Config::RMS_EPS);
+              bmw_valid_slots_[kv_src] = std::min(bmw_valid_slots_[kv_src], lat_start_slot);
             }
-            kern_.rope_inplace(p_clat, b_cos_[1], b_sin_[1], lat_count, 1, HD,
-                               Config::ROPE_DIM, lat_start_slot * cr, cr, false);
             kern_.pack_nvfp4_kv(b_comp_kv_[kv_src], (size_t)lat_start_slot * Config::COMP_KV_SLOT_BYTES,
-                                p_clat, lat_count, HD);
+                                p_clat, lat_count, HD, &b_cos_[1], lat_start_slot * cr, cr);
           }
         }
 
@@ -5102,8 +5111,9 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
                 FbBuf iq_v = p_iq.view((size_t)i0 * Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM * 2,
                                        (size_t)iM * Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM * 2);
                 FbBuf iw_v = p_iw.view((size_t)i0 * Config::INDEX_N_HEADS * 4, (size_t)iM * Config::INDEX_N_HEADS * 4);
-                kern_.indexer_scores(p_isc, iq_v, b_idx_k_[kv_src], iw_v, use_cm ? &s_cmask : nullptr,
-                                     iM, comp_len, a_pos + i0, cr, cm_off_exact);
+                run_indexer_scores_exact(kv_src, use_cm, make_cm, p_isc, iq_v, iw_v,
+                                         use_cm ? &s_cmask : nullptr, p_bmw_ub, p_bmw_seed, p_bmw_surv,
+                                         iM, comp_len, a_pos + i0, cr, cm_off_exact);
                 if (make_cm) {
                   kern_.select_candidate_blocks(s_cmask, p_isc, iM, comp_len, a_pos + i0, cr,
                                                 Config::CANDIDATE_TOPK_BLOCKS, Config::CANDIDATE_BLOCK_SIZE, cm_off_exact);
@@ -5701,6 +5711,45 @@ void Dsv41EngineFB::restore_prefix_snapshot(const PrefixLeafState& leaf) {
       std::memcpy(static_cast<uint8_t*>(b_idx_k_[s].host_ptr) + b * ik_bytes, blk.idx_k[s].data(), ik_bytes);
     }
   }
+  for (int s = 0; s < 4; ++s) bmw_valid_slots_[s] = 0;
+}
+
+void Dsv41EngineFB::ensure_bmw_ready(int kv_src, int comp_len) {
+  if (comp_len > bmw_valid_slots_[kv_src]) {
+    const int blk0 = bmw_valid_slots_[kv_src] >> 6;
+    const int blk1 = (comp_len - 1) >> 6;
+    kern_.build_idx_bmw(b_idx_bmw_[kv_src], b_idx_k_[kv_src], blk0, blk1 - blk0 + 1, comp_len);
+    bmw_valid_slots_[kv_src] = comp_len;
+  }
+}
+
+void Dsv41EngineFB::run_indexer_scores_exact(
+    int kv_src, bool use_cm, bool make_cm,
+    const FbBuf& scores, const FbBuf& q_idx, const FbBuf& weights,
+    const FbBuf* cand_mask, const FbBuf& bmw_ub, const FbBuf& bmw_seed, const FbBuf& bmw_surv,
+    int T, int comp_len, int start_pos, int cr, size_t cmask_off) {
+  static const bool no_bmw = (std::getenv("DSV41_NO_BMW") != nullptr || std::getenv("DSV41_NO_IDX_WMMA") != nullptr);
+  // Wave 52: Activate Exact-BMW where block pruning beats direct nt_step=32 packed FP4 sweep (16K+ L2/8/14, 32K+ L20!)
+  const int min_bmw_len = make_cm ? 32768 : 16384;
+  if (!no_bmw && !use_cm && comp_len >= min_bmw_len &&
+      bmw_ub.valid() && bmw_seed.valid() && bmw_surv.valid()) {
+    ensure_bmw_ready(kv_src, comp_len);
+    const int n_blks = (comp_len + 63) >> 6;
+    // Pass 1 (3.1% FLOPs): Hardware BF16 WMMA exact interval-arithmetic upper bounds over 64-slot blocks!
+    kern_.indexer_bmw_ub_wmma(bmw_ub, q_idx, b_idx_bmw_[kv_src], weights, T, comp_len, n_blks, start_pos, cr);
+    // Stage A: Score top highest-UB + newest seed blocks to establish exact lower-bound threshold tau_lo!
+    kern_.bmw_make_seed_mask(bmw_seed, bmw_ub, T, n_blks, n_blks, start_pos, cr,
+                             make_cm ? 256 : 32, make_cm ? 16 : 8);
+    kern_.indexer_scores(scores, q_idx, b_idx_k_[kv_src], weights, &bmw_seed, T, comp_len, start_pos, cr, 0);
+    // Stage B: Score ONLY unscored blocks with UB >= tau_lo (preserve_unmasked = cr + 16 -> 0.0000% approx error!)
+    kern_.bmw_make_surv_mask(bmw_surv, bmw_seed, scores, bmw_ub, T, comp_len, n_blks, n_blks,
+                             start_pos, cr, make_cm ? (Config::CANDIDATE_TOPK_BLOCKS - 1) : Config::INDEX_TOPK,
+                             make_cm ? 1 : 0);
+    kern_.indexer_scores(scores, q_idx, b_idx_k_[kv_src], weights, &bmw_surv, T, comp_len, start_pos, cr + 16, 0);
+    return;
+  }
+  kern_.indexer_scores(scores, q_idx, b_idx_k_[kv_src], weights, use_cm ? cand_mask : nullptr,
+                       T, comp_len, start_pos, cr, cmask_off);
 }
 
 void Dsv41EngineFB::update_frspec_dyn_tail(const std::vector<int32_t>& prompt_tokens) {

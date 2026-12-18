@@ -266,6 +266,7 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
   k_fp4_aq_32_       = fb.get_kernel(ex_ops, "k_fp4_act_quant_32_e8m0");
   k_pack_nvfp4_kv_   = fb.get_kernel(ex_ops, "k_pack_nvfp4_kv");
   k_pack_idx_k_fp4_  = fb.get_kernel(ex_ops, "k_pack_idx_k_fp4");
+  k_idx_k_norm_rope_pack_fp4_ = fb.get_kernel(ex_ops, "k_idx_k_norm_rope_pack_fp4");
   k_comp_pool2_        = fb.get_kernel(ex_ops, "_ZN5dsv4112_GLOBAL__N_118k_compressor_pool2EPtPKfS3_S3_S3_PKtif");
   k_comp_pool2_batch_  = fb.get_kernel(ex_ops, "k_compressor_pool2_batch");
   k_hc_mean_strided_   = fb.get_kernel(ex_ops, "k_hc_mean_strided");
@@ -274,6 +275,10 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
   k_idx_topk_        = fb.get_kernel(ex_ops, "_ZN5dsv4112_GLOBAL__N_114k_indexer_topkEPiPKfii");
   k_idx_topk_causal_ = fb.get_kernel(ex_ops, "k_indexer_topk_causal");
   k_cand_blks_       = fb.get_kernel(ex_ops, "_ZN5dsv4112_GLOBAL__N_125k_select_candidate_blocksEPhPKfiiiii");
+  k_build_idx_bmw_   = fb.get_kernel(ex_ops, "k_build_idx_bmw");
+  k_idx_bmw_ub_wmma_ = fb.get_kernel(ex_ops, "k_indexer_bmw_ub_wmma");
+  k_bmw_seed_mask_   = fb.get_kernel(ex_ops, "k_bmw_make_seed_mask");
+  k_bmw_surv_mask_   = fb.get_kernel(ex_ops, "k_bmw_make_surv_mask");
   k_engram_gate_     = fb.get_kernel(ex_ops, "k_engram_gate_fused");
   k_hc_mean_         = fb.get_kernel(ex_ops, "_ZN5dsv4112_GLOBAL__N_19k_hc_meanEPtPKtii");
   k_argmax_          = fb.get_kernel(ex_ops, "_ZN5dsv4112_GLOBAL__N_112k_argmax_f32EPiPKfi");
@@ -1886,11 +1891,15 @@ void FullBoxKernels::fp4_act_quant_inplace(const FbBuf& x, int rows, int D, int 
   fb_->dispatch_gpu(k_fp4_aq_, (total_blocks + 255) / 256, 1, 1, 256, 1, 1, refs, 1, &c, sizeof(c));
 }
 
-void FullBoxKernels::pack_nvfp4_kv(const FbBuf& dst_kv, size_t dst_off, const FbBuf& src_bf16, int lat_count, int D) {
+void FullBoxKernels::pack_nvfp4_kv(const FbBuf& dst_kv, size_t dst_off, const FbBuf& src_bf16, int lat_count, int D,
+                                   const FbBuf* cos_tab, int start_pos, int pos_stride) {
   if (lat_count <= 0) return;
-  iree_hal_buffer_ref_t refs[2] = { dst_kv.ref(dst_off), src_bf16.ref() };
-  int32_t c[2] = {lat_count, D};
-  fb_->dispatch_gpu(k_pack_nvfp4_kv_, lat_count, 1, 1, 32, 1, 1, refs, 2, c, sizeof(c));
+  const bool do_rope = (cos_tab && cos_tab->valid() && pos_stride > 0);
+  iree_hal_buffer_ref_t refs[3] = {
+      dst_kv.ref(dst_off), src_bf16.ref(), do_rope ? cos_tab->ref() : dummy_buf_.ref(0, 256)
+  };
+  int32_t c[4] = {lat_count, D, start_pos, do_rope ? pos_stride : 0};
+  fb_->dispatch_gpu(k_pack_nvfp4_kv_, lat_count, 1, 1, 32, 1, 1, refs, 3, c, sizeof(c));
 }
 
 void FullBoxKernels::pack_idx_k_fp4(const FbBuf& dst_idx_k, size_t dst_off, const FbBuf& src_bf16, int count) {
@@ -1898,6 +1907,15 @@ void FullBoxKernels::pack_idx_k_fp4(const FbBuf& dst_idx_k, size_t dst_off, cons
   iree_hal_buffer_ref_t refs[2] = { dst_idx_k.ref(dst_off), src_bf16.ref() };
   int32_t c = count;
   fb_->dispatch_gpu(k_pack_idx_k_fp4_, (count + 1) / 2, 1, 1, 256, 1, 1, refs, 2, &c, sizeof(c));
+}
+
+void FullBoxKernels::idx_k_norm_rope_pack_fp4(const FbBuf& dst_idx_k, size_t dst_off, const FbBuf& src_bf16,
+                                              const FbBuf& norm_w, const FbBuf& cos_tab,
+                                              int count, int start_pos, int pos_stride, float eps) {
+  if (count <= 0) return;
+  iree_hal_buffer_ref_t refs[4] = { dst_idx_k.ref(dst_off), src_bf16.ref(), norm_w.ref(), cos_tab.ref() };
+  struct { int32_t count, start_pos, pos_stride; float eps; } c{count, start_pos, pos_stride, eps};
+  fb_->dispatch_gpu(k_idx_k_norm_rope_pack_fp4_, count, 1, 1, 128, 1, 1, refs, 4, &c, sizeof(c));
 }
 
 void FullBoxKernels::compressor_pool2(const FbBuf& out, size_t out_off, const FbBuf& kv0, size_t kv0_off,
@@ -1944,10 +1962,11 @@ void FullBoxKernels::indexer_scores(const FbBuf& scores, const FbBuf& q_idx, con
       scores.ref(), q_idx.ref(), k_cache.ref(), weights.ref(),
       has_cm ? cand_mask->ref(cmask_off) : dummy_buf_.ref(147456, 114688),
   };
-  int32_t c[4] = {T, comp_len, start_pos, has_cm ? cr : -cr};
+  const int nt_step = (T >= 32) ? 32 : ((T >= 8) ? 8 : 4);
+  int32_t c[5] = {T, comp_len, start_pos, has_cm ? cr : -cr, nt_step};
   if (!no_idx_wmma && comp_len >= 64 && (T >= 4 || comp_len >= 512)) {
-    // Wave 24B + 27A: Hardware BF16 WMMA coalesced indexer scoring (negative cr -> skip cand_mask read!)
-    fb_->dispatch_gpu(k_idx_scores_wmma_, (comp_len + 63) / 64, (T + 3) / 4, 1, 256, 1, 1, refs, 5, c, sizeof(c));
+    // Wave 24B + 27A + 52 (W4-L5 §1.3): Hardware BF16 WMMA coalesced indexer scoring (nt_step=32 prefill -> 8x less K DRAM!)
+    fb_->dispatch_gpu(k_idx_scores_wmma_, (comp_len + 63) / 64, (T + nt_step - 1) / nt_step, 1, 256, 1, 1, refs, 5, c, sizeof(c));
     return;
   }
   int32_t c_old[4] = {T, comp_len, start_pos, has_cm ? cr : -cr};
@@ -1972,6 +1991,39 @@ void FullBoxKernels::select_candidate_blocks(const FbBuf& cand_mask, const FbBuf
   iree_hal_buffer_ref_t refs[2] = { cand_mask.ref(cmask_off), scores.ref() };
   int32_t c[5] = {comp_len, start_pos, cr, topk_blocks, block_size};
   fb_->dispatch_gpu(k_cand_blks_, T, 1, 1, 256, 1, 1, refs, 2, c, sizeof(c));
+}
+
+void FullBoxKernels::build_idx_bmw(const FbBuf& dst_bmw, const FbBuf& idx_k, int blk0, int n_touched_blks, int total_slots) {
+  if (n_touched_blks <= 0 || total_slots <= 0) return;
+  iree_hal_buffer_ref_t refs[2] = { dst_bmw.ref(), idx_k.ref() };
+  int32_t c[2] = {blk0, total_slots};
+  fb_->dispatch_gpu(k_build_idx_bmw_, n_touched_blks, 1, 1, 128, 1, 1, refs, 2, c, sizeof(c));
+}
+
+void FullBoxKernels::indexer_bmw_ub_wmma(const FbBuf& ub_out, const FbBuf& q_idx, const FbBuf& bmw, const FbBuf& weights,
+                                         int T, int comp_len, int n_blks, int start_pos, int cr) {
+  if (n_blks <= 0 || T <= 0) return;
+  const int nt_step = (T >= 32) ? 32 : ((T >= 8) ? 8 : 4);
+  iree_hal_buffer_ref_t refs[4] = { ub_out.ref(), q_idx.ref(), bmw.ref(), weights.ref() };
+  int32_t c[6] = {T, comp_len, n_blks, start_pos, cr, nt_step};
+  fb_->dispatch_gpu(k_idx_bmw_ub_wmma_, (n_blks + 31) / 32, (T + nt_step - 1) / nt_step, 1, 128, 1, 1, refs, 4, c, sizeof(c));
+}
+
+void FullBoxKernels::bmw_make_seed_mask(const FbBuf& seed_mask, const FbBuf& ub, int T, int n_blks, int cb_stride,
+                                        int start_pos, int cr, int n_seed_top, int n_seed_rec) {
+  if (T <= 0 || n_blks <= 0) return;
+  iree_hal_buffer_ref_t refs[2] = { seed_mask.ref(), ub.ref() };
+  int32_t c[6] = {n_blks, cb_stride, start_pos, cr, n_seed_top, n_seed_rec};
+  fb_->dispatch_gpu(k_bmw_seed_mask_, T, 1, 1, 256, 1, 1, refs, 2, c, sizeof(c));
+}
+
+void FullBoxKernels::bmw_make_surv_mask(const FbBuf& surv_mask, const FbBuf& seed_mask, const FbBuf& scores, const FbBuf& ub,
+                                        int T, int comp_len, int n_blks, int cb_stride, int start_pos, int cr,
+                                        int target_k, int is_blk8) {
+  if (T <= 0 || n_blks <= 0) return;
+  iree_hal_buffer_ref_t refs[4] = { surv_mask.ref(), seed_mask.ref(), scores.ref(), ub.ref() };
+  int32_t c[8] = {comp_len, n_blks, cb_stride, start_pos, cr, target_k, is_blk8, 0};
+  fb_->dispatch_gpu(k_bmw_surv_mask_, T, 1, 1, 256, 1, 1, refs, 4, c, 7 * sizeof(int32_t));
 }
 
 void FullBoxKernels::engram_gate(const FbBuf& x, const FbBuf& kv, const FbBuf& xk_w, int T, int D, float eps) {

@@ -457,7 +457,9 @@ class Dsv41EngineFB {
 
   // KV caches
   FbBuf b_win_kv_[Config::NUM_LAYERS];
-  FbBuf b_comp_kv_[4], b_idx_k_[4];
+  FbBuf b_comp_kv_[4], b_idx_k_[4], b_idx_bmw_[4];
+  int bmw_valid_slots_[4] = {0, 0, 0, 0};
+  FbBuf b_bmw_ub_, b_bmw_seed_, b_bmw_surv_;
   FbBuf b_comp_kv_state_[3], b_comp_sc_state_[3];
   FbBuf b_comp_kv_snap_[3], b_comp_sc_snap_[3];
   int comp_partial_len_[3] = {0, 0, 0};
@@ -497,6 +499,11 @@ class Dsv41EngineFB {
   float last_tgt_margin_ = 10.0f;
   uint64_t repo_sam_hits_ = 0;
   uint64_t repo_sam_acc_ = 0;
+  void ensure_bmw_ready(int kv_src, int comp_len);
+  void run_indexer_scores_exact(int kv_src, bool use_cm, bool make_cm,
+                                const FbBuf& scores, const FbBuf& q_idx, const FbBuf& weights,
+                                const FbBuf* cand_mask, const FbBuf& bmw_ub, const FbBuf& bmw_seed, const FbBuf& bmw_surv,
+                                int T, int comp_len, int start_pos, int cr, size_t cmask_off = 0);
   void update_frspec_dyn_tail(const std::vector<int32_t>& prompt_tokens);
 
   // Zero-copy GPU+NPU shared staging buffers

@@ -300,9 +300,13 @@ class FullBoxKernels {
                                      const FbBuf& hi4, const FbBuf& sc, const FbBuf& dyn_ids,
                                      int T, int V_hot, int V_eff, int D);
   void fp4_act_quant_inplace(const FbBuf& x, int rows, int D, int block_size, bool e4m3_scale);
-  void pack_nvfp4_kv(const FbBuf& dst_kv, size_t dst_off, const FbBuf& src_bf16, int lat_count, int D);
-  // Wave 51: Direct BF16 -> 68 B packed FP4 E2M1+E8M0 indexer K writer (replaces fp4_act_quant + copy_gpu, -470 MiB @ 1M!)
+  void pack_nvfp4_kv(const FbBuf& dst_kv, size_t dst_off, const FbBuf& src_bf16, int lat_count, int D,
+                     const FbBuf* cos_tab = nullptr, int start_pos = 0, int pos_stride = 0);
+  // Wave 51+52: Direct BF16 -> 68 B packed FP4 indexer K writer (standalone & fused norm+rope+pack!)
   void pack_idx_k_fp4(const FbBuf& dst_idx_k, size_t dst_off, const FbBuf& src_bf16, int count);
+  void idx_k_norm_rope_pack_fp4(const FbBuf& dst_idx_k, size_t dst_off, const FbBuf& src_bf16,
+                                const FbBuf& norm_w, const FbBuf& cos_tab,
+                                int count, int start_pos, int pos_stride, float eps);
   void compressor_pool2(const FbBuf& out, size_t out_off, const FbBuf& kv0, size_t kv0_off,
                         const FbBuf& kv1, size_t kv1_off, const FbBuf& sc0, size_t sc0_off,
                         const FbBuf& sc1, size_t sc1_off, const FbBuf& norm_w, int n_groups, int D, float eps);
@@ -319,6 +323,15 @@ class FullBoxKernels {
   void select_candidate_blocks(const FbBuf& cand_mask, const FbBuf& scores,
                                int T, int comp_len, int start_pos, int cr, int topk_blocks, int block_size,
                                size_t cmask_off = 0);
+  // Wave 52 (W6-L6): Exact-BMW-CSA2 Block-64 Exact Interval-Arithmetic Indexer Pruning (0.0000% approx error!)
+  void build_idx_bmw(const FbBuf& dst_bmw, const FbBuf& idx_k, int blk0, int n_touched_blks, int total_slots);
+  void indexer_bmw_ub_wmma(const FbBuf& ub_out, const FbBuf& q_idx, const FbBuf& bmw, const FbBuf& weights,
+                           int T, int comp_len, int n_blks, int start_pos, int cr);
+  void bmw_make_seed_mask(const FbBuf& seed_mask, const FbBuf& ub, int T, int n_blks, int cb_stride,
+                          int start_pos, int cr, int n_seed_top, int n_seed_rec);
+  void bmw_make_surv_mask(const FbBuf& surv_mask, const FbBuf& seed_mask, const FbBuf& scores, const FbBuf& ub,
+                          int T, int comp_len, int n_blks, int cb_stride, int start_pos, int cr,
+                          int target_k, int is_blk8);
   void engram_gate(const FbBuf& x, const FbBuf& kv, const FbBuf& xk_w, int T, int D, float eps);
   void hc_mean(const FbBuf& out, size_t out_off, const FbBuf& h, size_t h_off, int T, int D);
   void argmax_f32(const FbBuf& out_id, size_t out_off, const FbBuf& logits, size_t log_off, int N);
@@ -552,6 +565,7 @@ class FullBoxKernels {
   FbKernel k_fp4_aq_32_;
   FbKernel k_pack_nvfp4_kv_;
   FbKernel k_pack_idx_k_fp4_;
+  FbKernel k_idx_k_norm_rope_pack_fp4_;
   FbKernel k_comp_pool2_;
   FbKernel k_comp_pool2_batch_;
   FbKernel k_hc_mean_strided_;
@@ -560,6 +574,10 @@ class FullBoxKernels {
   FbKernel k_idx_topk_;
   FbKernel k_idx_topk_causal_;
   FbKernel k_cand_blks_;
+  FbKernel k_build_idx_bmw_;
+  FbKernel k_idx_bmw_ub_wmma_;
+  FbKernel k_bmw_seed_mask_;
+  FbKernel k_bmw_surv_mask_;
   FbKernel k_engram_gate_;
   FbKernel k_hc_mean_;
   FbKernel k_argmax_;
