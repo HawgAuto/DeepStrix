@@ -2594,6 +2594,13 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
   double pf_b_ms[4] = {}; // 0: nt<=3, 1: 4..32, 2: 33..mega, 3: >mega
   uint64_t pf_b_cnt[4] = {}, pf_b_tok[4] = {};
 
+  // Wave 44B (Brief #6 §0.1): 100% Bit-Exact (0-ULP) YOCO Causal SWA Pyramid Truncation (L20..L39)!
+  // L20 populates full-length b_comp_kv_[3] & b_idx_k_[3]; L20..L39 taper to exact causal light-cone [need_pos(l) .. end).
+  static const bool no_yoco_pyr = (std::getenv("DSV41_NO_YOCO_PYRAMID") != nullptr);
+  const int total_end_pos = init_pos + n_total;
+  const int yoco_l39_pos = std::min(total_end_pos - (W + 1),
+                                    (snap_pos > 0) ? (snap_pos - (W + 1)) : (total_end_pos - (W + 1)));
+
   int32_t final_tok = 0;
   bool attn_mix_done = false;
   for (int tok_off = 0; tok_off < n_total; tok_off += max_chunk) {
@@ -2650,41 +2657,88 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       const int rope_idx = (cr == 0) ? 0 : 1;
       const auto tpf0 = opts_.enable_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
+      // Wave 44B (Brief #6 §0.1): Exact 0-ULP YOCO Causal SWA Pyramid active suffix [y_start .. M) for L20..L39!
+      const bool use_yoco_pyr = !no_yoco_pyr && (l >= 20);
+      const int yoco_need = yoco_l39_pos - (Config::NUM_LAYERS - 1 - l) * (W - 1);
+      const int y_start = use_yoco_pyr ? std::clamp(yoco_need - start_pos, 0, M) : 0;
+      const int yM = M - y_start;
+      const int y_pos = start_pos + y_start;
+
+      bool l20_comp_done = false;
+      if (use_yoco_pyr && l == 20 && y_start > 0 && lw.has_compressor) {
+        // Compute FULL-LENGTH cr=1 b_comp_kv_[3] & b_idx_k_[3] across all M tokens BEFORE tapering L20!
+        const int kv_src20 = Config::kv_source_idx(20);
+        kern_.mhc_pre_rmsnorm_aq(p_x, p_h, 0, p_pre, 0, lw.attn_norm, M, D, Config::RMS_EPS);
+        kern_.bf16_linear(p_clat, 0, p_x, 0, lw.comp_wkv, 0, M, HD, D, true);
+        kern_.rmsnorm(p_clat, p_clat, lw.comp_norm, M, HD, Config::RMS_EPS);
+        if (lw.has_indexer && lw.idx_wk.valid()) {
+          kern_.bf16_linear(p_ikt, 0, p_clat, 0, lw.idx_wk, 0, M, Config::INDEX_HEAD_DIM, HD, true);
+          kern_.rmsnorm(p_ikt, p_ikt, lw.idx_k_norm, M, Config::INDEX_HEAD_DIM, Config::RMS_EPS);
+          kern_.rope_inplace(p_ikt, b_cos_[1], b_sin_[1], M, 1, Config::INDEX_HEAD_DIM,
+                             Config::ROPE_DIM, start_pos, 1, false);
+          kern_.fp4_act_quant_inplace(p_ikt, M, Config::INDEX_HEAD_DIM, 32, false);
+          fb_.copy_gpu(b_idx_k_[kv_src20], (size_t)start_pos * Config::INDEX_HEAD_DIM * 2,
+                       p_ikt, 0, (size_t)M * Config::INDEX_HEAD_DIM * 2);
+        }
+        kern_.rope_inplace(p_clat, b_cos_[1], b_sin_[1], M, 1, HD, Config::ROPE_DIM, start_pos, 1, false);
+        kern_.pack_nvfp4_kv(b_comp_kv_[kv_src20], (size_t)start_pos * Config::COMP_KV_SLOT_BYTES,
+                            p_clat, M, HD);
+        l20_comp_done = true;
+      }
+      if (yM <= 0) {
+        // Chunk ends strictly before layer l's causal light-cone -> skip L20..L39 attn/FFN/MoE completely!
+        for (const auto& kvp : next_pre_map) free_ring.push_back(kvp.second);
+        next_pre_map.clear();
+        next_cold.clear();
+        next_sub_i = 0;
+        next_cold_layer = -1;
+        break;
+      }
+
+      FbBuf h_act    = (y_start > 0) ? p_h.view((size_t)y_start * 4 * D * 2, (size_t)yM * 4 * D * 2) : p_h;
+      FbBuf hn_act   = (y_start > 0 && use_mhc_post_pf) ? p_hn.view((size_t)y_start * 4 * D * 2, (size_t)yM * 4 * D * 2) : p_hn;
+      FbBuf pre_act  = (y_start > 0) ? p_pre.view((size_t)y_start * 16, (size_t)yM * 16) : p_pre;
+      FbBuf pren_act = (y_start > 0) ? p_pren.view((size_t)y_start * 16, (size_t)yM * 16) : p_pren;
+      FbBuf post_act = (y_start > 0) ? p_post.view((size_t)y_start * 16, (size_t)yM * 16) : p_post;
+      FbBuf comb_act = (y_start > 0) ? p_comb.view((size_t)y_start * 64, (size_t)yM * 64) : p_comb;
+
       int ei = Config::engram_idx(l);
       if (ei >= 0 && lw.has_engram && engram_.ready()) {
         const auto& rows_bf16 = engram_.wait_and_get(ei);
         // Sync previous layer's GPU ops before host-writing p_engin inside aliased p_arena (only L1 & L14!)
         fb_.sync_gpu();
         p_engin.write(rows_bf16.data(), rows_bf16.size() * 2);
-        kern_.act_quant_fp8_inplace(p_engin, 0, M, Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM);
+        kern_.act_quant_fp8_inplace(p_engin, 0, yM, Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM);
         kern_.fp8_wmma_gemm(p_engkv, 0, p_engin, 0, lw.eng_wkv.w, lw.eng_wkv.s,
-                            M, (Config::HC_MULT + 1) * D, Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM, true, false);
-        kern_.engram_gate(p_h, p_engkv, lw.eng_q_w, lw.eng_k_w, M, D, Config::RMS_EPS);
+                            yM, (Config::HC_MULT + 1) * D, Config::ENGRAM_HASH_COLS * Config::ENGRAM_HEAD_DIM, true, false);
+        kern_.engram_gate(h_act, p_engkv, lw.eng_q_w, lw.eng_k_w, yM, D, Config::RMS_EPS);
       }
 
       // Wave 37: Tail-window strided hc_mean (at most 2*W+1=257 rows = 7.7 MiB vs 480 MiB!)
       const int mhd_start = std::max(0, M - kMhdCap);
-      const int mhd_len = M - mhd_start;
-      if (has_dspark) {
+      const int mhd_beg = std::max(mhd_start, y_start);
+      const int mhd_len = M - mhd_beg;
+      if (has_dspark && mhd_len > 0) {
         for (int ti = 0; ti < 3; ++ti) {
           if (l == Config::DSPARK_TARGET_LAYERS[ti]) {
-            kern_.hc_mean_strided(p_mhd, 0, p_h, (size_t)mhd_start * 4 * D * 2, mhd_len, D, ti);
+            kern_.hc_mean_strided(p_mhd, (size_t)(mhd_beg - mhd_start) * 3 * D * 2,
+                                  p_h, (size_t)mhd_beg * 4 * D * 2, mhd_len, D, ti);
           }
         }
       }
 
       if (!attn_mix_done) {
-        kern_.mhc_mixes(p_pren, p_post, p_comb, b_mhc_pmix_, b_mhc_pss_,
-                        p_h, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
-                        M, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
+        kern_.mhc_mixes(pren_act, post_act, comb_act, b_mhc_pmix_, b_mhc_pss_,
+                        h_act, lw.hc_attn_fn, lw.hc_attn_scale, lw.hc_attn_base,
+                        yM, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
       }
       attn_mix_done = false;
       // Wave 28C: Fused mhc_pre_rmsnorm_aq (kills act_quant_fp8_inplace(p_x) = -13.4 GiB DRAM & -40 launches on 16K!)
-      kern_.mhc_pre_rmsnorm_aq(p_x, p_h, 0, p_pre, 0, lw.attn_norm, M, D, Config::RMS_EPS);
+      kern_.mhc_pre_rmsnorm_aq(p_x, h_act, 0, pre_act, 0, lw.attn_norm, yM, D, Config::RMS_EPS);
 
-      // Wave 9C + 19A.2: Zero-Bubble Attention-Overlapped Cold-Expert Pre-Stream (M >= 1024, 99% precision!)
+      // Wave 9C + 19A.2: Zero-Bubble Attention-Overlapped Cold-Expert Pre-Stream (yM >= 1024, 99% precision!)
       uint64_t pre_probe_sig = 0;
-      const int pre_probe_M = (M >= 1024) ? std::min(M, 512) : 0;
+      const int pre_probe_M = (yM >= 1024) ? std::min(yM, 512) : 0;
       if (pre_probe_M > 0) {
         kern_.bf16_linear(p_rlog_probe, 0, p_x, 0, lw.gate_w, 0, pre_probe_M, Config::N_ROUTED_EXPERTS, D, false);
         kern_.router_topk(p_ti, p_tw, FbBuf{}, p_rlog_probe, lw.gate_bias,
@@ -2693,13 +2747,13 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         pre_probe_sig = fb_.mark_gpu();
       }
 
-      kern_.fp8_wmma_gemm(p_qr, 0, p_x, 0, lw.wq_a.w, lw.wq_a.s, M, QLR, D, true, false);
+      kern_.fp8_wmma_gemm(p_qr, 0, p_x, 0, lw.wq_a.w, lw.wq_a.s, yM, QLR, D, true, false);
       // Wave 23D: Fused RMSNorm + Block-32 FP8 AQ on p_qr (kills 40 act_quant launches & 4.0 GiB DRAM!)
-      kern_.rmsnorm_aq(p_qr, p_qr, lw.q_norm, M, QLR, Config::RMS_EPS);
+      kern_.rmsnorm_aq(p_qr, p_qr, lw.q_norm, yM, QLR, Config::RMS_EPS);
 
-      kern_.fp8_wmma_gemm(p_kv, 0, p_x, 0, lw.wkv.w, lw.wkv.s, M, HD, D, true, false);
-      kern_.rmsnorm(p_kv, p_kv, lw.kv_norm, M, HD, Config::RMS_EPS);
-      kern_.rope_and_aq(p_kv, b_cos_[rope_idx], b_sin_[rope_idx], M, 1, HD, Config::ROPE_DIM, start_pos, 1, false);
+      kern_.fp8_wmma_gemm(p_kv, 0, p_x, 0, lw.wkv.w, lw.wkv.s, yM, HD, D, true, false);
+      kern_.rmsnorm(p_kv, p_kv, lw.kv_norm, yM, HD, Config::RMS_EPS);
+      kern_.rope_and_aq(p_kv, b_cos_[rope_idx], b_sin_[rope_idx], yM, 1, HD, Config::ROPE_DIM, y_pos, 1, false);
 
       // Launch Attention-Overlapped Pre-Stream NOW while GPU crunches wq_a + wkv + comp_kv + attn!
       std::unordered_map<int, int> pre_map = std::move(next_pre_map);
@@ -2729,7 +2783,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         }
         std::sort(cold_cands.begin(), cold_cands.end(),
                   [](const auto& a, const auto& b) { return a.first > b.first; });
-        const size_t kPreMax = std::min(max_ring_active, static_cast<size_t>((M >= 6144) ? 96 : ((M >= 3072) ? 64 : 32)));
+        const size_t kPreMax = std::min(max_ring_active, static_cast<size_t>((yM >= 6144) ? 96 : ((yM >= 3072) ? 64 : 32)));
         const size_t kWant = (kPreMax > pre_map.size()) ? (kPreMax - pre_map.size()) : 0;
         const size_t take_pre = std::min({kWant, cold_cands.size(), free_ring.size() > min_free_reserve ? (free_ring.size() - min_free_reserve) : 0});
         std::vector<int> pre_gids;
@@ -2750,41 +2804,41 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       }
 
       // 1-launch window history assembly (replaces up to 5,080 serial 1 KiB DMAs!)
-      int hist_len = std::min(start_pos, W - 1);
-      int win_base_pos = start_pos - hist_len;
-      kern_.copy_window_hist(p_whist, b_win_kv_[l], p_kv, 0, hist_len, M, HD, win_base_pos, W);
+      int hist_len = (y_start > 0) ? 0 : std::min(y_pos, W - 1);
+      int win_base_pos = y_pos - hist_len;
+      kern_.copy_window_hist(p_whist, b_win_kv_[l], p_kv, 0, hist_len, yM, HD, win_base_pos, W);
       if (snap_in_chunk) {
         // Wave 25A: snap_pos is a multiple of 128==W, so ring slots 0..127 are literally contiguous p_whist[snap_pos-W..snap_pos-1]!
         const size_t src_row = static_cast<size_t>(snap_pos - W - win_base_pos);
         const size_t one_win = (size_t)W * HD * 2;
         fb_.copy_gpu(p_snap_win, (size_t)l * one_win, p_whist, src_row * HD * 2, one_win);
       }
-      kern_.write_window_kv(b_win_kv_[l], p_kv, 0, M, HD, start_pos, W);
+      kern_.write_window_kv(b_win_kv_[l], p_kv, 0, yM, HD, y_pos, W);
 
       // Batched Compressor + Indexer K + NVFP4 Compressed KV (1 launch instead of 7,680-30,720 serial DMAs!)
       int kv_src = (cr > 0) ? Config::kv_source_idx(l) : -1;
       int end_pos = start_pos + M;
       int comp_len = (cr > 0) ? (end_pos / cr) : 0;
-      if (cr > 0 && lw.has_compressor) {
+      if (cr > 0 && lw.has_compressor && !l20_comp_done) {
         int lat_count = 0;
         int lat_start_slot = start_pos / cr;
         if (cr == 1) {
-          kern_.bf16_linear(p_clat, 0, p_x, 0, lw.comp_wkv, 0, M, HD, D, true);
-          kern_.rmsnorm(p_clat, p_clat, lw.comp_norm, M, HD, Config::RMS_EPS);
-          lat_count = M;
+          kern_.bf16_linear(p_clat, 0, p_x, 0, lw.comp_wkv, 0, yM, HD, D, true);
+          kern_.rmsnorm(p_clat, p_clat, lw.comp_norm, yM, HD, Config::RMS_EPS);
+          lat_count = yM;
         } else {
-          kern_.bf16_linear(p_g_comp, 0, p_x, 0, lw.comp_wkv, 0, M, HD, D, false);
-          kern_.bf16_linear(p_u_comp, 0, p_x, 0, lw.comp_wgate, 0, M, HD, D, false);
+          kern_.bf16_linear(p_g_comp, 0, p_x, 0, lw.comp_wkv, 0, yM, HD, D, false);
+          kern_.bf16_linear(p_u_comp, 0, p_x, 0, lw.comp_wgate, 0, yM, HD, D, false);
           int has_carry = comp_partial_len_[kv_src]; // 0 or 1
-          lat_count = (has_carry + M) / 2;
+          lat_count = (has_carry + yM) / 2;
           if (lat_count > 0) {
             kern_.compressor_pool2_batch(p_clat, 0, p_g_comp, 0, p_u_comp, 0,
                                          b_comp_kv_state_[kv_src], b_comp_sc_state_[kv_src],
                                          lw.comp_norm, lat_count, has_carry != 0, HD, Config::RMS_EPS);
           }
-          if ((has_carry + M) & 1) {
-            fb_.copy_gpu(b_comp_kv_state_[kv_src], 0, p_g_comp, (size_t)(M - 1) * HD * 4, HD * 4);
-            fb_.copy_gpu(b_comp_sc_state_[kv_src], 0, p_u_comp, (size_t)(M - 1) * HD * 4, HD * 4);
+          if ((has_carry + yM) & 1) {
+            fb_.copy_gpu(b_comp_kv_state_[kv_src], 0, p_g_comp, (size_t)(yM - 1) * HD * 4, HD * 4);
+            fb_.copy_gpu(b_comp_sc_state_[kv_src], 0, p_u_comp, (size_t)(yM - 1) * HD * 4, HD * 4);
             comp_partial_len_[kv_src] = 1;
           } else {
             comp_partial_len_[kv_src] = 0;
@@ -2816,9 +2870,9 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       // Tiled Attention Sub-Block (attn_tile = 1024 -> 128 MiB even at M=4096/8192!)
       // Uses 64-Head MQA Hardware BF16 WMMA FlashAttention (16x less DRAM, 16x WMMA compute!)
       const FbBuf* comp_kv_ptr = (cr > 0) ? &b_comp_kv_[kv_src] : nullptr;
-      for (int a0 = 0; a0 < M; a0 += attn_tile) {
-        const int aM = std::min(attn_tile, M - a0);
-        const int a_pos = start_pos + a0;
+      for (int a0 = 0; a0 < yM; a0 += attn_tile) {
+        const int aM = std::min(attn_tile, yM - a0);
+        const int a_pos = y_pos + a0;
         const auto ta0 = opts_.enable_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         // Wave 33A: Padded q_stride (+128 BF16) + Forward Q-RoPE FUSED inside sparse_attn_mqa_wmma (-85.9 GiB DRAM!)
         kern_.fp8_wmma_gemm(p_q, 0, p_qr, (size_t)a0 * QLR * 2, lw.wq_b.w, lw.wq_b.s, aM, H * HD, QLR, true, false, QLR, q_stride);
@@ -2830,7 +2884,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         int n_comp_sel = 0;
         if (cr > 0 && comp_len > 0) {
           n_comp_sel = std::min(Config::INDEX_TOPK, comp_len);
-          cidx_off = (size_t)a0 * n_comp_sel * 4;
+          cidx_off = (size_t)(y_start + a0) * n_comp_sel * 4;
           if (lw.has_indexer) {
             kern_.fp8_wmma_gemm(p_iq, 0, p_qr, (size_t)a0 * QLR * 2, lw.idx_wq_b.w, lw.idx_wq_b.s,
                                 aM, Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM, QLR, true, false);
@@ -2844,7 +2898,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
             const size_t cb_stride = (static_cast<size_t>(comp_len) + 63ULL) >> 6;
             for (int i0 = 0; i0 < aM; i0 += idx_tile) {
               const int iM = std::min(idx_tile, aM - i0);
-              const size_t cm_off = (size_t)(a0 + i0) * cb_stride;
+              const size_t cm_off = (size_t)(y_start + a0 + i0) * cb_stride;
               FbBuf iq_v = p_iq.view((size_t)i0 * Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM * 2,
                                      (size_t)iM * Config::INDEX_N_HEADS * Config::INDEX_HEAD_DIM * 2);
               FbBuf iw_v = p_iw.view((size_t)i0 * Config::INDEX_N_HEADS * 4, (size_t)iM * Config::INDEX_N_HEADS * 4);
@@ -2855,7 +2909,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
                                               Config::CANDIDATE_TOPK_BLOCKS, Config::CANDIDATE_BLOCK_SIZE, cm_off);
               }
               kern_.indexer_topk(p_cidxs, p_isc, iM, comp_len, n_comp_sel,
-                                 (size_t)(a0 + i0) * n_comp_sel * 4, a_pos + i0, cr);
+                                 (size_t)(y_start + a0 + i0) * n_comp_sel * 4, a_pos + i0, cr);
             }
           }
           comp_idx_ptr = &p_cidxs;
@@ -2876,10 +2930,10 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         if (aM <= 8) kern_.act_quant_fp8_inplace(p_oa, (size_t)a0 * oa_stride * 2, aM, oa_stride);
         if (opts_.enable_profile) { fb_.sync_gpu(); pf_att_wo_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta3).count(); }
       }
-      // Wave 30A: Hoisted single-launch wo_b across ALL M tokens (kills 15.75 GiB weight re-reads + 600 launches on 16K!)
+      // Wave 30A: Hoisted single-launch wo_b across ALL yM tokens (kills 15.75 GiB weight re-reads + 600 launches on 16K!)
       {
         const auto ta3b = opts_.enable_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        kern_.fp8_wmma_gemm(p_sub, 0, p_oa, 0, lw.wo_b.w, lw.wo_b.s, M, D, OG * OLR, true, false, oa_stride, D);
+        kern_.fp8_wmma_gemm(p_sub, 0, p_oa, 0, lw.wo_b.w, lw.wo_b.s, yM, D, OG * OLR, true, false, oa_stride, D);
         if (opts_.enable_profile) { fb_.sync_gpu(); pf_att_wo_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta3b).count(); }
       }
       if (opts_.enable_profile) {
@@ -2888,49 +2942,50 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       }
       const auto tpf2 = opts_.enable_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
-      FbBuf& h_mid = use_mhc_post_pf ? p_hn : p_h;
-      if (!no_mhc_post_pf && M >= 16) {
+      FbBuf& h_mid = use_mhc_post_pf ? hn_act : h_act;
+      if (!no_mhc_post_pf && yM >= 16) {
         // Wave 24C: Zero-Reread NT Fused mHC Post + FFN Mixes (opt-in via DSV41_USE_MHC_POST_PF=1)
-        kern_.mhc_post_mixes_nt(h_mid, p_pre, p_post, p_comb, b_mhc_pmix_, b_mhc_pss_,
-                                p_sub, p_h, p_post, p_comb,
+        kern_.mhc_post_mixes_nt(h_mid, pre_act, post_act, comb_act, b_mhc_pmix_, b_mhc_pss_,
+                                p_sub, h_act, post_act, comb_act,
                                 lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
-                                M, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
+                                yM, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
                                 /*sub_is_f32=*/false);
       } else {
-        // Wave 37: In-place mhc_post (h_mid == p_h) eliminates 640 MiB p_hn buffer!
-        kern_.mhc_post(h_mid, p_sub, p_h, p_post, p_comb, M, D);
-        kern_.mhc_mixes(p_pre, p_post, p_comb, b_mhc_pmix_, b_mhc_pss_,
+        // Wave 37: In-place mhc_post (h_mid == h_act) eliminates 640 MiB p_hn buffer!
+        kern_.mhc_post(h_mid, p_sub, h_act, post_act, comb_act, yM, D);
+        kern_.mhc_mixes(pre_act, post_act, comb_act, b_mhc_pmix_, b_mhc_pss_,
                         h_mid, lw.hc_ffn_fn, lw.hc_ffn_scale, lw.hc_ffn_base,
-                        M, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
+                        yM, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
       }
-      kern_.mhc_pre_rmsnorm(p_x, h_mid, 0, p_pren, 0, lw.ffn_norm, M, D, Config::RMS_EPS);
+      kern_.mhc_pre_rmsnorm(p_x, h_mid, 0, pren_act, 0, lw.ffn_norm, yM, D, Config::RMS_EPS);
 
-      // Run Router FIRST + tiny 0.20 ms next-layer probe + mark timeline (ZERO extra GPU wait!)
-      kern_.bf16_linear(p_rlog, 0, p_x, 0, lw.gate_w, 0, M, Config::N_ROUTED_EXPERTS, D, false);
+      // Run Router FIRST + tiny 0.20 ms next-layer tail probe + mark timeline (ZERO extra GPU wait!)
+      kern_.bf16_linear(p_rlog, 0, p_x, 0, lw.gate_w, 0, yM, Config::N_ROUTED_EXPERTS, D, false);
       kern_.router_topk(p_ti, p_tw, FbBuf{}, p_rlog, lw.gate_bias,
-                        M, Config::N_ROUTED_EXPERTS, Config::TOP_K, Config::TOP_K, Config::ROUTED_SCALING_FACTOR);
-      const int next_probe_M = (M >= 1024 && l + 1 < Config::NUM_LAYERS) ? std::min(M, 512) : 0;
+                        yM, Config::N_ROUTED_EXPERTS, Config::TOP_K, Config::TOP_K, Config::ROUTED_SCALING_FACTOR);
+      const int next_probe_M = (yM >= 1024 && l + 1 < Config::NUM_LAYERS) ? std::min(yM, 512) : 0;
       if (next_probe_M > 0) {
         const auto& nlw = weights_.layer(l + 1);
-        kern_.bf16_linear(p_rlog, 0, p_x, 0, nlw.gate_w, 0, next_probe_M, Config::N_ROUTED_EXPERTS, D, false);
+        const size_t tail_x_off = (size_t)(yM - next_probe_M) * D * 2;
+        kern_.bf16_linear(p_rlog, 0, p_x, tail_x_off, nlw.gate_w, 0, next_probe_M, Config::N_ROUTED_EXPERTS, D, false);
         kern_.router_topk(p_tin, p_twn, FbBuf{}, p_rlog, nlw.gate_bias,
                           next_probe_M, Config::N_ROUTED_EXPERTS, Config::TOP_K, Config::TOP_K, Config::ROUTED_SCALING_FACTOR);
       }
       uint64_t rtr_sig = fb_.mark_gpu();
 
       // Queue Shared Expert GEMMs immediately (GPU stays 100% busy while CPU partitions & fires NVMe!)
-      kern_.act_quant_fp8_inplace(p_x, 0, M, D);
+      kern_.act_quant_fp8_inplace(p_x, 0, yM, D);
       static const bool no_fused_sh = (std::getenv("DSV41_NO_FUSED_SH") != nullptr);
-      if (!no_fused_sh && M >= 64) {
-        // Wave 19B + 23B: Fused 64x64 (M<=512) / 128x128 (M>512) W1+W3+SwiGLU+AQ (64 WMMAs/barrier, -12.1 GiB DRAM!)
+      if (!no_fused_sh && yM >= 64) {
+        // Wave 19B + 23B: Fused 64x64 (yM<=512) / 128x128 (yM>512) W1+W3+SwiGLU+AQ (64 WMMAs/barrier, -12.1 GiB DRAM!)
         kern_.fp8_wmma_w1w3_swiglu_aq(p_mid, p_x, lw.sh_w1.w, lw.sh_w1.s, lw.sh_w3.w, lw.sh_w3.s,
-                                      M, INTER, D, Config::SWIGLU_LIMIT);
+                                      yM, INTER, D, Config::SWIGLU_LIMIT);
       } else {
-        kern_.fp8_wmma_gemm(p_g, 0, p_x, 0, lw.sh_w1.w, lw.sh_w1.s, M, INTER, D, false, false);
-        kern_.fp8_wmma_gemm(p_u, 0, p_x, 0, lw.sh_w3.w, lw.sh_w3.s, M, INTER, D, false, false);
-        kern_.swiglu_actquant_bf16(p_mid, 0, p_g, 0, p_u, 0, M, INTER, Config::SWIGLU_LIMIT);
+        kern_.fp8_wmma_gemm(p_g, 0, p_x, 0, lw.sh_w1.w, lw.sh_w1.s, yM, INTER, D, false, false);
+        kern_.fp8_wmma_gemm(p_u, 0, p_x, 0, lw.sh_w3.w, lw.sh_w3.s, yM, INTER, D, false, false);
+        kern_.swiglu_actquant_bf16(p_mid, 0, p_g, 0, p_u, 0, yM, INTER, Config::SWIGLU_LIMIT);
       }
-      kern_.fp8_wmma_gemm(p_acc, 0, p_mid, 0, lw.sh_w2.w, lw.sh_w2.s, M, D, INTER, false, false);
+      kern_.fp8_wmma_gemm(p_acc, 0, p_mid, 0, lw.sh_w2.w, lw.sh_w2.s, yM, D, INTER, false, false);
 
       // Wait ONLY for router_topk (returns while GPU is still crunching sh_w1/sh_w3/sh_w2!)
       fb_.wait_gpu(rtr_sig);
@@ -2949,15 +3004,15 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         }
         std::vector<std::pair<int, int>> ncands;
         ncands.reserve(64);
-        const int min_ncnt = (M >= 4096) ? 3 : 6;
+        const int min_ncnt = (yM >= 4096) ? 3 : 6;
         for (int e = 0; e < Config::N_ROUTED_EXPERTS; ++e) {
-          if (ncnt[e] < min_ncnt) continue; // Wave 33D: >=3 at M>=4096 fills 8K/16K cross-layer NVMe pipe!
+          if (ncnt[e] < min_ncnt) continue; // Wave 33D: >=3 at yM>=4096 fills 8K/16K cross-layer NVMe pipe!
           int ngid = (l + 1) * Config::N_ROUTED_EXPERTS + e;
           if (!cache_.is_cached_or_loading(ngid)) ncands.push_back({static_cast<int>(ncnt[e]), ngid});
         }
         std::sort(ncands.begin(), ncands.end(),
                   [](const auto& a, const auto& b) { return a.first > b.first; });
-        const size_t kTakeNext = std::min<size_t>((M >= 4096) ? 48 : 16, ncands.size());
+        const size_t kTakeNext = std::min<size_t>((yM >= 4096) ? 48 : 16, ncands.size());
         next_cold.clear();
         next_cold.reserve(kTakeNext);
         for (size_t i = 0; i < kTakeNext; ++i) next_cold.push_back(ncands[i].second);
@@ -2973,10 +3028,10 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       int32_t tail64[Config::N_ROUTED_EXPERTS] = {};
       int32_t tail512[Config::N_ROUTED_EXPERTS] = {};
       int32_t tail2048[Config::N_ROUTED_EXPERTS] = {};
-      const int t64_beg   = std::max(0, M - 64);
-      const int t512_beg  = std::max(0, M - 512);
-      const int t2048_beg = std::max(0, M - 2048);
-      for (int t = 0; t < M; ++t) {
+      const int t64_beg   = std::max(0, yM - 64);
+      const int t512_beg  = std::max(0, yM - 512);
+      const int t2048_beg = std::max(0, yM - 2048);
+      for (int t = 0; t < yM; ++t) {
         const bool in64   = (t >= t64_beg);
         const bool in512  = (t >= t512_beg);
         const bool in2048 = (t >= t2048_beg);
@@ -2998,10 +3053,10 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       int32_t* h_ridxs = static_cast<int32_t*>(p_ridxs.host_ptr);
       float*   h_rwts  = static_cast<float*>(p_rwts.host_ptr);
       size_t cur_off = 0;
-      const float inv64   = 1.0f / (6.0f * std::max(1, std::min(64, M)));
-      const float inv512  = 1.0f / (6.0f * std::max(1, std::min(512, M)));
-      const float inv2048 = 1.0f / (6.0f * std::max(1, std::min(2048, M)));
-      const float inv_all = 1.0f / (6.0f * std::max(1, M));
+      const float inv64   = 1.0f / (6.0f * std::max(1, std::min(64, yM)));
+      const float inv512  = 1.0f / (6.0f * std::max(1, std::min(512, yM)));
+      const float inv2048 = 1.0f / (6.0f * std::max(1, std::min(2048, yM)));
+      const float inv_all = 1.0f / (6.0f * std::max(1, yM));
       for (int e = 0; e < Config::N_ROUTED_EXPERTS; ++e) {
         if (!exp_rows[e].empty()) {
           size_t nt = exp_rows[e].size();
@@ -3026,19 +3081,19 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       std::vector<int> misses;
       cache_.partition_prefill_layer(l, active_gids, hits, misses, &active_utils);
 
-      // Wave 43B (C3+C5): Rank misses for M>=16 with dynamic cap up to 140 for active tail2048/512/64 experts!
+      // Wave 43B (C3+C5): Rank misses for yM>=16 with dynamic cap up to 140 for active tail2048/512/64 experts!
       uint8_t want_promote[Config::N_ROUTED_EXPERTS] = {};
-      if (M >= 16 && !misses.empty()) {
+      if (yM >= 16 && !misses.empty()) {
         std::vector<std::pair<float, int>> prom_cands;
         prom_cands.reserve(misses.size());
         for (int gid : misses) {
           int le = gid - l * Config::N_ROUTED_EXPERTS;
           if (is_last_chunk) {
             if (tail64[le] > 0 || tail512[le] > 0 || tail2048[le] > 0 ||
-                static_cast<int>(exp_rows[le].size()) >= std::max(16, M / 128)) {
+                static_cast<int>(exp_rows[le].size()) >= std::max(16, yM / 128)) {
               prom_cands.push_back({exp_util[le], le});
             }
-          } else if (static_cast<int>(exp_rows[le].size()) >= std::max(64, M / 64)) {
+          } else if (static_cast<int>(exp_rows[le].size()) >= std::max(64, yM / 64)) {
             prom_cands.push_back({exp_util[le], le});
           }
         }
@@ -3612,18 +3667,19 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
 
       const bool next_has_engram = (l + 1 < Config::NUM_LAYERS) &&
           (Config::engram_idx(l + 1) >= 0 && weights_.layer(l + 1).has_engram && engram_.ready());
-      if (!no_mhc_post_pf && M >= 16 && l + 1 < Config::NUM_LAYERS && !next_has_engram) {
+      const bool next_yoco_shift = !no_yoco_pyr && (l + 1 >= 20);
+      if (!no_mhc_post_pf && yM >= 16 && l + 1 < Config::NUM_LAYERS && !next_has_engram && !next_yoco_shift) {
         // Wave 24C: Zero-Reread NT Fused F32-Sub mHC Post + Next-Layer Attn Mixes (opt-in)
         const auto& nlw = weights_.layer(l + 1);
-        kern_.mhc_post_mixes_nt(p_h, p_pren, p_post, p_comb, b_mhc_pmix_, b_mhc_pss_,
-                                p_acc, h_mid, p_post, p_comb,
+        kern_.mhc_post_mixes_nt(h_act, pren_act, post_act, comb_act, b_mhc_pmix_, b_mhc_pss_,
+                                p_acc, h_mid, post_act, comb_act,
                                 nlw.hc_attn_fn, nlw.hc_attn_scale, nlw.hc_attn_base,
-                                M, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
+                                yM, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS,
                                 /*sub_is_f32=*/true);
         attn_mix_done = true;
       } else {
-        // Wave 32C + 37: In-place F32-sub mhc_post_f32 (h_mid == p_h -> -640 MiB p_hn + -26.8 GiB DRAM!)
-        kern_.mhc_post_f32(p_h, p_acc, h_mid, p_post, p_comb, M, D);
+        // Wave 32C + 37: In-place F32-sub mhc_post_f32 (h_mid == h_act -> -640 MiB p_hn + -26.8 GiB DRAM!)
+        kern_.mhc_post_f32(h_act, p_acc, h_mid, post_act, comb_act, yM, D);
       }
       if (next_cold_layer == l + 1 && next_sub_i < next_cold.size()) {
         pump_next_pre(0, max_ring_active, min_free_reserve);
@@ -3951,6 +4007,11 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
       arena_bytes / (1024.0 * 1024.0 * 1024.0), ring_slots,
       ring_borrowed ? "BORROWED 0B" : "mmap", alloc_cmask ? "ON" : "OFF");
 
+  // Wave 44B (Brief #6 §0.1): 100% Bit-Exact (0-ULP) YOCO Causal SWA Pyramid Truncation (L20..L39) for Layer-First!
+  static const bool no_yoco_pyr_lf = (std::getenv("DSV41_NO_YOCO_PYRAMID") != nullptr);
+  const int lf_end_pos = init_pos + n_total;
+  const int lf_yoco_l39_pos = lf_end_pos - (W + 1);
+
   int32_t final_tok = 0;
   for (int sb_off = 0; sb_off < n_total; sb_off += max_S) {
     if (sb_off > 0) fb_.sync_gpu();
@@ -3986,8 +4047,40 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
       const int ei = Config::engram_idx(l);
       const bool do_engram = (ei >= 0 && lw.has_engram && engram_.ready());
 
-      // Phase 1: Chunked Engram + Attention + Compressor + Indexer + Shared Expert + Router across c=0..S in C-slices
-      for (int c_off = 0; c_off < S; c_off += C) {
+      // Wave 44B (Brief #6 §0.1): Exact 0-ULP YOCO Causal SWA Pyramid [y_start .. S) for L20..L39!
+      const bool use_yoco_lf = !no_yoco_pyr_lf && (l >= 20);
+      const int yoco_need = lf_yoco_l39_pos - (Config::NUM_LAYERS - 1 - l) * (W - 1);
+      const int y_start = use_yoco_lf ? std::clamp(yoco_need - sb_pos, 0, S) : 0;
+      const int S_act = S - y_start;
+
+      if (use_yoco_lf && l == 20 && y_start > 0 && lw.has_compressor) {
+        // Compute FULL-LENGTH cr=1 b_comp_kv_[3] & b_idx_k_[3] for prefix [0 .. y_start) BEFORE tapering L20!
+        for (int c_off = 0; c_off < y_start; c_off += C) {
+          const int M = std::min(C, y_start - c_off);
+          const int c_pos = sb_pos + c_off;
+          FbBuf h_v   = s_h.view((size_t)c_off * 4 * D * 2, (size_t)M * 4 * D * 2);
+          FbBuf pre_v = s_pre.view((size_t)c_off * 16, (size_t)M * 16);
+          kern_.mhc_pre_rmsnorm_aq(p_x, h_v, 0, pre_v, 0, lw.attn_norm, M, D, Config::RMS_EPS);
+          kern_.bf16_linear(p_clat, 0, p_x, 0, lw.comp_wkv, 0, M, HD, D, true);
+          kern_.rmsnorm(p_clat, p_clat, lw.comp_norm, M, HD, Config::RMS_EPS);
+          if (lw.has_indexer && lw.idx_wk.valid()) {
+            kern_.bf16_linear(p_ikt, 0, p_clat, 0, lw.idx_wk, 0, M, Config::INDEX_HEAD_DIM, HD, true);
+            kern_.rmsnorm(p_ikt, p_ikt, lw.idx_k_norm, M, Config::INDEX_HEAD_DIM, Config::RMS_EPS);
+            kern_.rope_inplace(p_ikt, b_cos_[1], b_sin_[1], M, 1, Config::INDEX_HEAD_DIM,
+                               Config::ROPE_DIM, c_pos, 1, false);
+            kern_.fp4_act_quant_inplace(p_ikt, M, Config::INDEX_HEAD_DIM, 32, false);
+            fb_.copy_gpu(b_idx_k_[kv_src], (size_t)c_pos * Config::INDEX_HEAD_DIM * 2,
+                         p_ikt, 0, (size_t)M * Config::INDEX_HEAD_DIM * 2);
+          }
+          kern_.rope_inplace(p_clat, b_cos_[1], b_sin_[1], M, 1, HD, Config::ROPE_DIM, c_pos, 1, false);
+          kern_.pack_nvfp4_kv(b_comp_kv_[kv_src], (size_t)c_pos * Config::COMP_KV_SLOT_BYTES,
+                              p_clat, M, HD);
+        }
+      }
+      if (S_act <= 0) break; // Earlier super-block ends strictly before YOCO light-cone -> skip L20..L39 MoE/FFN/SWA!
+
+      // Phase 1: Chunked Engram + Attention + Compressor + Indexer + Shared Expert + Router across c=y_start..S in C-slices
+      for (int c_off = y_start; c_off < S; c_off += C) {
         const int M = std::min(C, S - c_off);
         const int c_pos = sb_pos + c_off;
         FbBuf h_v    = s_h.view((size_t)c_off * 4 * D * 2, (size_t)M * 4 * D * 2);
@@ -4037,7 +4130,7 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
         kern_.rmsnorm(p_kv, p_kv, lw.kv_norm, M, HD, Config::RMS_EPS);
         kern_.rope_and_aq(p_kv, b_cos_[rope_idx], b_sin_[rope_idx], M, 1, HD, Config::ROPE_DIM, c_pos, 1, false);
 
-        int hist_len = std::min(c_pos, W - 1);
+        int hist_len = (y_start > 0 && c_off == y_start) ? 0 : std::min(c_pos, W - 1);
         int win_base_pos = c_pos - hist_len;
         kern_.copy_window_hist(p_whist, b_win_kv_[l], p_kv, 0, hist_len, M, HD, win_base_pos, W);
         kern_.write_window_kv(b_win_kv_[l], p_kv, 0, M, HD, c_pos, W);
@@ -4163,10 +4256,10 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
       int32_t tail64[Config::N_ROUTED_EXPERTS] = {};
       int32_t tail512[Config::N_ROUTED_EXPERTS] = {};
       int32_t tail2048[Config::N_ROUTED_EXPERTS] = {};
-      const int t64_beg   = std::max(0, S - 64);
-      const int t512_beg  = std::max(0, S - 512);
-      const int t2048_beg = std::max(0, S - 2048);
-      for (int t = 0; t < S; ++t) {
+      const int t64_beg   = std::max(y_start, S - 64);
+      const int t512_beg  = std::max(y_start, S - 512);
+      const int t2048_beg = std::max(y_start, S - 2048);
+      for (int t = y_start; t < S; ++t) {
         const bool in64   = (t >= t64_beg);
         const bool in512  = (t >= t512_beg);
         const bool in2048 = (t >= t2048_beg);
@@ -4188,10 +4281,10 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
       int32_t* h_ridxs = static_cast<int32_t*>(s_ridxs.host_ptr);
       float*   h_rwts  = static_cast<float*>(s_rwts.host_ptr);
       size_t cur_off = 0;
-      const float inv64   = 1.0f / (6.0f * std::max(1, std::min(64, S)));
-      const float inv512  = 1.0f / (6.0f * std::max(1, std::min(512, S)));
-      const float inv2048 = 1.0f / (6.0f * std::max(1, std::min(2048, S)));
-      const float inv_all = 1.0f / (6.0f * std::max(1, S));
+      const float inv64   = 1.0f / (6.0f * std::max(1, std::min(64, S_act)));
+      const float inv512  = 1.0f / (6.0f * std::max(1, std::min(512, S_act)));
+      const float inv2048 = 1.0f / (6.0f * std::max(1, std::min(2048, S_act)));
+      const float inv_all = 1.0f / (6.0f * std::max(1, S_act));
       for (int e = 0; e < Config::N_ROUTED_EXPERTS; ++e) {
         if (!exp_rows[e].empty()) {
           size_t nt = exp_rows[e].size();
@@ -4567,8 +4660,8 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
         cache_.unpin_slots(hits);
       }
 
-      // Phase 3: In-place mhc_post_f32 across all S tokens (out_h == res_h, 0 extra 2.5 GiB buffer!)
-      for (int c_off = 0; c_off < S; c_off += C) {
+      // Phase 3: In-place mhc_post_f32 across active [y_start..S) tokens (out_h == res_h, 0 extra 2.5 GiB buffer!)
+      for (int c_off = y_start; c_off < S; c_off += C) {
         const int M = std::min(C, S - c_off);
         FbBuf h_v    = s_h.view((size_t)c_off * 4 * D * 2, (size_t)M * 4 * D * 2);
         FbBuf acc_v  = s_acc.view((size_t)c_off * D * 4, (size_t)M * D * 4);
