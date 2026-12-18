@@ -341,9 +341,16 @@ class Dsv41EngineFB {
   int npu_layers_seen_ = 0;
   SamplingParams active_sampling_{};
   std::mt19937_64 rng_{};
+  uint32_t stoch_seed_lo_ = 0;
+  uint32_t stoch_seed_hi_ = 0;
+  uint32_t stoch_pass_id_ = 0;
+  uint64_t stoch_cert_ok_ = 0;
+  uint64_t stoch_cert_fb_ = 0;
   std::vector<float> sample_probs_;
   int32_t sample_logits_tvd0(const float* logits, int V, int32_t exclude_tok = -1,
                              float* out_query_prob = nullptr, int32_t query_tok = -1);
+  int32_t sample_logits_philox_gumbel(const float* logits, int V, int tok_idx, uint32_t pass_id);
+  void run_certified_stochastic_head(int T, std::vector<int32_t>& out_tokens);
   std::vector<ExpertRequestResult> prev_layer_reqs_;
 
   // Indirect GPU-side decode position slots: [0]=decode start_pos, [1]=seed_dspark pos, [2]=draft_dspark main_pos

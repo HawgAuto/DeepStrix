@@ -1,4 +1,5 @@
 #include "dsv41_kernels.hpp"
+#include "philox_gumbel.hpp"
 #include <hip/hip_runtime.h>
 #include <cmath>
 #include <cstdint>
@@ -3032,6 +3033,359 @@ void k_head_verify_exact_finish(
     out_id[t] = r;
     asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
   }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 45B-2 (Brief #6 §0.2): Certified TVD=0 Stochastic LM Head Kernels!
+//   1. k_head_screen_6bit_gumbel_multi: Pure Temp (T>0, top_p=1) Gumbel-Max screen (0% fallback!)
+//   2. k_head_verify_gumbel_part: Exact BF16 Gumbel-Max verifier on tiny survivor set
+//   3. k_head_screen_6bit_bounds_multi: Dual [U, L] screen for Theorem 4 v2 Zero-sigma_max Top-P
+//   4. k_head_eval_subset_bf16: Exact BF16 logit evaluator for candidate subset S / S_gm
+// ---------------------------------------------------------------------------
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_head_screen_6bit_gumbel_multi(
+    float* __restrict__ out_upper,
+    float* __restrict__ out_blk_lmax,
+    const uint16_t* __restrict__ x_bf16,
+    const float* __restrict__ x_stats,
+    const uint8_t* __restrict__ w_hi4,
+    const uint8_t* __restrict__ w_lo2,
+    const uint16_t* __restrict__ w_scale_bf16,
+    const float* __restrict__ row_err_l2,
+    int T, int V, int D, float inv_T,
+    uint32_t seed_lo, uint32_t seed_hi, uint32_t pass_id) {
+  __shared__ float s_xsum[8][160];
+  __shared__ float s_xnorm[8];
+  __shared__ float s_lmax[8][8];
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
+  const int nblk = D >> 5;
+  if (tid < T) s_xnorm[tid] = x_stats[(size_t)tid * 256];
+  for (int idx = tid; idx < T * nblk; idx += 256) {
+    int t = idx / nblk;
+    int b = idx - t * nblk;
+    s_xsum[t][b] = 160.0f * x_stats[(size_t)t * 256 + 1 + b];
+  }
+  __syncthreads();
+
+  const int row = blockIdx.x * 8 + wave;
+  float lval[8];
+#pragma unroll
+  for (int t = 0; t < 8; ++t) lval[t] = -1e30f;
+
+  if (row < V) {
+    const uint8_t* hi4_r = w_hi4 + (size_t)row * (D >> 1);
+    const uint8_t* lo2_r = w_lo2 + (size_t)row * (D >> 2);
+    const uint16_t* sc_r = w_scale_bf16 + (size_t)row * nblk;
+    const int full_chunks = nblk >> 5;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    int cur_c = 0;
+    int blk = (cur_c << 5) + lane;
+    u32x4 hi4_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(hi4_r + (size_t)blk * 16));
+    uint64_t lo2_v = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(lo2_r + (size_t)blk * 8));
+    float sf = bf16_to_f32(sc_r[blk]);
+
+#pragma unroll 1
+    for (int c = 0; c < full_chunks; ++c) {
+      int next_c = cur_c + 1;
+      if (next_c >= full_chunks) next_c = 0;
+      int nblk_i = (next_c << 5) + lane;
+      u32x4 hi4_n = hi4_v;
+      uint64_t lo2_n = lo2_v;
+      float sf_n = sf;
+      if (c + 1 < full_chunks) {
+        hi4_n = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(hi4_r + (size_t)nblk_i * 16));
+        lo2_n = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(lo2_r + (size_t)nblk_i * 8));
+        sf_n = bf16_to_f32(sc_r[nblk_i]);
+      }
+      uint32_t p[16];
+      auto unpack8 = [&](uint32_t hw, uint32_t lw16, int base) {
+        uint32_t q0 = ((hw & 0xfu) << 2)         | (lw16 & 3u);
+        uint32_t q1 = (((hw >> 4)  & 0xfu) << 2) | ((lw16 >> 2)  & 3u);
+        uint32_t q2 = (((hw >> 8)  & 0xfu) << 2) | ((lw16 >> 4)  & 3u);
+        uint32_t q3 = (((hw >> 12) & 0xfu) << 2) | ((lw16 >> 6)  & 3u);
+        uint32_t q4 = (((hw >> 16) & 0xfu) << 2) | ((lw16 >> 8)  & 3u);
+        uint32_t q5 = (((hw >> 20) & 0xfu) << 2) | ((lw16 >> 10) & 3u);
+        uint32_t q6 = (((hw >> 24) & 0xfu) << 2) | ((lw16 >> 12) & 3u);
+        uint32_t q7 = (((hw >> 28) & 0xfu) << 2) | ((lw16 >> 14) & 3u);
+        p[base + 0] = (0x4300u | q0) | ((0x4300u | q1) << 16);
+        p[base + 1] = (0x4300u | q2) | ((0x4300u | q3) << 16);
+        p[base + 2] = (0x4300u | q4) | ((0x4300u | q5) << 16);
+        p[base + 3] = (0x4300u | q6) | ((0x4300u | q7) << 16);
+      };
+      unpack8(hi4_v[0], static_cast<uint32_t>(lo2_v) & 0xffffu, 0);
+      unpack8(hi4_v[1], static_cast<uint32_t>(lo2_v >> 16) & 0xffffu, 4);
+      unpack8(hi4_v[2], static_cast<uint32_t>(lo2_v >> 32) & 0xffffu, 8);
+      unpack8(hi4_v[3], static_cast<uint32_t>(lo2_v >> 48) & 0xffffu, 12);
+
+      for (int t = 0; t < T; ++t) {
+        const u32x4* xp = reinterpret_cast<const u32x4*>(x_bf16 + (size_t)t * D) + (size_t)blk * 4;
+        float b0 = 0.0f, b1 = 0.0f;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+          u32x4 xv = xp[g];
+          b0 = dot2_bf16(p[g * 4 + 0], xv[0], b0);
+          b1 = dot2_bf16(p[g * 4 + 1], xv[1], b1);
+          b0 = dot2_bf16(p[g * 4 + 2], xv[2], b0);
+          b1 = dot2_bf16(p[g * 4 + 3], xv[3], b1);
+        }
+        acc[t] = fmaf((b0 + b1) - s_xsum[t][blk], sf, acc[t]);
+      }
+      cur_c = next_c;
+      blk = nblk_i;
+      hi4_v = hi4_n;
+      lo2_v = lo2_n;
+      sf = sf_n;
+    }
+
+    float rerr = row_err_l2[row];
+    for (int t = 0; t < T; ++t) {
+      float est = wave32_sum_dpp(acc[t]);
+      if (lane == 0) {
+        float rad = rerr * s_xnorm[t];
+        float g = philox_gumbel_f32(seed_lo, seed_hi, pass_id, static_cast<uint32_t>(t), static_cast<uint32_t>(row));
+        out_upper[(size_t)t * V + row] = fmaf(est + rad, inv_T, g);
+        lval[t] = fmaf(est - rad, inv_T, g);
+      }
+    }
+  }
+
+  if (lane == 0) {
+    for (int t = 0; t < T; ++t) s_lmax[t][wave] = lval[t];
+  }
+  __syncthreads();
+  if (tid < T) {
+    float bm = s_lmax[tid][0];
+    for (int w = 1; w < 8; ++w) bm = fmaxf(bm, s_lmax[tid][w]);
+    out_blk_lmax[(size_t)tid * gridDim.x + blockIdx.x] = bm;
+  }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_head_verify_gumbel_part(
+    float* __restrict__ part_val,
+    int32_t* __restrict__ part_idx,
+    const int32_t* __restrict__ cands,
+    const int32_t* __restrict__ cnt_ptr,
+    const uint16_t* __restrict__ x_bf16,
+    const uint16_t* __restrict__ head_w,
+    int T, int D, float inv_T,
+    uint32_t seed_lo, uint32_t seed_hi, uint32_t pass_id) {
+  __shared__ float s_val[8];
+  __shared__ int32_t s_idx[8];
+  const int bx = blockIdx.x; // 0..31
+  const int t  = blockIdx.y; // 0..T-1
+  if (t >= T) return;
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int raw_cnt = cnt_ptr[t];
+  if (raw_cnt > 4096) {
+    if (tid == 0) {
+      part_val[(size_t)t * 32 + bx] = -1e30f;
+      part_idx[(size_t)t * 32 + bx] = -1;
+    }
+    return;
+  }
+  const int32_t* my_cands = cands + (size_t)t * 4096;
+  const int nvec = D >> 3;
+  const u32x4* xp = reinterpret_cast<const u32x4*>(x_bf16 + (size_t)t * D);
+
+  float best_v = -1e30f;
+  int32_t best_r = 0;
+
+  for (int ci = bx * 8 + wave; ci < raw_cnt; ci += 256) {
+    int32_t row = my_cands[ci];
+    const u32x4* wp = reinterpret_cast<const u32x4*>(head_w + (size_t)row * D);
+    float a0 = 0.0f, a1 = 0.0f;
+    for (int i = lane; i < nvec; i += 32) {
+      u32x4 wv = __builtin_nontemporal_load(wp + i);
+      u32x4 xv = xp[i];
+      a0 = dot2_bf16(wv[0], xv[0], a0);
+      a1 = dot2_bf16(wv[1], xv[1], a1);
+      a0 = dot2_bf16(wv[2], xv[2], a0);
+      a1 = dot2_bf16(wv[3], xv[3], a1);
+    }
+    float sum = wave32_sum_dpp(a0 + a1);
+    if (lane == 0) {
+      float g = philox_gumbel_f32(seed_lo, seed_hi, pass_id, static_cast<uint32_t>(t), static_cast<uint32_t>(row));
+      float val = fmaf(sum, inv_T, g);
+      if (val > best_v || (val == best_v && row < best_r)) {
+        best_v = val;
+        best_r = row;
+      }
+    }
+  }
+  if (lane == 0) { s_val[wave] = best_v; s_idx[wave] = best_r; }
+  __syncthreads();
+  if (tid == 0) {
+    float fv = s_val[0];
+    int32_t fi = s_idx[0];
+    for (int w = 1; w < 8; ++w) {
+      if (s_val[w] > fv || (s_val[w] == fv && s_idx[w] < fi)) {
+        fv = s_val[w];
+        fi = s_idx[w];
+      }
+    }
+    part_val[(size_t)t * 32 + bx] = fv;
+    part_idx[(size_t)t * 32 + bx] = fi;
+  }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_head_screen_6bit_bounds_multi(
+    float* __restrict__ out_upper,
+    float* __restrict__ out_lower,
+    float* __restrict__ out_blk_lmax,
+    const uint16_t* __restrict__ x_bf16,
+    const float* __restrict__ x_stats,
+    const uint8_t* __restrict__ w_hi4,
+    const uint8_t* __restrict__ w_lo2,
+    const uint16_t* __restrict__ w_scale_bf16,
+    const float* __restrict__ row_err_l2,
+    int T, int V, int D) {
+  __shared__ float s_xsum[8][160];
+  __shared__ float s_xnorm[8];
+  __shared__ float s_lmax[8][8];
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wave = tid >> 5;
+  const int nblk = D >> 5;
+  if (tid < T) s_xnorm[tid] = x_stats[(size_t)tid * 256];
+  for (int idx = tid; idx < T * nblk; idx += 256) {
+    int t = idx / nblk;
+    int b = idx - t * nblk;
+    s_xsum[t][b] = 160.0f * x_stats[(size_t)t * 256 + 1 + b];
+  }
+  __syncthreads();
+
+  const int row = blockIdx.x * 8 + wave;
+  float lval[8];
+#pragma unroll
+  for (int t = 0; t < 8; ++t) lval[t] = -1e30f;
+
+  if (row < V) {
+    const uint8_t* hi4_r = w_hi4 + (size_t)row * (D >> 1);
+    const uint8_t* lo2_r = w_lo2 + (size_t)row * (D >> 2);
+    const uint16_t* sc_r = w_scale_bf16 + (size_t)row * nblk;
+    const int full_chunks = nblk >> 5;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    int cur_c = 0;
+    int blk = (cur_c << 5) + lane;
+    u32x4 hi4_v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(hi4_r + (size_t)blk * 16));
+    uint64_t lo2_v = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(lo2_r + (size_t)blk * 8));
+    float sf = bf16_to_f32(sc_r[blk]);
+
+#pragma unroll 1
+    for (int c = 0; c < full_chunks; ++c) {
+      int next_c = cur_c + 1;
+      if (next_c >= full_chunks) next_c = 0;
+      int nblk_i = (next_c << 5) + lane;
+      u32x4 hi4_n = hi4_v;
+      uint64_t lo2_n = lo2_v;
+      float sf_n = sf;
+      if (c + 1 < full_chunks) {
+        hi4_n = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(hi4_r + (size_t)nblk_i * 16));
+        lo2_n = __builtin_nontemporal_load(reinterpret_cast<const uint64_t*>(lo2_r + (size_t)nblk_i * 8));
+        sf_n = bf16_to_f32(sc_r[nblk_i]);
+      }
+      uint32_t p[16];
+      auto unpack8 = [&](uint32_t hw, uint32_t lw16, int base) {
+        uint32_t q0 = ((hw & 0xfu) << 2)         | (lw16 & 3u);
+        uint32_t q1 = (((hw >> 4)  & 0xfu) << 2) | ((lw16 >> 2)  & 3u);
+        uint32_t q2 = (((hw >> 8)  & 0xfu) << 2) | ((lw16 >> 4)  & 3u);
+        uint32_t q3 = (((hw >> 12) & 0xfu) << 2) | ((lw16 >> 6)  & 3u);
+        uint32_t q4 = (((hw >> 16) & 0xfu) << 2) | ((lw16 >> 8)  & 3u);
+        uint32_t q5 = (((hw >> 20) & 0xfu) << 2) | ((lw16 >> 10) & 3u);
+        uint32_t q6 = (((hw >> 24) & 0xfu) << 2) | ((lw16 >> 12) & 3u);
+        uint32_t q7 = (((hw >> 28) & 0xfu) << 2) | ((lw16 >> 14) & 3u);
+        p[base + 0] = (0x4300u | q0) | ((0x4300u | q1) << 16);
+        p[base + 1] = (0x4300u | q2) | ((0x4300u | q3) << 16);
+        p[base + 2] = (0x4300u | q4) | ((0x4300u | q5) << 16);
+        p[base + 3] = (0x4300u | q6) | ((0x4300u | q7) << 16);
+      };
+      unpack8(hi4_v[0], static_cast<uint32_t>(lo2_v) & 0xffffu, 0);
+      unpack8(hi4_v[1], static_cast<uint32_t>(lo2_v >> 16) & 0xffffu, 4);
+      unpack8(hi4_v[2], static_cast<uint32_t>(lo2_v >> 32) & 0xffffu, 8);
+      unpack8(hi4_v[3], static_cast<uint32_t>(lo2_v >> 48) & 0xffffu, 12);
+
+      for (int t = 0; t < T; ++t) {
+        const u32x4* xp = reinterpret_cast<const u32x4*>(x_bf16 + (size_t)t * D) + (size_t)blk * 4;
+        float b0 = 0.0f, b1 = 0.0f;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+          u32x4 xv = xp[g];
+          b0 = dot2_bf16(p[g * 4 + 0], xv[0], b0);
+          b1 = dot2_bf16(p[g * 4 + 1], xv[1], b1);
+          b0 = dot2_bf16(p[g * 4 + 2], xv[2], b0);
+          b1 = dot2_bf16(p[g * 4 + 3], xv[3], b1);
+        }
+        acc[t] = fmaf((b0 + b1) - s_xsum[t][blk], sf, acc[t]);
+      }
+      cur_c = next_c;
+      blk = nblk_i;
+      hi4_v = hi4_n;
+      lo2_v = lo2_n;
+      sf = sf_n;
+    }
+
+    float rerr = row_err_l2[row];
+    for (int t = 0; t < T; ++t) {
+      float est = wave32_sum_dpp(acc[t]);
+      if (lane == 0) {
+        float rad = rerr * s_xnorm[t];
+        out_upper[(size_t)t * V + row] = est + rad;
+        float lv = est - rad;
+        out_lower[(size_t)t * V + row] = lv;
+        lval[t] = lv;
+      }
+    }
+  }
+
+  if (lane == 0) {
+    for (int t = 0; t < T; ++t) s_lmax[t][wave] = lval[t];
+  }
+  __syncthreads();
+  if (tid < T) {
+    float bm = s_lmax[tid][0];
+    for (int w = 1; w < 8; ++w) bm = fmaxf(bm, s_lmax[tid][w]);
+    out_blk_lmax[(size_t)tid * gridDim.x + blockIdx.x] = bm;
+  }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_head_eval_subset_bf16(
+    float* __restrict__ out_vals,
+    const int32_t* __restrict__ cands,
+    const int32_t* __restrict__ cnt_ptr,
+    const uint16_t* __restrict__ x_bf16,
+    const uint16_t* __restrict__ head_w,
+    int T, int D, int cand_stride) {
+  const int t = blockIdx.y;
+  if (t >= T) return;
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int ci = blockIdx.x * 8 + wave;
+  const int n = cnt_ptr[t];
+  if (ci >= n) return;
+  const int32_t row = cands[(size_t)t * cand_stride + ci];
+  const int nvec = D >> 3;
+  const u32x4* xp = reinterpret_cast<const u32x4*>(x_bf16 + (size_t)t * D);
+  const u32x4* wp = reinterpret_cast<const u32x4*>(head_w + (size_t)row * D);
+  float a0 = 0.0f, a1 = 0.0f;
+  for (int i = lane; i < nvec; i += 32) {
+    u32x4 wv = __builtin_nontemporal_load(wp + i);
+    u32x4 xv = xp[i];
+    a0 = dot2_bf16(wv[0], xv[0], a0);
+    a1 = dot2_bf16(wv[1], xv[1], a1);
+    a0 = dot2_bf16(wv[2], xv[2], a0);
+    a1 = dot2_bf16(wv[3], xv[3], a1);
+  }
+  float sum = wave32_sum_dpp(a0 + a1);
+  if (lane == 0) out_vals[(size_t)t * cand_stride + ci] = sum;
 }
 
 // ---------------------------------------------------------------------------

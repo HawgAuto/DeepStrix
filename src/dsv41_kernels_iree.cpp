@@ -206,6 +206,10 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
   k_h6_ver_m_        = fb.get_kernel(ex_ops, "_ZN5dsv4112_GLOBAL__N_125k_head_verify_exact_multiEPiPKiS3_PKtS5_ii");
   k_h6_ver_part_     = fb.get_kernel(ex_ops, "k_head_verify_exact_part");
   k_h6_ver_fin_      = fb.get_kernel(ex_ops, "k_head_verify_exact_finish");
+  k_h6_screen_gumbel_   = fb.get_kernel(ex_ops, "k_head_screen_6bit_gumbel_multi");
+  k_h6_ver_gumbel_part_ = fb.get_kernel(ex_ops, "k_head_verify_gumbel_part");
+  k_h6_screen_bounds_   = fb.get_kernel(ex_ops, "k_head_screen_6bit_bounds_multi");
+  k_h6_eval_subset_     = fb.get_kernel(ex_ops, "k_head_eval_subset_bf16");
   k_fp4_aq_          = fb.get_kernel(ex_ops, "_ZN5dsv4112_GLOBAL__N_123k_fp4_act_quant_inplaceEPtiib");
   k_fp4_aq_32_       = fb.get_kernel(ex_ops, "k_fp4_act_quant_32_e8m0");
   k_pack_nvfp4_kv_   = fb.get_kernel(ex_ops, "k_pack_nvfp4_kv");
@@ -1264,6 +1268,102 @@ void FullBoxKernels::head_certified_argmax_multi(const FbBuf& out_ids, const FbB
     int32_t fc = T;
     fb_->dispatch_gpu(k_h6_ver_fin_, T, 1, 1, 32, 1, 1, frefs, 3, &fc, sizeof(fc));
   }
+}
+
+void FullBoxKernels::head_certified_gumbel_multi(
+    const FbBuf& out_ids, const FbBuf& bounds, const FbBuf& cands,
+    const FbBuf& cnt, const FbBuf& x, const FbBuf& head_w,
+    const FbBuf& hi4, const FbBuf& lo2, const FbBuf& sc, const FbBuf& err,
+    int T, int V, int D, float inv_T,
+    uint32_t seed_lo, uint32_t seed_hi, uint32_t pass_id) {
+  const int n_blks = (V + 7) / 8;
+  const size_t off_upper = (size_t)T * 256 * 4;
+  const size_t off_blmax = off_upper + (size_t)T * V * 4;
+  const size_t off_lmax  = off_blmax + (size_t)T * n_blks * 4;
+
+  fb_->fill_gpu_u32(cnt, 0, (size_t)T * 4, 0u);
+  fb_->skip_next_barrier();
+  {
+    iree_hal_buffer_ref_t refs[2] = { bounds.ref(0), x.ref() };
+    int32_t c[2] = {T, D};
+    fb_->dispatch_gpu(k_h6_prep_m_, T, 1, 1, 256, 1, 1, refs, 2, c, sizeof(c));
+  }
+  {
+    iree_hal_buffer_ref_t refs[8] = {
+        bounds.ref(off_upper), bounds.ref(off_blmax), x.ref(), bounds.ref(0),
+        hi4.ref(), lo2.ref(), sc.ref(), err.ref(),
+    };
+    struct {
+      int32_t T, V, D;
+      float inv_T;
+      uint32_t seed_lo, seed_hi, pass_id;
+    } c{T, V, D, inv_T, seed_lo, seed_hi, pass_id};
+    fb_->dispatch_gpu(k_h6_screen_gumbel_, n_blks, 1, 1, 256, 1, 1, refs, 8, &c, sizeof(c));
+  }
+  {
+    iree_hal_buffer_ref_t refs[2] = { bounds.ref(off_lmax), bounds.ref(off_blmax) };
+    int32_t c[2] = {T, n_blks};
+    fb_->dispatch_gpu(k_h6_red_m_, T, 1, 1, 256, 1, 1, refs, 2, c, sizeof(c));
+  }
+  {
+    iree_hal_buffer_ref_t refs[4] = { cands.ref(), cnt.ref(), bounds.ref(off_upper), bounds.ref(off_lmax) };
+    int32_t c[2] = {T, V};
+    fb_->dispatch_gpu(k_h6_filt_m_, (V + 255) / 256, T, 1, 256, 1, 1, refs, 4, c, sizeof(c));
+  }
+  {
+    const size_t off_pidx = off_upper + (size_t)T * 32 * 4;
+    iree_hal_buffer_ref_t refs[6] = {
+        bounds.ref(off_upper), bounds.ref(off_pidx),
+        cands.ref(), cnt.ref(), x.ref(), head_w.ref(),
+    };
+    struct {
+      int32_t T, D;
+      float inv_T;
+      uint32_t seed_lo, seed_hi, pass_id;
+    } c{T, D, inv_T, seed_lo, seed_hi, pass_id};
+    fb_->dispatch_gpu(k_h6_ver_gumbel_part_, 32, T, 1, 256, 1, 1, refs, 6, &c, sizeof(c));
+    iree_hal_buffer_ref_t frefs[3] = { out_ids.ref(), bounds.ref(off_upper), bounds.ref(off_pidx) };
+    int32_t fc = T;
+    fb_->dispatch_gpu(k_h6_ver_fin_, T, 1, 1, 32, 1, 1, frefs, 3, &fc, sizeof(fc));
+  }
+}
+
+void FullBoxKernels::head_screen_6bit_bounds_multi(
+    const FbBuf& bounds, const FbBuf& x,
+    const FbBuf& hi4, const FbBuf& lo2, const FbBuf& sc, const FbBuf& err,
+    int T, int V, int D) {
+  const int n_blks = (V + 7) / 8;
+  const size_t off_upper = (size_t)T * 256 * 4;
+  const size_t off_lower = off_upper + (size_t)T * V * 4;
+  const size_t off_blmax = off_lower + (size_t)T * V * 4;
+  const size_t off_lmax  = off_blmax + (size_t)T * n_blks * 4;
+  {
+    iree_hal_buffer_ref_t refs[2] = { bounds.ref(0), x.ref() };
+    int32_t c[2] = {T, D};
+    fb_->dispatch_gpu(k_h6_prep_m_, T, 1, 1, 256, 1, 1, refs, 2, c, sizeof(c));
+  }
+  {
+    iree_hal_buffer_ref_t refs[9] = {
+        bounds.ref(off_upper), bounds.ref(off_lower), bounds.ref(off_blmax),
+        x.ref(), bounds.ref(0), hi4.ref(), lo2.ref(), sc.ref(), err.ref(),
+    };
+    int32_t c[3] = {T, V, D};
+    fb_->dispatch_gpu(k_h6_screen_bounds_, n_blks, 1, 1, 256, 1, 1, refs, 9, c, sizeof(c));
+  }
+  {
+    iree_hal_buffer_ref_t refs[2] = { bounds.ref(off_lmax), bounds.ref(off_blmax) };
+    int32_t c[2] = {T, n_blks};
+    fb_->dispatch_gpu(k_h6_red_m_, T, 1, 1, 256, 1, 1, refs, 2, c, sizeof(c));
+  }
+}
+
+void FullBoxKernels::head_eval_subset_bf16(
+    const FbBuf& out_vals, const FbBuf& cands, const FbBuf& cnt,
+    const FbBuf& x, const FbBuf& head_w, int T, int D, int max_n, int cand_stride) {
+  if (max_n <= 0) return;
+  iree_hal_buffer_ref_t refs[5] = { out_vals.ref(), cands.ref(), cnt.ref(), x.ref(), head_w.ref() };
+  int32_t c[3] = {T, D, cand_stride};
+  fb_->dispatch_gpu(k_h6_eval_subset_, (max_n + 7) / 8, T, 1, 256, 1, 1, refs, 5, c, sizeof(c));
 }
 
 void FullBoxKernels::head_logits_4bit_multi(const FbBuf& out_logits, const FbBuf& xstats, const FbBuf& x,

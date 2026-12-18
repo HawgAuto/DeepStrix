@@ -230,6 +230,17 @@ class FullBoxKernels {
                                    const FbBuf& cnt, const FbBuf& x, const FbBuf& head_w,
                                    const FbBuf& lo4, const FbBuf& hi2, const FbBuf& sc, const FbBuf& err,
                                    int T, int V, int D);
+  // Wave 45B-2: Certified TVD=0 Philox-4x32 Gumbel-Max (pure T>0, top_p=1) & Theorem 4 v2 bounds + subset BF16!
+  void head_certified_gumbel_multi(const FbBuf& out_ids, const FbBuf& bounds, const FbBuf& cands,
+                                   const FbBuf& cnt, const FbBuf& x, const FbBuf& head_w,
+                                   const FbBuf& hi4, const FbBuf& lo2, const FbBuf& sc, const FbBuf& err,
+                                   int T, int V, int D, float inv_T,
+                                   uint32_t seed_lo, uint32_t seed_hi, uint32_t pass_id);
+  void head_screen_6bit_bounds_multi(const FbBuf& bounds, const FbBuf& x,
+                                     const FbBuf& hi4, const FbBuf& lo2, const FbBuf& sc, const FbBuf& err,
+                                     int T, int V, int D);
+  void head_eval_subset_bf16(const FbBuf& out_vals, const FbBuf& cands, const FbBuf& cnt,
+                             const FbBuf& x, const FbBuf& head_w, int T, int D, int max_n, int cand_stride);
   void head_logits_6bit_multi(const FbBuf& out_logits, const FbBuf& xstats, const FbBuf& x,
                               const FbBuf& lo4, const FbBuf& hi2, const FbBuf& sc, int T, int V, int D);
   void head_logits_4bit_multi(const FbBuf& out_logits, const FbBuf& xstats, const FbBuf& x,
@@ -420,6 +431,10 @@ class FullBoxKernels {
   FbKernel k_h6_ver_m_;
   FbKernel k_h6_ver_part_;
   FbKernel k_h6_ver_fin_;
+  FbKernel k_h6_screen_gumbel_;
+  FbKernel k_h6_ver_gumbel_part_;
+  FbKernel k_h6_screen_bounds_;
+  FbKernel k_h6_eval_subset_;
   FbKernel k_fp4_aq_;
   FbKernel k_fp4_aq_32_;
   FbKernel k_pack_nvfp4_kv_;
