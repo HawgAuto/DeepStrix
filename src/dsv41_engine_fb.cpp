@@ -447,11 +447,17 @@ void Dsv41EngineFB::alloc_runtime_buffers() {
   b_batch_desc_ = alloc_g(130ULL * 640ULL * sizeof(uint64_t));
   b_ffn_acc_    = alloc_g((size_t)T * Config::HIDDEN_SIZE * 4);
   b_rlogits_    = alloc_g((size_t)T * Config::N_ROUTED_EXPERTS * 4);
-  b_topk_w_     = alloc_g((size_t)T * Config::TOP_K * 4);
-  b_topk_idx_   = alloc_g((size_t)T * Config::TOP_K * 4);
-  b_rank_idx_   = alloc_g((size_t)T * 12 * 4);
+  // Wave 45B-1 (Guardrail #72): MTYPE_UC (DEVICE_UNCACHED|HOST_COHERENT) GPU->CPU mailbox buffers!
+  auto alloc_mb = [&](size_t bytes) {
+    FbBuf b = fb_.alloc_host_mailbox(bytes);
+    rt_bufs_.push_back(b);
+    return b;
+  };
+  b_topk_w_     = alloc_mb((size_t)T * Config::TOP_K * 4);
+  b_topk_idx_   = alloc_mb((size_t)T * Config::TOP_K * 4);
+  b_rank_idx_   = alloc_mb((size_t)T * 12 * 4);
   b_logits_     = alloc_g((size_t)T * Config::VOCAB_SIZE * 4);
-  b_argmax_     = alloc_g((size_t)T * 4);
+  b_argmax_     = alloc_mb((size_t)T * 4);
 
   b_lrl_   = alloc_g((size_t)T * Config::N_ROUTED_EXPERTS * 4);
   b_lti_   = alloc_g((size_t)T * Config::TOP_K * 4);
@@ -462,9 +468,9 @@ void Dsv41EngineFB::alloc_runtime_buffers() {
   b_mtp_h_        = alloc_g((size_t)Config::DSPARK_BLOCK_SIZE * 4 * Config::HIDDEN_SIZE * 2);
   b_mtp_main_x_   = alloc_g((size_t)T * Config::HIDDEN_SIZE * 2);
   b_mtp_logits_   = alloc_g((size_t)Config::DSPARK_BLOCK_SIZE * Config::VOCAB_SIZE * 4);
-  b_mtp_toks_     = alloc_g((size_t)(Config::DSPARK_BLOCK_SIZE + 1) * 4);
-  b_mtp_margins_  = alloc_g((size_t)Config::DSPARK_BLOCK_SIZE * 4);
-  b_mtp_confs_    = alloc_g((size_t)Config::DSPARK_BLOCK_SIZE * 4);
+  b_mtp_toks_     = alloc_mb((size_t)(Config::DSPARK_BLOCK_SIZE + 1) * 4);
+  b_mtp_margins_  = alloc_mb((size_t)Config::DSPARK_BLOCK_SIZE * 4);
+  b_mtp_confs_    = alloc_mb((size_t)Config::DSPARK_BLOCK_SIZE * 4);
   b_cur_pos_      = alloc_g(64);
 
   // Zero-copy GPU+NPU shared buffers!
@@ -1004,7 +1010,7 @@ void Dsv41EngineFB::run_layer_front(int l, int T, int start_pos) {
                                   b_cos_[rope_idx], b_sin_[rope_idx],
                                   T, H, HD, Config::ROPE_DIM, -1, attn_scale, 0, &b_cur_pos_, 0);
         emit_post();
-        fb_.end_record(cmd, /*release_host=*/true);
+        fb_.end_record(cmd, /*release_host=*/!fb_.has_coherent_mailbox());
       }
       tr_fused_front_cnt_++;
       last_rtr_sig_ = fb_.replay_cmd_signal(cmd);
@@ -1147,7 +1153,7 @@ void Dsv41EngineFB::run_layer_front(int l, int T, int start_pos) {
     if (!cmd) {
       cmd = fb_.begin_record(/*acquire_host=*/false);
       emit_post();
-      fb_.end_record(cmd, /*release_host=*/true);
+      fb_.end_record(cmd, /*release_host=*/!fb_.has_coherent_mailbox());
     }
     if (!opts_.enable_profile) {
       last_rtr_sig_ = fb_.replay_cmd_signal(cmd);
@@ -1228,6 +1234,7 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
   const auto tr_w0 = trace_t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   // Wait ONLY for router_topk (returns while GPU is busy crunching cmd_shared_!)
   fb_.wait_gpu(rtr_sig);
+  std::atomic_thread_fence(std::memory_order_acquire);
   const auto tr_w1 = trace_t ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   if (trace_t) tr_wait_rtr_ms_ += std::chrono::duration<double, std::milli>(tr_w1 - tr_w0).count();
   if (!prev_layer_reqs_.empty()) {
@@ -1888,10 +1895,11 @@ void Dsv41EngineFB::forward_decode(const int32_t* tokens, int T, int start_pos,
           b_argmax_, b_head_bounds_, b_head_cands_, b_head_cnt_,
           b_x_, weights_.head_weight(), b_head_lo4_, b_head_hi2_, b_head_sc_, b_head_err_,
           active_T, Config::VOCAB_SIZE, D);
-      fb_.end_record(cmd, /*release_host=*/true);
+      fb_.end_record(cmd, /*release_host=*/!fb_.has_coherent_mailbox());
     }
     uint64_t h_sig = fb_.replay_cmd_signal(cmd);
     fb_.wait_gpu(h_sig);
+    std::atomic_thread_fence(std::memory_order_acquire);
   } else {
     kern_.mhc_pre_rmsnorm(b_x_, b_h_, 0, b_pre_, 0, weights_.final_norm(), active_T, D, Config::RMS_EPS);
     if (!use_stochastic && head_screen_ready_ && active_T <= kMaxDecT) {
@@ -2103,11 +2111,12 @@ void Dsv41EngineFB::draft_dspark(int32_t last_token, int main_pos, int n_max,
                                     b_head_bounds_, ds.conf_proj, b_sub_, ds.markov_embed,
                                     i, -1, V_draft, D, Config::DSPARK_MARKOV_RANK);
       }
-      fb_.end_record(cmd);
+      fb_.end_record(cmd, /*release_host=*/!fb_.has_coherent_mailbox());
     }
 
     uint64_t ds_sig = fb_.replay_cmd_signal(cmd);
     fb_.wait_gpu(ds_sig);
+    std::atomic_thread_fence(std::memory_order_acquire);
     dspark_exp_hits_  += static_cast<uint64_t>(Config::NUM_DRAFT_LAYERS * B * Config::DSPARK_TOP_K);
     dspark_exp_total_ += static_cast<uint64_t>(Config::NUM_DRAFT_LAYERS * B * Config::DSPARK_TOP_K);
 
@@ -2973,6 +2982,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
 
       // Wait ONLY for router_topk (returns while GPU is still crunching sh_w1/sh_w3/sh_w2!)
       fb_.wait_gpu(rtr_sig);
+  std::atomic_thread_fence(std::memory_order_acquire);
       const auto tpf3_clean = opts_.enable_profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       if (opts_.enable_profile) {
         pf_rtr_ms += std::chrono::duration<double, std::milli>(tpf3_clean - tpf2).count();

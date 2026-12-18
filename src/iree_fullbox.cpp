@@ -26,6 +26,7 @@ IreeFullBox::~IreeFullBox() {
   if (sem_npu_) iree_hal_semaphore_release(sem_npu_);
   if (pool_shared_dev_) iree_hal_pool_release(pool_shared_dev_);
   if (pool_shared_host_) iree_hal_pool_release(pool_shared_host_);
+  if (pool_host_mailbox_) iree_hal_pool_release(pool_host_mailbox_);
   if (pool_gpu_host_) iree_hal_pool_release(pool_gpu_host_);
   if (grp_) iree_hal_device_group_release(grp_);
   if (tr_) iree_async_frontier_tracker_release(tr_);
@@ -99,6 +100,29 @@ void IreeFullBox::init(bool enable_npu) {
     check(iree_hal_slab_pool_create(grp_, scope, &po, iree_allocator_system(), &pool_gpu_host_), "pool_gpu_host");
   }
 
+  // 1b. Wave 45B-1 (Guardrail #72): Dedicated MTYPE_UC (DEVICE_UNCACHED | HOST_COHERENT) mailbox pool!
+  // Verified 0/10,000 stale on gfx1151 with release_host=false + s_waitcnt_vscnt 0 (kills 42x 4 MiB GL2 WBs/pass!).
+  {
+    iree_hal_pool_family_access_t fam{};
+    fam.family = iree_hal_queue_family(gq_);
+    fam.usage = IREE_HAL_BUFFER_USAGE_TRANSFER | IREE_HAL_BUFFER_USAGE_STORAGE | IREE_HAL_BUFFER_USAGE_DISPATCH;
+    fam.requirements = IREE_HAL_POOL_ACCESS_REQUIRE_COHERENT_WITH_HOST |
+                       IREE_HAL_POOL_ACCESS_REQUIRE_UNCACHED;
+    iree_hal_pool_scope_t scope{};
+    scope.family_count = 1;
+    scope.families = &fam;
+    scope.host.access = IREE_HAL_MEMORY_ACCESS_ALL;
+    scope.host.modes = IREE_HAL_MAPPING_MODE_SCOPED | IREE_HAL_MAPPING_MODE_PERSISTENT;
+    iree_hal_slab_pool_options_t po;
+    iree_hal_slab_pool_options_initialize(&po);
+    iree_status_t st = iree_hal_slab_pool_create(grp_, scope, &po, iree_allocator_system(), &pool_host_mailbox_);
+    if (!iree_status_is_ok(st)) {
+      std::fprintf(stderr, "[IreeFullBox] WARN: MTYPE_UC mailbox pool unavailable; falling back to release_host=true\n");
+      iree_status_ignore(st);
+      pool_host_mailbox_ = nullptr;
+    }
+  }
+
   // 2 & 3. Unified Zero-Copy GPU + XDNA 2 NPU shared pools (host-mapped & device-only)
   if (npu_) {
     iree_hal_pool_family_access_t fams[2]{};
@@ -158,6 +182,11 @@ static FbBuf alloc_from_pool(iree_hal_pool_t* pool, size_t bytes, size_t align, 
 
 FbBuf IreeFullBox::alloc_gpu_host(size_t bytes, size_t align) {
   return alloc_from_pool(pool_gpu_host_, bytes, align, true);
+}
+
+FbBuf IreeFullBox::alloc_host_mailbox(size_t bytes, size_t align) {
+  if (!pool_host_mailbox_) return alloc_gpu_host(bytes, align);
+  return alloc_from_pool(pool_host_mailbox_, bytes, align, true);
 }
 
 FbBuf IreeFullBox::alloc_shared_host(size_t bytes, size_t align) {

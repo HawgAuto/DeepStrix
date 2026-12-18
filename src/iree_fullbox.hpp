@@ -96,8 +96,10 @@ class IreeFullBox {
 
   // Buffer allocations
   FbBuf alloc_gpu_host(size_t bytes, size_t align = 64);     // GPU + persistent host ptr (weights, KV, readback)
+  FbBuf alloc_host_mailbox(size_t bytes, size_t align = 64); // MTYPE_UC GPU-uncached + host-coherent mailbox (0 GL2 flush!)
   FbBuf alloc_shared_host(size_t bytes, size_t align = 64);  // GPU + XDNA NPU + persistent host ptr (NPU weights, lookahead Y)
   FbBuf alloc_shared_dev(size_t bytes, size_t align = 64);   // GPU + XDNA NPU device-only (zero-copy staging X_npu/Y_npu)
+  bool has_coherent_mailbox() const { return pool_host_mailbox_ != nullptr; }
   // Zero-copy import of an mmap(MADV_HUGEPAGE) slab for O_DIRECT io_uring ExpertCache!
   FbBuf import_host_mmap(void* ptr, size_t bytes);
   void free_buf(FbBuf& b);
@@ -172,6 +174,7 @@ class IreeFullBox {
   iree_hal_queue_t* nq_ = nullptr;
 
   iree_hal_pool_t* pool_gpu_host_ = nullptr;
+  iree_hal_pool_t* pool_host_mailbox_ = nullptr;
   iree_hal_pool_t* pool_shared_host_ = nullptr;
   iree_hal_pool_t* pool_shared_dev_ = nullptr;
 

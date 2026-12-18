@@ -1266,6 +1266,8 @@ void k_router_topk(
     for (int k = 0; k < K; ++k) {
       topk_w[(size_t)t * K + k] = w_tmp[k] * inv;
     }
+    // Wave 45B-1 (Guardrail #72): Drain vector stores to MTYPE_UC mailbox BEFORE wave exits!
+    asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
   }
 }
 
@@ -2240,6 +2242,7 @@ __global__ void k_head_verify_exact(
       }
     }
     *out_id = fi;
+    asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
   }
 }
 
@@ -3025,7 +3028,10 @@ void k_head_verify_exact_finish(
     int32_t orow = __shfl_xor(r, o, 32);
     if (ov > v || (ov == v && orow < r)) { v = ov; r = orow; }
   }
-  if (lane == 0) out_id[t] = r;
+  if (lane == 0) {
+    out_id[t] = r;
+    asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3711,6 +3717,7 @@ __global__ void k_argmax_f32(int32_t* __restrict__ out_id, const float* __restri
       if (s_val[w] > fm || (s_val[w] == fm && s_idx[w] < fi)) { fm = s_val[w]; fi = s_idx[w]; }
     }
     *out_id = fi;
+    asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
   }
 }
 
@@ -4227,6 +4234,7 @@ void k_dspark_pick_conf_step(
     out_toks[step] = fi1;
     out_margins[step] = fv1 - fv2;
     out_confs[step] = fconf;
+    asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
   }
 }
 
@@ -4461,6 +4469,7 @@ void k_dspark_pick_conf_fast(
     out_toks[step] = fi1;
     out_margins[step] = fv1 - fv2;
     out_confs[step] = fconf;
+    asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
   }
 }
 
