@@ -132,6 +132,7 @@ class ExpertCache {
       std::vector<ExpertRequestResult>* unpin_prev = nullptr);
 
   void prefetch_layer(int next_layer, const std::vector<int>& expert_ids);
+  int prune_layer_preds(int next_layer, const std::vector<int>& keep_ids);
   void prefetch_background(const std::vector<int>& expert_ids, int free_reserve = -1);
   // Wave 56B (Brief #7 §4 Breakthrough A2): L0..L19 -> L20..L39 Free Idle-NVMe Background Pre-Warming!
   void set_prefill_bg_mode(bool on) { prefill_bg_mode_.store(on, std::memory_order_release); }

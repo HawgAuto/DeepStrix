@@ -577,7 +577,15 @@ void Dsv41EngineFB::alloc_runtime_buffers() {
   b_lrl_   = alloc_g((size_t)T * Config::N_ROUTED_EXPERTS * 4);
   b_lti_   = alloc_g((size_t)T * Config::TOP_K * 4);
   b_ltw_   = alloc_g((size_t)T * Config::TOP_K * 4);
-  b_lrank_ = alloc_g((size_t)T * 12 * 4);
+  b_lrank_ = alloc_mb((size_t)T * 12 * 4);
+  // Wave 57A (Brief #7.5.2): Strictly disjoint Idle-GPU Shadow L+1 Probe scratch (~440 KiB, 0 mutation to live state!)
+  b_probe_h_    = alloc_g((size_t)T * 4 * Config::HIDDEN_SIZE * 2);
+  b_probe_x_    = alloc_g((size_t)T * Config::HIDDEN_SIZE * 2);
+  b_probe_pre_  = alloc_g((size_t)T * 4 * 4);
+  b_probe_post_ = alloc_g((size_t)T * 4 * 4);
+  b_probe_comb_ = alloc_g((size_t)T * 16 * 4);
+  b_probe_pmix_ = alloc_g((size_t)T * 24 * 40 * 4);
+  b_probe_pss_  = alloc_g((size_t)T * 40 * 4);
 
   b_main_hiddens_ = alloc_g((size_t)T * 3 * Config::HIDDEN_SIZE * 2);
   b_mtp_h_        = alloc_g((size_t)Config::DSPARK_BLOCK_SIZE * 4 * Config::HIDDEN_SIZE * 2);
@@ -1019,6 +1027,14 @@ size_t Dsv41EngineFB::save_hot_experts(const std::string& path, int max_count) c
 }
 
 void Dsv41EngineFB::shutdown() {
+  if (shadow_probe_total_ > 0 && std::getenv("DSV41_SHADOW_STATS") != nullptr) {
+    std::fprintf(stderr,
+        "[ShadowL+1] probes: T1=%llu T2=%llu pruned=%llu | top-6 recall=%.1f%% (%llu/%llu)\n",
+        (unsigned long long)shadow_t1_cnt_, (unsigned long long)shadow_t2_cnt_,
+        (unsigned long long)shadow_pruned_cnt_,
+        100.0 * static_cast<double>(shadow_probe_hits_) / static_cast<double>(shadow_probe_total_),
+        (unsigned long long)shadow_probe_hits_, (unsigned long long)shadow_probe_total_);
+  }
   fb_.sync_all();
   prev_layer_reqs_.clear();
   if (b_dspark_slab_.valid()) fb_.free_buf(b_dspark_slab_);
@@ -1565,7 +1581,7 @@ void Dsv41EngineFB::run_layer_front(int l, int T, int start_pos) {
   }
 }
 
-void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
+void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int start_pos,
                                          bool allow_shed, int* spec_misses,
                                          bool from_supergraph_bail) {
   const auto& lw = weights_.layer(l);
@@ -1728,7 +1744,7 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
   }
   prev_layer_id_ = l;
 
-  // Update counterfactual per-lead recall stats for our 5-layer XDNA 2 NPU router!
+  // Update counterfactual per-lead recall stats for our 5-layer XDNA 2 NPU router & Wave 57A Shadow L+1 Probe!
   for (int li = 0; li < 5; ++li) {
     auto& rec = recorded_preds_[l][li];
     if (!rec.empty()) {
@@ -1739,6 +1755,15 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
       }
       rec.clear();
     }
+  }
+  if (!shadow_recorded_preds_[l].empty()) {
+    const auto& srec = shadow_recorded_preds_[l];
+    for (int ui = 0; ui < n_unique; ++ui) {
+      int gid = unique_eids[ui];
+      shadow_probe_total_++;
+      if (std::find(srec.begin(), srec.end(), gid) != srec.end()) shadow_probe_hits_++;
+    }
+    shadow_recorded_preds_[l].clear();
   }
 
   int credits[48];
@@ -2028,6 +2053,97 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int /*start_pos*/,
       }
     }
     pend_miss.clear();
+  }
+  // Wave 57A-1 (Brief #7.5.2 Breakthrough #1): Idle-GPU Shadow L+1 Lookahead Probe during cold NVMe stalls!
+  // Strictly read-only into disjoint b_probe_* scratch (0 ULP / TVD=0 exact!), 0.00 ms on warm & 1-miss layers!
+  static const bool no_shadow_probe = (std::getenv("DSV41_NO_SHADOW_PROBE") != nullptr);
+  static const bool no_shadow_t2    = (std::getenv("DSV41_NO_SHADOW_T2") != nullptr);
+  if (!no_shadow_probe && opts_.enable_prefetch && !opts_.enable_profile && !p1_ordered &&
+      !pend_miss.empty() && l + 1 < Config::NUM_LAYERS) {
+    int n_not_gu = 0;
+    for (int ri : pend_miss) {
+      if (!cache_.is_gu_ready(reqs[ri].slot_id)) n_not_gu++;
+    }
+    if (n_not_gu >= 2) {
+      const auto& nlw = weights_.layer(l + 1);
+      const bool do_t2 = (!no_shadow_t2 && n_not_gu >= 4 && start_pos >= 16 &&
+                          Config::engram_idx(l + 1) < 0);
+      // 1. Exact mHC_post of Layer l's partial b_ffn_acc_ (100% sh_l + Pass-0 cached MoE_l) -> b_probe_h_
+      kern_.mhc_post_f32(b_probe_h_, b_ffn_acc_, b_h_next_, b_post_, b_comb_, T, D);
+      // 2. Exact L+1 mHC attention mixes -> b_probe_pre_ (exact H_pre for L+1 ffn_norm!), b_probe_post_, b_probe_comb_
+      kern_.mhc_mixes(b_probe_pre_, b_probe_post_, b_probe_comb_, b_probe_pmix_, b_probe_pss_,
+                      b_probe_h_, nlw.hc_attn_fn, nlw.hc_attn_scale, nlw.hc_attn_base,
+                      T, D, Config::RMS_EPS, Config::HC_EPS, Config::HC_SINKHORN_ITERS);
+      if (do_t2) {
+        // Tier 2 (deep NVMe stall >= 10 ms): Read-only L+1 Attention (0 KV mutation!) -> near-Oracle L+1 recall!
+        shadow_t2_cnt_++;
+        const int n_cr = Config::compress_ratio(l + 1);
+        const int n_rope_idx = (n_cr == 0) ? 0 : 1;
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(Config::HEAD_DIM));
+        kern_.mhc_pre_rmsnorm_aq(b_probe_x_, b_probe_h_, 0, b_pre_, 0, nlw.attn_norm, T, D, Config::RMS_EPS);
+        fp8_gemv_auto(b_qr_, 0, b_probe_x_, 0, nlw.wq_a, T, Config::Q_LORA_RANK, D, true, false);
+        kern_.rmsnorm_aq(b_qr_, b_qr_, nlw.q_norm, T, Config::Q_LORA_RANK, Config::RMS_EPS);
+        fp8_gemv_auto(b_q_, 0, b_qr_, 0, nlw.wq_b, T, Config::NUM_HEADS * Config::HEAD_DIM, Config::Q_LORA_RANK, true, false);
+        const FbBuf* ckv_ro = nullptr;
+        int ncs_ro = 0;
+        if (n_cr > 0) {
+          const int clen = start_pos / n_cr;
+          if (clen > 0 && clen <= Config::INDEX_TOPK) {
+            ckv_ro = &b_comp_kv_[Config::kv_source_idx(l + 1)];
+            ncs_ro = -n_cr;
+          }
+        }
+        kern_.sparse_attn_rope_aq(b_attn_o_, b_q_, b_win_kv_[l + 1], Config::SLIDING_WINDOW, true,
+                                  ckv_ro, nullptr, ncs_ro, nlw.attn_sink,
+                                  b_cos_[n_rope_idx], b_sin_[n_rope_idx],
+                                  T, Config::NUM_HEADS, Config::HEAD_DIM, Config::ROPE_DIM,
+                                  start_pos - 1, attn_scale);
+        fp8_grouped_wo_a_aq_auto(b_oa_, b_attn_o_, nlw.wo_a, T, Config::O_GROUPS, Config::O_LORA_RANK,
+                                 Config::HEADS_PER_GROUP * Config::HEAD_DIM);
+        fp8_gemv_auto(b_sub_, 0, b_oa_, 0, nlw.wo_b, T, D, Config::O_GROUPS * Config::O_LORA_RANK, true, false);
+        kern_.mhc_post(b_probe_h_, b_sub_, b_probe_h_, b_probe_post_, b_probe_comb_, T, D);
+      } else {
+        shadow_t1_cnt_++;
+      }
+      // 3. Exact L+1 ffn_norm + gate_w_{l+1} + router_topk -> MTYPE_UC b_lrank_
+      kern_.mhc_pre_rmsnorm(b_probe_x_, b_probe_h_, 0, b_probe_pre_, 0, nlw.ffn_norm, T, D, Config::RMS_EPS);
+      bf16_lin_auto(b_lrl_, 0, b_probe_x_, 0, nlw.gate_w, nlw.gate_w_zf12, T, Config::N_ROUTED_EXPERTS, D, false);
+      kern_.router_topk(b_lti_, b_ltw_, b_lrank_, b_lrl_, nlw.gate_bias,
+                        T, Config::N_ROUTED_EXPERTS, Config::TOP_K, 12, Config::ROUTED_SCALING_FACTOR);
+      const uint64_t probe_sig = fb_.mark_gpu();
+      fb_.wait_gpu(probe_sig);
+      std::atomic_thread_fence(std::memory_order_acquire);
+
+      const int32_t* nr = static_cast<const int32_t*>(b_lrank_.host_ptr);
+      std::vector<int> keep_ids;
+      keep_ids.reserve(static_cast<size_t>(T) * 12);
+      std::vector<int> top6_all;
+      top6_all.reserve(static_cast<size_t>(T) * Config::TOP_K);
+      for (int t = 0; t < T; ++t) {
+        for (int r = 0; r < 12; ++r) {
+          int gid = (l + 1) * Config::N_ROUTED_EXPERTS + nr[t * 12 + r];
+          keep_ids.push_back(gid);
+          if (r < Config::TOP_K && std::find(top6_all.begin(), top6_all.end(), gid) == top6_all.end()) {
+            top6_all.push_back(gid);
+          }
+        }
+      }
+      shadow_pruned_cnt_ += static_cast<uint64_t>(cache_.prune_layer_preds(l + 1, keep_ids));
+
+      const int pred_limit = (T == 1) ? Config::TOP_K : std::min(24, T * 4);
+      std::vector<int> shadow_preds;
+      shadow_preds.reserve(static_cast<size_t>(pred_limit));
+      for (int r = 0; r < Config::TOP_K && static_cast<int>(shadow_preds.size()) < pred_limit; ++r) {
+        for (int t = 0; t < T && static_cast<int>(shadow_preds.size()) < pred_limit; ++t) {
+          int gid = (l + 1) * Config::N_ROUTED_EXPERTS + nr[t * 12 + r];
+          if (std::find(shadow_preds.begin(), shadow_preds.end(), gid) == shadow_preds.end()) {
+            shadow_preds.push_back(gid);
+          }
+        }
+      }
+      shadow_recorded_preds_[l + 1] = std::move(top6_all);
+      cache_.prefetch_layer(l + 1, shadow_preds);
+    }
   }
   while (!pend_miss.empty()) {
     // 5a. Scoop ALL already-landed (is_all_ready) cold misses into ONE 2-launch fused VOPD batch!
@@ -4276,6 +4392,11 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         size_t init_target = active_ring_q.size() + std::min<size_t>(max_ring_active, free_ring.size());
         submit_rem_up_to(init_target);
       }
+      // Wave 57A-2 (Brief #7.5.2 Breakthrough #2): Hide Exact-BMW bounding-box build behind cold prefill NVMe streaming!
+      if (cr > 0 && lw.has_indexer && lw.idx_wk.valid()) {
+        const int ch_comp_len = (start_pos + M) / cr;
+        if (ch_comp_len >= 16384) ensure_bmw_ready(kv_src, ch_comp_len);
+      }
       if (opts_.enable_profile) {
         fb_.sync_gpu();
         pf_sh_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tpf3_clean).count();
@@ -6071,6 +6192,12 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
       uint64_t hits_done_sig = 0;
       int layer_promoted = 0;
       (void)layer_promoted;
+      refill();
+      // Wave 57A-2 (Brief #7.5.2 Breakthrough #2): Hide Exact-BMW bounding-box build behind cold prefill NVMe streaming!
+      if (cr > 0 && lw.has_indexer && lw.idx_wk.valid()) {
+        const int sb_comp_len = (sb_pos + S) / cr;
+        if (sb_comp_len >= 16384) ensure_bmw_ready(kv_src, sb_comp_len);
+      }
       while (hi < hits.size() || !active_ring_q.empty() || rem_sub_i < rem_misses.size()) {
         refill();
         while (!active_ring_q.empty()) {

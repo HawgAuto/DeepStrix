@@ -1159,6 +1159,54 @@ void ExpertCache::prefetch_layer(int next_layer, const std::vector<int>& expert_
   if (queued_any) cv_io_.notify_one();
 }
 
+int ExpertCache::prune_layer_preds(int next_layer, const std::vector<int>& keep_ids) {
+  if (next_layer < 0 || next_layer >= Config::NUM_LAYERS) return 0;
+  std::lock_guard<std::mutex> lk(mu_);
+  auto& pred_list = layer_preds_[next_layer];
+  if (pred_list.empty()) return 0;
+  auto is_kept = [&](int eid) {
+    for (int k : keep_ids) if (k == eid) return true;
+    return false;
+  };
+  int pruned = 0;
+  for (size_t i = 0; i < pred_list.size(); ) {
+    int sid = pred_list[i];
+    if (sid < 0 || sid >= num_slots_) {
+      pred_list.erase(pred_list.begin() + static_cast<std::ptrdiff_t>(i));
+      continue;
+    }
+    auto& sl = slots_[sid];
+    if (sl.state == SlotState::LoadingPred && sl.job && sl.job->layer == next_layer &&
+        sl.expert_id >= 0 && !is_kept(sl.expert_id)) {
+      int inf = sl.job->inflight.load(std::memory_order_acquire);
+      int tot = sl.job->total_left.load(std::memory_order_acquire);
+      int uns = static_cast<int>(sl.job->unsent.size());
+      if (inf == 0) {
+        sl.job->abandoned.store(true, std::memory_order_release);
+        sl.job->unsent.clear();
+        if (uns == tot) stats_.pred_canceled++;
+        else stats_.pred_abandoned++;
+        free_slot_locked(sid);
+        pred_list.erase(pred_list.begin() + static_cast<std::ptrdiff_t>(i));
+        pruned++;
+        continue;
+      } else if (uns >= 1) {
+        sl.job->abandoned.store(true, std::memory_order_release);
+        sl.job->unsent.clear();
+        stats_.pred_abandoned++;
+        clear_slot_if_match_locked(sl.expert_id, sid);
+        dev_meta_clear_locked(sl.expert_id);
+        sl.state = SlotState::Abandoning;
+        pred_list.erase(pred_list.begin() + static_cast<std::ptrdiff_t>(i));
+        pruned++;
+        continue;
+      }
+    }
+    ++i;
+  }
+  return pruned;
+}
+
 void ExpertCache::prefetch_background(const std::vector<int>& expert_ids, int free_reserve) {
   std::unique_lock<std::mutex> lk(mu_);
   bool queued_any = false;

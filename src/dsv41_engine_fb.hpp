@@ -498,6 +498,8 @@ class Dsv41EngineFB {
   FbBuf b_gate_, b_up_, b_gate_batch_, b_up_batch_, b_mid_batch_, b_batch_desc_;
   FbBuf b_ffn_acc_, b_rlogits_, b_topk_w_, b_topk_idx_, b_rank_idx_, b_logits_, b_argmax_;
   FbBuf b_lrl_, b_lti_, b_ltw_, b_lrank_;
+  // Wave 57A (Brief #7.5.2): Strictly disjoint Shadow L+1 Lookahead Probe scratch (0 mutation to live state!)
+  FbBuf b_probe_h_, b_probe_x_, b_probe_pre_, b_probe_post_, b_probe_comb_, b_probe_pmix_, b_probe_pss_;
 
   // Certified 6-bit multi-row output head screen
   FbBuf b_head_lo4_, b_head_hi2_, b_head_sc_, b_head_err_;
@@ -545,6 +547,12 @@ class Dsv41EngineFB {
   int npu_router_start_l_ = -1;
   int npu_router_T_ = 0;
   std::vector<int> recorded_preds_[Config::NUM_LAYERS][5]; // [layer][lead 0..4] predicted expert IDs
+  std::vector<int> shadow_recorded_preds_[Config::NUM_LAYERS]; // Wave 57A: Shadow L+1 probe counterfactual tracker
+  uint64_t shadow_probe_hits_ = 0;
+  uint64_t shadow_probe_total_ = 0;
+  uint64_t shadow_t1_cnt_ = 0;
+  uint64_t shadow_t2_cnt_ = 0;
+  uint64_t shadow_pruned_cnt_ = 0;
   LeadRecallStats lead_stats_{};
   uint64_t dspark_exp_hits_ = 0;
   uint64_t dspark_exp_total_ = 0;
