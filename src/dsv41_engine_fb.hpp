@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <random>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -195,6 +196,14 @@ struct GenerateStatsFB {
   double prof_dspark_ms = 0.0;
 };
 
+// Official DeepSeek-V4.1 sampling parameters (CLI default: temp=0 greedy; OpenAI/Anthropic server default: temp=1.0, top_p=1.0)
+struct SamplingParamsFB {
+  float temperature = 0.0f; // 0.0 = certified lossless greedy argmax; >0 = exact TVD=0 stochastic sampling
+  float top_p = 1.0f;       // Nucleus sampling threshold (DeepSeek recommended default: 1.0)
+  int top_k = 0;            // 0 = disabled
+  uint64_t seed = 0;        // 0 = random_device seed
+};
+
 class Dsv41EngineFB {
  public:
   struct Options {
@@ -235,6 +244,8 @@ class Dsv41EngineFB {
     int prefill_chunk_size = 16384;
   };
 
+  using SamplingParams = SamplingParamsFB;
+
   Dsv41EngineFB() = default;
   ~Dsv41EngineFB();
   Dsv41EngineFB(const Dsv41EngineFB&) = delete;
@@ -250,7 +261,8 @@ class Dsv41EngineFB {
       const std::vector<int32_t>& prompt_tokens,
       int max_new_tokens,
       int32_t eos_id,
-      const std::function<void(int32_t)>& on_token = nullptr);
+      const std::function<void(int32_t)>& on_token = nullptr,
+      SamplingParams sampling = {});
 
   void forward_decode(const int32_t* tokens, int T, int start_pos,
                       std::vector<int32_t>& out_next_tokens,
@@ -325,7 +337,13 @@ class Dsv41EngineFB {
   uint8_t recent_miss_ring_[16] = {};
   int recent_miss_pos_ = 0;
   int recent_miss_sum_ = 0;
+  float ewma_miss_rate_ = 0.0f;
   int npu_layers_seen_ = 0;
+  SamplingParams active_sampling_{};
+  std::mt19937_64 rng_{};
+  std::vector<float> sample_probs_;
+  int32_t sample_logits_tvd0(const float* logits, int V, int32_t exclude_tok = -1,
+                             float* out_query_prob = nullptr, int32_t query_tok = -1);
   std::vector<ExpertRequestResult> prev_layer_reqs_;
 
   // Indirect GPU-side decode position slots: [0]=decode start_pos, [1]=seed_dspark pos, [2]=draft_dspark main_pos

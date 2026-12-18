@@ -340,9 +340,9 @@ class FullBoxKernels {
   FbKernel k_fp8_gemv_[8][2][2];
   FbKernel k_fp8_gemv_4r_[6][2]; // [T-1][out_bf16] (Wave 10B: 4-row/wave dual-simultaneous!)
   FbKernel k_fp8_k1280_hw16_[6];
-  FbKernel k_fp8_k2304_hw16_f32_[6]; // Wave 18C-1: zero-tail 16-lane/row sh_w2 (K=2304 -> FP32)
+  FbKernel k_fp8_k2304_hw16_f32_[8]; // Wave 18C-1 + 41: unified 16-lane sh_w2 for T=1..8
   FbKernel k_fp8_dual_[8];
-  FbKernel k_fp8_dual_swi_aq_[6];
+  FbKernel k_fp8_dual_swi_aq_[8];
   FbKernel k_fp8_dual_asym_[8];
   FbKernel k_fp8_woa_[8];
   FbKernel k_fp8_woa_aq_[8];

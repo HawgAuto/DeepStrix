@@ -834,7 +834,7 @@ void k_mxfp4_batch_w2_k2304_8l_t1(
     };
 
     // Fast mod-9 phase stagger without integer division!
-    int ph = (row + e) & 15;
+    int ph = row & 15;
     if (ph >= 9) ph -= 9;
     int cur_c = ph;
     int blk = (cur_c << 3) + sub_lane;
@@ -1466,7 +1466,7 @@ __device__ __forceinline__ void d_mxfp4_batch_dedup_w2_k2304_8l_impl(
 #pragma unroll
     for (int i = 0; i < MAX_NT; ++i) acc[i] = 0.0f;
 
-    int ph = (row + e) & 15;
+    int ph = row & 15;
     if (ph >= 9) ph -= 9;
     int cur_c = ph;
     int blk = (cur_c << 3) + sub_lane;

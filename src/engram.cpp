@@ -19,6 +19,15 @@
 #ifndef RWF_NOWAIT
 #define RWF_NOWAIT 0x00000008
 #endif
+#ifndef RWF_DONTCACHE
+#define RWF_DONTCACHE 0x00000080
+#endif
+#ifndef IORING_SETUP_SINGLE_ISSUER
+#define IORING_SETUP_SINGLE_ISSUER (1U << 12)
+#endif
+#ifndef IORING_SETUP_DEFER_TASKRUN
+#define IORING_SETUP_DEFER_TASKRUN (1U << 13)
+#endif
 
 namespace dsv41 {
 
@@ -121,7 +130,13 @@ void EngramReader::free_lru() {
 void EngramReader::init_uring() {
   free_uring();
   struct io_uring_params p {};
+  // Wave 41 (Report #4 §0.2): SINGLE_ISSUER | DEFER_TASKRUN cuts io_uring overhead (with clean fallback)
+  p.flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN;
   int fd = static_cast<int>(::syscall(__NR_io_uring_setup, 512u, &p));
+  if (fd < 0) {
+    std::memset(&p, 0, sizeof(p));
+    fd = static_cast<int>(::syscall(__NR_io_uring_setup, 512u, &p));
+  }
   if (fd < 0) return;
   size_t sring_sz = p.sq_off.array + p.sq_entries * sizeof(uint32_t);
   size_t cring_sz = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
@@ -280,12 +295,17 @@ bool EngramReader::init(const CheckpointIndex& ckpt, const std::string& meta_bin
   if (!f) throw std::runtime_error("Engram meta truncated");
 
   init_lru(lru_cache_mib);
-  init_uring();
   stop_ = false;
   req_gen_ = 0;
   done_gen_[0] = done_gen_[1] = 0;
   worker_err_.clear();
   worker_ = std::thread(&EngramReader::worker_loop, this);
+  // Wait for worker_loop to initialize io_uring on its own thread (required by IORING_SETUP_SINGLE_ISSUER!)
+  {
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_done_.wait(lk, [&]() { return done_gen_[0] == 1; });
+    done_gen_[0] = 0;
+  }
 
   ready_ = true;
   std::fprintf(stderr,
@@ -391,7 +411,8 @@ void EngramReader::read_layer_rows(int li, int n, int hist_len) {
   raw_w_buf_.resize(nm * kDim);
   raw_s_buf_.resize(nm * kScBytes);
 
-  // 3. RWF_NOWAIT fast path for small batches (ple_gather_v25 Strix Halo default <= 256)
+  // Wave 41 (Report #4 §0.2): Skip 0.039%-hit RWF_NOWAIT preadv2; batch directly to io_uring with RWF_DONTCACHE!
+  // Prevents multi-GiB Linux Page Cache leaks under swapoff -a (unlocks stable 102+ GiB ExpertCache!)
   struct ColdOp {
     int fd;
     void* dst;
@@ -400,38 +421,13 @@ void EngramReader::read_layer_rows(int li, int n, int hist_len) {
   };
   std::vector<ColdOp> cold_ops;
   cold_ops.reserve(nm * 2);
-
-  if (nm <= 256) {
-    for (size_t i = 0; i < nm; ++i) {
-      uint64_t r = misses[i].row_id;
-      uint8_t* wb = raw_w_buf_.data() + i * kDim;
-      uint8_t* sb = raw_s_buf_.data() + i * kScBytes;
-      struct iovec vw { wb, kDim };
-      ssize_t rw = ::preadv2(tb.fd_w, &vw, 1, static_cast<off_t>(tb.off_w + r * kDim), RWF_NOWAIT);
-      if (rw == kDim) {
-        stat_nowait_++;
-      } else {
-        size_t done = (rw > 0) ? static_cast<size_t>(rw) : 0;
-        cold_ops.push_back({tb.fd_w, wb + done, static_cast<uint32_t>(kDim - done), tb.off_w + r * kDim + done});
-      }
-      struct iovec vs { sb, kScBytes };
-      ssize_t rs = ::preadv2(tb.fd_s, &vs, 1, static_cast<off_t>(tb.off_s + r * kScBytes), RWF_NOWAIT);
-      if (rs == kScBytes) {
-        stat_nowait_++;
-      } else {
-        size_t done = (rs > 0) ? static_cast<size_t>(rs) : 0;
-        cold_ops.push_back({tb.fd_s, sb + done, static_cast<uint32_t>(kScBytes - done), tb.off_s + r * kScBytes + done});
-      }
-    }
-  } else {
-    for (size_t i = 0; i < nm; ++i) {
-      uint64_t r = misses[i].row_id;
-      cold_ops.push_back({tb.fd_w, raw_w_buf_.data() + i * kDim, kDim, tb.off_w + r * kDim});
-      cold_ops.push_back({tb.fd_s, raw_s_buf_.data() + i * kScBytes, kScBytes, tb.off_s + r * kScBytes});
-    }
+  for (size_t i = 0; i < nm; ++i) {
+    uint64_t r = misses[i].row_id;
+    cold_ops.push_back({tb.fd_w, raw_w_buf_.data() + i * kDim, kDim, tb.off_w + r * kDim});
+    cold_ops.push_back({tb.fd_s, raw_s_buf_.data() + i * kScBytes, kScBytes, tb.off_s + r * kScBytes});
   }
 
-  // 4. Wave 72C persistent io_uring (QD=256) batched SSD reads for all cold misses!
+  // 4. Persistent io_uring (QD=256, RWF_DONTCACHE) batched SSD reads for all cold misses!
   if (!cold_ops.empty()) {
     if (uring_.ok) {
       stat_uring_ += cold_ops.size();
@@ -440,6 +436,7 @@ void EngramReader::read_layer_rows(int li, int n, int hist_len) {
       auto* sqes = static_cast<struct io_uring_sqe*>(uring_.sqes);
       auto* cqes = static_cast<struct io_uring_cqe*>(uring_.cqes);
       constexpr uint32_t kMaxInflight = 256;
+      static bool use_dontcache = true;
 
       size_t next_sub = 0;
       uint32_t inflight = 0;
@@ -455,6 +452,7 @@ void EngramReader::read_layer_rows(int li, int n, int hist_len) {
           sqe.off = cold_ops[next_sub].off;
           sqe.addr = reinterpret_cast<uint64_t>(cold_ops[next_sub].dst);
           sqe.len = cold_ops[next_sub].len;
+          sqe.rw_flags = use_dontcache ? RWF_DONTCACHE : 0;
           sqe.user_data = next_sub;
           uring_.sq_array[idx] = idx;
           stail++;
@@ -475,9 +473,14 @@ void EngramReader::read_layer_rows(int li, int n, int hist_len) {
           const struct io_uring_cqe& cqe = cqes[chead & cmask];
           const auto& op = cold_ops[cqe.user_data];
           if (cqe.res < 0) {
-            throw std::runtime_error("Engram io_uring read error");
-          }
-          if (static_cast<uint32_t>(cqe.res) < op.len) {
+            if (use_dontcache && (cqe.res == -EINVAL || cqe.res == -EOPNOTSUPP)) {
+              use_dontcache = false;
+              pread_all(op.fd, op.dst, op.len, op.off);
+              ::posix_fadvise(op.fd, static_cast<off_t>(op.off), static_cast<off_t>(op.len), POSIX_FADV_DONTNEED);
+            } else {
+              throw std::runtime_error("Engram io_uring read error");
+            }
+          } else if (static_cast<uint32_t>(cqe.res) < op.len) {
             pread_all(op.fd, static_cast<uint8_t*>(op.dst) + cqe.res,
                       op.len - static_cast<uint32_t>(cqe.res), op.off + static_cast<uint64_t>(cqe.res));
           }
@@ -489,6 +492,7 @@ void EngramReader::read_layer_rows(int li, int n, int hist_len) {
     } else {
       for (const auto& op : cold_ops) {
         pread_all(op.fd, op.dst, op.len, op.off);
+        ::posix_fadvise(op.fd, static_cast<off_t>(op.off), static_cast<off_t>(op.len), POSIX_FADV_DONTNEED);
       }
     }
   }
@@ -516,6 +520,13 @@ void EngramReader::read_layer_rows(int li, int n, int hist_len) {
 }
 
 void EngramReader::worker_loop() {
+  // Initialize io_uring on the owning worker thread so IORING_SETUP_SINGLE_ISSUER | DEFER_TASKRUN succeeds!
+  init_uring();
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    done_gen_[0] = 1;
+  }
+  cv_done_.notify_all();
   uint64_t handled = 0;
   while (true) {
     int n = 0;

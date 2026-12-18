@@ -1036,6 +1036,8 @@ DEF_FP8_K2304_HW16_F32(3)
 DEF_FP8_K2304_HW16_F32(4)
 DEF_FP8_K2304_HW16_F32(5)
 DEF_FP8_K2304_HW16_F32(6)
+DEF_FP8_K2304_HW16_F32(7)
+DEF_FP8_K2304_HW16_F32(8)
 #undef DEF_FP8_K2304_HW16_F32
 
 // ---------------------------------------------------------------------------
@@ -1214,6 +1216,8 @@ DEF_FP8_DUAL_SWIGLU_AQ(3)
 DEF_FP8_DUAL_SWIGLU_AQ(4)
 DEF_FP8_DUAL_SWIGLU_AQ(5)
 DEF_FP8_DUAL_SWIGLU_AQ(6)
+DEF_FP8_DUAL_SWIGLU_AQ(7)
+DEF_FP8_DUAL_SWIGLU_AQ(8)
 #undef DEF_FP8_DUAL_SWIGLU_AQ
 
 // ---------------------------------------------------------------------------
