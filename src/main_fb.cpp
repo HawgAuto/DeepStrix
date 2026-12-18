@@ -368,6 +368,20 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         continue;
       }
+      if (line.rfind("PREWARM_LEAF_BIN ", 0) == 0 || line.rfind("PREWARM_LEAF ", 0) == 0) {
+        const bool is_bin = (line.rfind("PREWARM_LEAF_BIN ", 0) == 0);
+        try {
+          std::vector<int32_t> pids = is_bin
+              ? load_ids_bin(line.substr(17), /*unlink_after=*/true)
+              : parse_ids(line.substr(13));
+          int nq = engine.prewarm_leaf_prefix(pids, 512);
+          std::printf("OK_PREWARM %d\n", nq);
+        } catch (...) {
+          std::printf("OK_PREWARM 0\n");
+        }
+        std::fflush(stdout);
+        continue;
+      }
       if (line.rfind("TOOLS", 0) == 0) {
         // Wave 45B-3: Compact |DSML| Tool-Schema Token Trie wire format:
         //   TOOLS <tool0_toks>|<is_str>:<req>:<p0_toks>/<is_str>:<req>:<p1_toks>;<tool1...>

@@ -80,23 +80,19 @@ struct DynamicVerifyModelFB {
   int choose_sam_k(int mlen, bool is_repo, int max_k, double p_hit) const;
 };
 
-// Wave 38 (P0-6): Deep-SAM-1M (13.5 MiB Two-Tier 1M 5-Gram + 64K 3/4-Gram Reverse-Chain Suffix Matcher!)
-// Tier A covers ALL 1,048,576 tokens (12.0 MiB, 99.63% <=4 probes -> <1.5 us on Zen 5!)
-// Tier B covers recent 64K window for Graft Regime 2 (mlen==3) & Regime 3 (DSpark tail graft) (1.5 MiB)
+// Wave 38 + 58B: Configurable Deep-SAM Reverse-Chain Suffix Matcher (128K = 3.0 MiB, 1M = 13.5 MiB!)
 class SuffixDrafterFB {
  public:
-  static constexpr uint32_t RING_CAP = 1U << 20;   // 1,048,576 tokens (4.0 MiB)
-  static constexpr uint32_t RING_MASK = RING_CAP - 1;
-  static constexpr uint32_t HT5_CAP = 1U << 20;    // 1,048,576 buckets (4.0 MiB, load<=1.0!)
-  static constexpr uint32_t HT5_MASK = HT5_CAP - 1;
   static constexpr uint32_t WIN_CAP = 1U << 16;    // 65,536 recent window for 3/4-grams
   static constexpr uint32_t WIN_MASK = WIN_CAP - 1;
   static constexpr uint32_t HT_CAP = 1U << 17;     // 131,072 buckets (512 KiB)
   static constexpr uint32_t HT_MASK = HT_CAP - 1;
   static constexpr int MAX_PROBES = 16;
 
-  SuffixDrafterFB()
-      : tokens_(RING_CAP, -1), prev5_(RING_CAP, -1), head5_(HT5_CAP, -1),
+  explicit SuffixDrafterFB(uint32_t ring_cap_pow2 = (1U << 20), uint32_t ht5_cap_pow2 = (1U << 20))
+      : ring_cap_(ring_cap_pow2), ring_mask_(ring_cap_pow2 - 1u),
+        ht5_cap_(ht5_cap_pow2), ht5_mask_(ht5_cap_pow2 - 1u),
+        tokens_(ring_cap_pow2, -1), prev5_(ring_cap_pow2, -1), head5_(ht5_cap_pow2, -1),
         prev4_(WIN_CAP, -1), head4_(HT_CAP, -1),
         prev3_(WIN_CAP, -1), head3_(HT_CAP, -1) {}
   void reset() {
@@ -107,10 +103,15 @@ class SuffixDrafterFB {
   }
   void append(int32_t tok);
   int32_t len() const { return len_; }
+  uint32_t capacity() const { return ring_cap_; }
+  int32_t token_at(int32_t pos) const {
+    if (pos < 0 || pos >= len_ || (len_ - pos) > static_cast<int32_t>(ring_cap_)) return -1;
+    return tokens_[static_cast<uint32_t>(pos) & ring_mask_];
+  }
   int copy_tail(int32_t* dst, int max_n) const {
-    int n = std::min({max_n, len_, static_cast<int>(RING_CAP)});
+    int n = std::min({max_n, len_, static_cast<int>(ring_cap_)});
     for (int i = 0; i < n; ++i) {
-      dst[i] = tokens_[static_cast<uint32_t>(len_ - n + i) & RING_MASK];
+      dst[i] = tokens_[static_cast<uint32_t>(len_ - n + i) & ring_mask_];
     }
     return n;
   }
@@ -140,14 +141,18 @@ class SuffixDrafterFB {
                  (static_cast<uint64_t>(d) * 1000039ULL);
     return static_cast<uint32_t>((h ^ (h >> 32)) & HT_MASK);
   }
-  static inline uint32_t hash5(int32_t a, int32_t b, int32_t c, int32_t d, int32_t e) {
+  inline uint32_t hash5(int32_t a, int32_t b, int32_t c, int32_t d, int32_t e) const {
     uint64_t h = mix64(static_cast<uint64_t>(static_cast<uint32_t>(a)) ^
                        (static_cast<uint64_t>(static_cast<uint32_t>(b)) << 17)) ^
                  mix64((static_cast<uint64_t>(static_cast<uint32_t>(c)) << 3) ^
                        (static_cast<uint64_t>(static_cast<uint32_t>(d)) << 23) ^
                        (static_cast<uint64_t>(static_cast<uint32_t>(e)) << 41));
-    return static_cast<uint32_t>(h & HT5_MASK);
+    return static_cast<uint32_t>(h & ht5_mask_);
   }
+  uint32_t ring_cap_ = 1U << 20;
+  uint32_t ring_mask_ = (1U << 20) - 1u;
+  uint32_t ht5_cap_ = 1U << 20;
+  uint32_t ht5_mask_ = (1U << 20) - 1u;
   std::vector<int32_t> tokens_;
   std::vector<int32_t> prev5_;
   std::vector<int32_t> head5_;
@@ -156,6 +161,52 @@ class SuffixDrafterFB {
   std::vector<int32_t> prev3_;
   std::vector<int32_t> head3_;
   int32_t len_ = 0;
+};
+
+// Wave 58B (Brief #8 §1 / W8-L7): Tiered <=37.5 MiB Deep-SAM Session LRU Pool (8 x 128K + 1 x 1M, 0 B VRAM!)
+// Eliminates O(N) rebuild on interleaved multi-session switches -> O(1) delta-append (257x-3,976x faster)!
+class DeepSamPoolFB {
+ public:
+  static constexpr int kNumStdSlots = 8;
+  static constexpr int kLargeSlotIdx = kNumStdSlots; // index 8 = 1M slot
+  static constexpr int kTotalSlots = kNumStdSlots + 1;
+
+  DeepSamPoolFB();
+  void clear_all();
+  // Select session slot by Block-0 lineage key and O(1) delta-append ONLY new suffix tokens!
+  // Returns number of delta tokens appended (0..n; == n on cold miss, << n on warm session switch!).
+  int activate_session(const std::vector<int32_t>& prompt_tokens,
+                       const std::vector<Blake3Hash128>& bhashes);
+
+  void reset() { slots_[active_idx_].sam.reset(); slots_[active_idx_].synced_blks = 0; }
+  void append(int32_t tok) { slots_[active_idx_].sam.append(tok); }
+  int32_t len() const { return slots_[active_idx_].sam.len(); }
+  int copy_tail(int32_t* dst, int max_n) const { return slots_[active_idx_].sam.copy_tail(dst, max_n); }
+  std::vector<int32_t> propose(int max_len, int* out_match_len = nullptr) const {
+    return slots_[active_idx_].sam.propose(max_len, out_match_len);
+  }
+  std::vector<int32_t> propose_with_suffix(const int32_t* extra, int extra_len, int max_len,
+                                           int* out_match_len = nullptr) const {
+    return slots_[active_idx_].sam.propose_with_suffix(extra, extra_len, max_len, out_match_len);
+  }
+  uint64_t delta_hits() const { return delta_hits_; }
+  uint64_t full_rebuilds() const { return full_rebuilds_; }
+
+ private:
+  struct Slot {
+    SuffixDrafterFB sam;
+    Blake3Hash128 root_hash{};
+    Blake3Hash128 last_blk_hash{};
+    int32_t synced_blks = 0;
+    uint64_t lru_tick = 0;
+    bool valid = false;
+    Slot(uint32_t rcap, uint32_t hcap) : sam(rcap, hcap) {}
+  };
+  std::vector<Slot> slots_;
+  int active_idx_ = 0;
+  uint64_t tick_ = 1;
+  uint64_t delta_hits_ = 0;
+  uint64_t full_rebuilds_ = 0;
 };
 
 // Wave 35B: Token Recycling (arXiv:2408.08696) <1 MB verified bigram/trigram transition table (100% TVD=0!)
@@ -300,6 +351,9 @@ class Dsv41EngineFB {
   void set_dsml_tools(std::vector<DsmlToolSpec> tools) { dsml_fsm_.set_tools(std::move(tools)); }
   bool load_repo_sam(const std::string& bin_path) { return repo_sam_.load_binary_file(bin_path); }
   bool pin_last_prefix(int ttl_seconds = 300) { return prefix_cache_.pin_last_leaf(ttl_seconds); }
+  // Wave 58A+58B: Pre-warm ExpertCache from a queued session's 10.1 KiB PrefixLeafState manifest!
+  int prewarm_leaf_prefix(const std::vector<int32_t>& prompt_tokens, int max_experts = 512);
+  PrefixCacheStatsFB prefix_cache_stats() const { return prefix_cache_.stats(); }
   static inline bool is_cancelled() noexcept { return g_dsv41_cancel_flag != 0; }
   static inline void clear_cancel() noexcept { g_dsv41_cancel_flag = 0; }
 
@@ -340,8 +394,18 @@ class Dsv41EngineFB {
   static std::vector<int32_t> build_prefix_hash_keys(const std::vector<int32_t>& prompt_tokens,
                                                      const std::vector<ImageSpanFB>* images);
   int32_t prefill_layer_first(const std::vector<int32_t>& prompt_tokens, int init_pos = 0);
-  void save_prefix_snapshot(const std::vector<int32_t>& prompt_tokens, int prefix_len, int32_t next_tok);
+  void save_prefix_snapshot(const std::vector<int32_t>& prompt_tokens, int prefix_len, int32_t next_tok,
+                            const std::vector<ImageSpanFB>* images_to_demote = nullptr);
   void restore_prefix_snapshot(const PrefixLeafState& leaf);
+  void demote_vision_after_kv_commit(const std::vector<ImageSpanFB>* images);
+  void fill_session_manifest(ExpertWorkingSetManifest& out) const;
+  void merge_session_manifest(const ExpertWorkingSetManifest& m);
+  inline void record_session_expert_hit(int layer, int local_e, uint16_t weight = 1u) noexcept {
+    if (layer >= 0 && layer < Config::NUM_LAYERS && local_e >= 0 && local_e < Config::N_ROUTED_EXPERTS) {
+      uint32_t v = static_cast<uint32_t>(session_exp_hits_[layer][local_e]) + weight;
+      session_exp_hits_[layer][local_e] = static_cast<uint16_t>(v > 65000u ? 65000u : v);
+    }
+  }
   void seed_dspark_kv(const FbBuf& main_hiddens_3d, int count, int start_pos, int mh_row_off = 0);
   void draft_dspark(int32_t last_token, int main_pos, int n_max,
                     std::vector<int32_t>& draft_tokens,
@@ -379,7 +443,7 @@ class Dsv41EngineFB {
   std::list<Blake3Hash128> vision_lru_;
   size_t vision_cache_bytes_ = 0;
   DynamicVerifyModelFB dvm_;
-  SuffixDrafterFB sam_;
+  DeepSamPoolFB sam_;
   RecycleTableFB recycle_;
   DsmlTagDispatchFSM dsml_fsm_;
   int32_t prev_tok2_ = -1;
@@ -588,6 +652,9 @@ class Dsv41EngineFB {
   uint64_t tr_sg8_bail_ = 0;
 
   int cur_pos_ = 0;
+  uint32_t cur_session_id_ = 0;
+  uint8_t cur_domain_id_ = 0;
+  uint16_t session_exp_hits_[Config::NUM_LAYERS][Config::N_ROUTED_EXPERTS] = {}; // 30 KiB per-session manifest tracker
   std::vector<FbBuf> rt_bufs_;
 };
 

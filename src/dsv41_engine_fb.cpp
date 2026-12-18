@@ -289,31 +289,31 @@ int DynamicVerifyModelFB::choose_sam_k(int mlen, bool is_repo, int max_k, double
 }
 
 void SuffixDrafterFB::append(int32_t tok) {
-  const uint32_t idx = static_cast<uint32_t>(len_) & RING_MASK;
+  const uint32_t idx = static_cast<uint32_t>(len_) & ring_mask_;
   const uint32_t widx = static_cast<uint32_t>(len_) & WIN_MASK;
   tokens_[idx] = tok;
   if (len_ >= 2) {
-    const uint32_t h3 = hash3(tokens_[(len_ - 2) & RING_MASK],
-                              tokens_[(len_ - 1) & RING_MASK], tok);
+    const uint32_t h3 = hash3(tokens_[(len_ - 2) & ring_mask_],
+                              tokens_[(len_ - 1) & ring_mask_], tok);
     prev3_[widx] = head3_[h3];
     head3_[h3] = len_;
   } else {
     prev3_[widx] = -1;
   }
   if (len_ >= 3) {
-    const uint32_t h4 = hash4(tokens_[(len_ - 3) & RING_MASK],
-                              tokens_[(len_ - 2) & RING_MASK],
-                              tokens_[(len_ - 1) & RING_MASK], tok);
+    const uint32_t h4 = hash4(tokens_[(len_ - 3) & ring_mask_],
+                              tokens_[(len_ - 2) & ring_mask_],
+                              tokens_[(len_ - 1) & ring_mask_], tok);
     prev4_[widx] = head4_[h4];
     head4_[h4] = len_;
   } else {
     prev4_[widx] = -1;
   }
   if (len_ >= 4) {
-    const uint32_t h5 = hash5(tokens_[(len_ - 4) & RING_MASK],
-                              tokens_[(len_ - 3) & RING_MASK],
-                              tokens_[(len_ - 2) & RING_MASK],
-                              tokens_[(len_ - 1) & RING_MASK], tok);
+    const uint32_t h5 = hash5(tokens_[(len_ - 4) & ring_mask_],
+                              tokens_[(len_ - 3) & ring_mask_],
+                              tokens_[(len_ - 2) & ring_mask_],
+                              tokens_[(len_ - 1) & ring_mask_], tok);
     prev5_[idx] = head5_[h5];
     head5_[h5] = len_;
   } else {
@@ -335,8 +335,8 @@ std::vector<int32_t> SuffixDrafterFB::propose_with_suffix(const int32_t* extra, 
   auto get_tail = [&](int back) -> int32_t {
     if (back < extra_len) return extra[extra_len - 1 - back];
     int hpos = len_ - 1 - (back - extra_len);
-    if (hpos < 0 || (len_ - hpos) > static_cast<int32_t>(RING_CAP)) return -1;
-    return tokens_[static_cast<uint32_t>(hpos) & RING_MASK];
+    if (hpos < 0 || (len_ - hpos) > static_cast<int32_t>(ring_cap_)) return -1;
+    return tokens_[static_cast<uint32_t>(hpos) & ring_mask_];
   };
 
   const int32_t tm1 = (total_len >= 5) ? get_tail(4) : -1;
@@ -348,23 +348,23 @@ std::vector<int32_t> SuffixDrafterFB::propose_with_suffix(const int32_t* extra, 
   int32_t best_m = -1;
   int best_ctx = 0;
 
-  // Tier A (Deep-SAM-1M): Full 1,048,576-token exact 5-gram reverse chain (99.63% <= 4 probes -> <1.5 us!)
+  // Tier A (Deep-SAM): Exact 5-gram reverse chain (99.63% <= 4 probes -> <1.5 us!)
   if (total_len >= 5 && len_ >= 5) {
     const uint32_t h5 = hash5(tm1, t0, t1, t2, t3);
     int32_t cur = head5_[h5];
     for (int probe = 0; probe < MAX_PROBES && cur >= 4; ++probe) {
-      // Wave 50 (B13): Stop immediately once ring wraps past 1M or prev5_ link points forward!
-      if ((len_ - cur) >= static_cast<int32_t>(RING_CAP - 8)) break;
+      // Wave 50 (B13): Stop immediately once ring wraps past capacity or prev5_ link points forward!
+      if ((len_ - cur) >= static_cast<int32_t>(ring_cap_ - 8u)) break;
       if (cur < len_ - 1) {
-        if (tokens_[(cur - 4) & RING_MASK] == tm1 &&
-            tokens_[(cur - 3) & RING_MASK] == t0 &&
-            tokens_[(cur - 2) & RING_MASK] == t1 &&
-            tokens_[(cur - 1) & RING_MASK] == t2 &&
-            tokens_[cur & RING_MASK] == t3) {
+        if (tokens_[(cur - 4) & ring_mask_] == tm1 &&
+            tokens_[(cur - 3) & ring_mask_] == t0 &&
+            tokens_[(cur - 2) & ring_mask_] == t1 &&
+            tokens_[(cur - 1) & ring_mask_] == t2 &&
+            tokens_[cur & ring_mask_] == t3) {
           int ctx = 5;
           while (ctx < 32 && cur - ctx >= 0 && total_len - 1 - ctx >= 0 &&
-                 (len_ - (cur - ctx)) < static_cast<int32_t>(RING_CAP - 8) &&
-                 tokens_[(cur - ctx) & RING_MASK] == get_tail(ctx)) {
+                 (len_ - (cur - ctx)) < static_cast<int32_t>(ring_cap_ - 8u) &&
+                 tokens_[(cur - ctx) & ring_mask_] == get_tail(ctx)) {
             ++ctx;
           }
           int avail = (len_ - 1) - cur;
@@ -375,24 +375,24 @@ std::vector<int32_t> SuffixDrafterFB::propose_with_suffix(const int32_t* extra, 
           }
         }
       }
-      int32_t nxt = prev5_[static_cast<uint32_t>(cur) & RING_MASK];
+      int32_t nxt = prev5_[static_cast<uint32_t>(cur) & ring_mask_];
       if (nxt >= cur) break;
       cur = nxt;
     }
   }
 
-  // Tier B.1: Recent 64K 4-gram chain (catches 4-gram hits when no >=5-gram exists in 1M)
+  // Tier B.1: Recent 64K 4-gram chain (catches 4-gram hits when no >=5-gram exists)
   if (best_m < 0 && total_len >= 4) {
     const uint32_t h4 = hash4(t0, t1, t2, t3);
     int32_t cur = head4_[h4];
     for (int probe = 0; probe < MAX_PROBES && cur >= 3; ++probe) {
       if ((len_ - cur) >= static_cast<int32_t>(WIN_CAP - 8)) break;
       if (cur < len_ - 1) {
-        if (tokens_[(cur - 3) & RING_MASK] == t0 && tokens_[(cur - 2) & RING_MASK] == t1 &&
-            tokens_[(cur - 1) & RING_MASK] == t2 && tokens_[cur & RING_MASK] == t3) {
+        if (tokens_[(cur - 3) & ring_mask_] == t0 && tokens_[(cur - 2) & ring_mask_] == t1 &&
+            tokens_[(cur - 1) & ring_mask_] == t2 && tokens_[cur & ring_mask_] == t3) {
           int ctx = 4;
           while (ctx < 24 && cur - ctx >= 0 && total_len - 1 - ctx >= 0 &&
-                 tokens_[(cur - ctx) & RING_MASK] == get_tail(ctx)) {
+                 tokens_[(cur - ctx) & ring_mask_] == get_tail(ctx)) {
             ++ctx;
           }
           int avail = (len_ - 1) - cur;
@@ -414,8 +414,8 @@ std::vector<int32_t> SuffixDrafterFB::propose_with_suffix(const int32_t* extra, 
     for (int probe = 0; probe < MAX_PROBES && cur >= 2; ++probe) {
       if ((len_ - cur) >= static_cast<int32_t>(WIN_CAP - 8)) break;
       if (cur < len_ - 1) {
-        if (tokens_[(cur - 2) & RING_MASK] == t1 && tokens_[(cur - 1) & RING_MASK] == t2 &&
-            tokens_[cur & RING_MASK] == t3) {
+        if (tokens_[(cur - 2) & ring_mask_] == t1 && tokens_[(cur - 1) & ring_mask_] == t2 &&
+            tokens_[cur & ring_mask_] == t3) {
           int avail = (len_ - 1) - cur;
           if (avail >= 2) {
             best_ctx = 3;
@@ -432,8 +432,115 @@ std::vector<int32_t> SuffixDrafterFB::propose_with_suffix(const int32_t* extra, 
   if (out_match_len) *out_match_len = best_ctx;
   std::vector<int32_t> out;
   int take = std::min(max_len, (len_ - 1) - best_m);
-  for (int i = 1; i <= take; ++i) out.push_back(tokens_[(best_m + i) & RING_MASK]);
+  for (int i = 1; i <= take; ++i) out.push_back(tokens_[(best_m + i) & ring_mask_]);
   return out;
+}
+
+DeepSamPoolFB::DeepSamPoolFB() {
+  slots_.reserve(kTotalSlots);
+  for (int i = 0; i < kNumStdSlots; ++i) {
+    slots_.emplace_back(1U << 17, 1U << 17); // 128K ring + 128K ht5 = 3.0 MiB each (8 x 3 = 24.0 MiB)
+  }
+  slots_.emplace_back(1U << 20, 1U << 20);   // 1M ring + 1M ht5 = 13.5 MiB (total 37.5 MiB, 0 B VRAM!)
+}
+
+void DeepSamPoolFB::clear_all() {
+  for (auto& sl : slots_) {
+    sl.sam.reset();
+    sl.root_hash = Blake3Hash128{};
+    sl.last_blk_hash = Blake3Hash128{};
+    sl.synced_blks = 0;
+    sl.lru_tick = 0;
+    sl.valid = false;
+  }
+  active_idx_ = 0;
+}
+
+int DeepSamPoolFB::activate_session(const std::vector<int32_t>& prompt_tokens,
+                                    const std::vector<Blake3Hash128>& bhashes) {
+  const int n = static_cast<int>(prompt_tokens.size());
+  auto norm_tok = [](int32_t t) -> int32_t {
+    return (t == Config::IMAGE_TOKEN_ID) ? -1 : t;
+  };
+  if (n <= 0) {
+    slots_[active_idx_].sam.reset();
+    slots_[active_idx_].synced_blks = 0;
+    slots_[active_idx_].valid = false;
+    return 0;
+  }
+
+  const Blake3Hash128 root_hash = !bhashes.empty()
+      ? bhashes[0]
+      : PrefixRingCacheFB::blake3_128(prompt_tokens.data(),
+                                      std::min<size_t>(static_cast<size_t>(n), 32ULL) * sizeof(int32_t),
+                                      0x53414d30524f4f54ULL, 0ULL);
+  const bool need_large = (n > static_cast<int>(1U << 17));
+
+  int match_idx = -1;
+  for (int i = 0; i < kTotalSlots; ++i) {
+    if (slots_[i].valid && slots_[i].root_hash == root_hash) {
+      match_idx = i;
+      break;
+    }
+  }
+
+  if (match_idx >= 0 && !(need_large && match_idx != kLargeSlotIdx)) {
+    auto& sl = slots_[match_idx];
+    const int cur_len = sl.sam.len();
+    const int synced_toks = sl.synced_blks * PrefixRingCacheFB::kBlockTokens;
+    bool prefix_ok = (cur_len <= n) &&
+                     (sl.synced_blks <= static_cast<int>(bhashes.size())) &&
+                     (sl.synced_blks == 0 || sl.last_blk_hash == bhashes[sl.synced_blks - 1]) &&
+                     (synced_toks <= cur_len) &&
+                     ((cur_len - synced_toks) <= static_cast<int>(sl.sam.capacity()));
+    if (prefix_ok) {
+      for (int p = synced_toks; p < cur_len; ++p) {
+        if (sl.sam.token_at(p) != norm_tok(prompt_tokens[p])) {
+          prefix_ok = false;
+          break;
+        }
+      }
+    }
+    if (prefix_ok) {
+      for (int p = cur_len; p < n; ++p) sl.sam.append(norm_tok(prompt_tokens[p]));
+      sl.synced_blks = static_cast<int>(bhashes.size());
+      sl.last_blk_hash = bhashes.empty() ? Blake3Hash128{} : bhashes.back();
+      sl.lru_tick = ++tick_;
+      active_idx_ = match_idx;
+      delta_hits_++;
+      return n - cur_len;
+    }
+  }
+
+  // Cold session miss, prefix edit/drop_thinking divergence, or promotion to 1M slot: exact rebuild!
+  int target = kLargeSlotIdx;
+  if (!need_large) {
+    if (match_idx >= 0 && match_idx < kNumStdSlots) {
+      target = match_idx;
+    } else {
+      target = 0;
+      uint64_t oldest = UINT64_MAX;
+      for (int i = 0; i < kNumStdSlots; ++i) {
+        if (!slots_[i].valid) { target = i; break; }
+        if (slots_[i].lru_tick < oldest) { oldest = slots_[i].lru_tick; target = i; }
+      }
+    }
+  } else if (match_idx >= 0 && match_idx != kLargeSlotIdx) {
+    slots_[match_idx].valid = false;
+    slots_[match_idx].synced_blks = 0;
+  }
+
+  auto& dst = slots_[target];
+  dst.sam.reset();
+  for (int p = 0; p < n; ++p) dst.sam.append(norm_tok(prompt_tokens[p]));
+  dst.root_hash = root_hash;
+  dst.synced_blks = static_cast<int>(bhashes.size());
+  dst.last_blk_hash = bhashes.empty() ? Blake3Hash128{} : bhashes.back();
+  dst.lru_tick = ++tick_;
+  dst.valid = true;
+  active_idx_ = target;
+  full_rebuilds_++;
+  return n;
 }
 
 // ---------------------------------------------------------------------------
@@ -1044,6 +1151,7 @@ void Dsv41EngineFB::shutdown() {
   cache_.attach_device_meta(nullptr);
   cache_.shutdown();
   prefix_cache_.stop_background_io();
+  sam_.clear_all();
   free_runtime_buffers();
   kern_.free_all();
   weights_.free_all();
@@ -1053,7 +1161,7 @@ void Dsv41EngineFB::shutdown() {
 void Dsv41EngineFB::reset_kv() {
   cur_pos_ = 0;
   engram_.reset_history();
-  sam_.reset();
+  // Wave 58B: Do NOT wipe DeepSamPoolFB here; activate_session() in prefill() selects/delta-appends per session!
   recycle_.reset();
   prev_tok2_ = -1;
   prev_tok1_ = -1;
@@ -1736,6 +1844,7 @@ void Dsv41EngineFB::run_layer_ffn_decode(int l, int& T, int start_pos,
     }
   }
   update_affinity(l, cur_tok0, n_tok0);
+  for (int i = 0; i < n_tok0; ++i) record_session_expert_hit(l, cur_tok0[i], 2u);
   for (int t = 0; t < T && t < kMaxDecT; ++t) {
     prev_layer_local_eids_[t].resize(Config::TOP_K);
     for (int k = 0; k < Config::TOP_K; ++k) {
@@ -2553,6 +2662,12 @@ bool Dsv41EngineFB::run_supergraph_t1(int start_pos, std::vector<int32_t>& out_n
     if (n_done > 0) {
       cache_.replay_warm_pass(pass_eids, pass_cred, l0, n_done);
       for (int i = 0; i < n_done; ++i) {
+        const int ll = l0 + i;
+        const int32_t* pe = pass_eids + static_cast<size_t>(ll) * Config::TOP_K;
+        for (int k = 0; k < Config::TOP_K; ++k) {
+          int le = pe[k] - ll * Config::N_ROUTED_EXPERTS;
+          record_session_expert_hit(ll, le, 2u);
+        }
         ewma_miss_rate_ *= 0.85f;
         ewma_miss_frac_ *= 0.85f;
         recent_miss_sum_ -= static_cast<int>(recent_miss_ring_[recent_miss_pos_]);
@@ -2689,6 +2804,12 @@ bool Dsv41EngineFB::run_supergraph_long_t1(int start_pos, std::vector<int32_t>& 
     if (n_done <= 0) return;
     cache_.replay_warm_pass(pass_eids, pass_cred, l0, n_done);
     for (int i = 0; i < n_done; ++i) {
+      const int ll = l0 + i;
+      const int32_t* pe = pass_eids + static_cast<size_t>(ll) * Config::TOP_K;
+      for (int k = 0; k < Config::TOP_K; ++k) {
+        int le = pe[k] - ll * Config::N_ROUTED_EXPERTS;
+        record_session_expert_hit(ll, le, 2u);
+      }
       ewma_miss_rate_ *= 0.85f;
       recent_miss_sum_ -= static_cast<int>(recent_miss_ring_[recent_miss_pos_]);
       recent_miss_ring_[recent_miss_pos_] = 0;
@@ -4287,6 +4408,12 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
           if (in2048) tail2048[e]++;
         }
       }
+      for (int e = 0; e < Config::N_ROUTED_EXPERTS; ++e) {
+        if (!exp_rows[e].empty()) {
+          uint16_t w = static_cast<uint16_t>(std::min<size_t>(64, exp_rows[e].size()) + (tail512[e] > 0 ? 4 : 0));
+          record_session_expert_hit(l, e, w);
+        }
+      }
       std::vector<int> active_gids;
       std::vector<float> active_utils;
       active_gids.reserve(Config::N_ROUTED_EXPERTS);
@@ -5025,21 +5152,20 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       int n_blks = snap_pos / PrefixRingCacheFB::kBlockTokens;
       leaf->blocks.resize(n_blks);
       for (int b = 0; b < n_blks; ++b) {
-        auto blk = std::make_shared<PrefixBlock128>();
+        auto blk = D4KvBlock128V3::alloc();
         for (int s = 0; s < 4; ++s) {
-          int slots = (s < 3) ? (PrefixRingCacheFB::kBlockTokens / 2) : PrefixRingCacheFB::kBlockTokens;
-          size_t kv_bytes = (size_t)slots * Config::COMP_KV_SLOT_BYTES;
-          size_t ik_bytes = (size_t)slots * Config::IDX_K_SLOT_BYTES;
-          blk->comp_kv[s].resize(kv_bytes);
-          blk->idx_k[s].resize(ik_bytes);
-          std::memcpy(blk->comp_kv[s].data(),
+          const size_t kv_bytes = D4KvBlock128V3::comp_kv_bytes(s);
+          const size_t ik_bytes = D4KvBlock128V3::idx_k_bytes(s);
+          std::memcpy(blk->comp_kv_ptr(s),
                       static_cast<const uint8_t*>(b_comp_kv_[s].host_ptr) + (size_t)b * kv_bytes, kv_bytes);
-          std::memcpy(blk->idx_k[s].data(),
+          std::memcpy(blk->idx_k_ptr(s),
                       static_cast<const uint8_t*>(b_idx_k_[s].host_ptr) + (size_t)b * ik_bytes, ik_bytes);
         }
         leaf->blocks[b] = std::move(blk);
       }
+      fill_session_manifest(leaf->manifest);
       prefix_cache_.save_leaf(*full_prompt_for_snap, snap_pos, std::move(leaf));
+      demote_vision_after_kv_commit(images);
     } else if (opts_.enable_dspark && weights_.dspark().loaded) {
       int seed_cnt = M;
       if (seed_cnt > 0) {
@@ -5808,6 +5934,12 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
           if (in2048) tail2048[e]++;
         }
       }
+      for (int e = 0; e < Config::N_ROUTED_EXPERTS; ++e) {
+        if (!exp_rows[e].empty()) {
+          uint16_t w = static_cast<uint16_t>(std::min<size_t>(64, exp_rows[e].size()) + (tail512[e] > 0 ? 4 : 0));
+          record_session_expert_hit(l, e, w);
+        }
+      }
       std::vector<int> active_gids;
       std::vector<float> active_utils;
       active_gids.reserve(Config::N_ROUTED_EXPERTS);
@@ -6420,8 +6552,70 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
   return final_tok;
 }
 
+void Dsv41EngineFB::demote_vision_after_kv_commit(const std::vector<ImageSpanFB>* images) {
+  if (!images || images->empty() || vision_cache_.empty()) return;
+  for (const auto& im : *images) {
+    const Blake3Hash128 dig = image_digest(im);
+    auto it = vision_cache_.find(dig);
+    if (it != vision_cache_.end()) {
+      const size_t bytes = it->second.aligned_bf16.size() * sizeof(uint16_t);
+      vision_cache_bytes_ -= std::min(vision_cache_bytes_, bytes);
+      vision_lru_.erase(it->second.lru_it);
+      vision_cache_.erase(it);
+    }
+  }
+}
+
+void Dsv41EngineFB::fill_session_manifest(ExpertWorkingSetManifest& out) const {
+  out.clear();
+  out.session_id = cur_session_id_;
+  out.domain_id = cur_domain_id_;
+  bool any = false;
+  std::pair<uint16_t, uint16_t> items[Config::N_ROUTED_EXPERTS];
+  for (int l = 0; l < Config::NUM_LAYERS; ++l) {
+    int cnt = 0;
+    for (int e = 0; e < Config::N_ROUTED_EXPERTS; ++e) {
+      uint16_t h = session_exp_hits_[l][e];
+      if (h > 0) items[cnt++] = {h, static_cast<uint16_t>(e)};
+    }
+    if (cnt == 0) continue;
+    any = true;
+    const int take = std::min(cnt, ExpertWorkingSetManifest::kMaxPerLayer);
+    std::partial_sort(items, items + take, items + cnt,
+                      [](const auto& a, const auto& b) {
+                        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                      });
+    out.count[l] = static_cast<uint16_t>(take);
+    for (int i = 0; i < take; ++i) out.experts[l][i] = items[i].second;
+  }
+  out.valid = any ? 1u : 0u;
+}
+
+void Dsv41EngineFB::merge_session_manifest(const ExpertWorkingSetManifest& m) {
+  if (!m.valid) return;
+  for (int l = 0; l < Config::NUM_LAYERS; ++l) {
+    const int cnt = std::min<int>(m.count[l], ExpertWorkingSetManifest::kMaxPerLayer);
+    for (int i = 0; i < cnt; ++i) {
+      const uint16_t e = m.experts[l][i];
+      if (e >= static_cast<uint16_t>(Config::N_ROUTED_EXPERTS)) continue;
+      const uint16_t seed = static_cast<uint16_t>(std::max(1, 32 - i / 4));
+      if (session_exp_hits_[l][e] < seed) session_exp_hits_[l][e] = seed;
+    }
+  }
+}
+
+int Dsv41EngineFB::prewarm_leaf_prefix(const std::vector<int32_t>& prompt_tokens, int max_experts) {
+  if (!opts_.enable_prefix_cache || static_cast<int>(prompt_tokens.size()) < PrefixRingCacheFB::kBlockTokens) {
+    return 0;
+  }
+  ExpertWorkingSetManifest m;
+  if (!prefix_cache_.lookup_manifest(prompt_tokens, m) || !m.valid) return 0;
+  return cache_.prewarm_manifest_bg(m.experts, m.count, max_experts, /*free_reserve=*/256);
+}
+
 void Dsv41EngineFB::save_prefix_snapshot(const std::vector<int32_t>& prompt_tokens,
-                                         int prefix_len, int32_t next_tok) {
+                                         int prefix_len, int32_t next_tok,
+                                         const std::vector<ImageSpanFB>* images_to_demote) {
   if (prefix_len <= 0 || (prefix_len % PrefixRingCacheFB::kBlockTokens) != 0) return;
   // Wave 45A + 50 (B7a): Pre-check RAM budget BEFORE sync_gpu() or any 1.36 GiB allocation!
   const int n_blks = prefix_len / PrefixRingCacheFB::kBlockTokens;
@@ -6458,24 +6652,23 @@ void Dsv41EngineFB::save_prefix_snapshot(const std::vector<int32_t>& prompt_toke
     std::memcpy(leaf->comp_sc_state.data() + (size_t)s * st_sz, b_comp_sc_state_[s].host_ptr, st_sz);
   }
 
-  // 2. Slice global compressed KV & indexer K into immutable 128-token blocks (400 KiB each!)
+  // 2. Slice global compressed KV & indexer K into flat 4 KiB-aligned 112 KiB D4KvBlock128V3 blocks!
   leaf->blocks.resize(n_blks);
   for (int b = 0; b < n_blks; ++b) {
-    auto blk = std::make_shared<PrefixBlock128>();
+    auto blk = D4KvBlock128V3::alloc();
     for (int s = 0; s < 4; ++s) {
-      int slots = (s < 3) ? (PrefixRingCacheFB::kBlockTokens / 2) : PrefixRingCacheFB::kBlockTokens;
-      size_t kv_bytes = (size_t)slots * Config::COMP_KV_SLOT_BYTES;
-      size_t ik_bytes = (size_t)slots * Config::IDX_K_SLOT_BYTES;
-      blk->comp_kv[s].resize(kv_bytes);
-      blk->idx_k[s].resize(ik_bytes);
-      std::memcpy(blk->comp_kv[s].data(),
+      const size_t kv_bytes = D4KvBlock128V3::comp_kv_bytes(s);
+      const size_t ik_bytes = D4KvBlock128V3::idx_k_bytes(s);
+      std::memcpy(blk->comp_kv_ptr(s),
                   static_cast<const uint8_t*>(b_comp_kv_[s].host_ptr) + (size_t)b * kv_bytes, kv_bytes);
-      std::memcpy(blk->idx_k[s].data(),
+      std::memcpy(blk->idx_k_ptr(s),
                   static_cast<const uint8_t*>(b_idx_k_[s].host_ptr) + (size_t)b * ik_bytes, ik_bytes);
     }
     leaf->blocks[b] = std::move(blk);
   }
+  fill_session_manifest(leaf->manifest);
   prefix_cache_.save_leaf(prompt_tokens, prefix_len, std::move(leaf));
+  demote_vision_after_kv_commit(images_to_demote);
 }
 
 void Dsv41EngineFB::restore_prefix_snapshot(const PrefixLeafState& leaf) {
@@ -6500,10 +6693,10 @@ void Dsv41EngineFB::restore_prefix_snapshot(const PrefixLeafState& leaf) {
   for (size_t b = 0; b < leaf.blocks.size(); ++b) {
     const auto& blk = *leaf.blocks[b];
     for (int s = 0; s < 4; ++s) {
-      size_t kv_bytes = blk.comp_kv[s].size();
-      size_t ik_bytes = blk.idx_k[s].size();
-      std::memcpy(static_cast<uint8_t*>(b_comp_kv_[s].host_ptr) + b * kv_bytes, blk.comp_kv[s].data(), kv_bytes);
-      std::memcpy(static_cast<uint8_t*>(b_idx_k_[s].host_ptr) + b * ik_bytes, blk.idx_k[s].data(), ik_bytes);
+      const size_t kv_bytes = D4KvBlock128V3::comp_kv_bytes(s);
+      const size_t ik_bytes = D4KvBlock128V3::idx_k_bytes(s);
+      std::memcpy(static_cast<uint8_t*>(b_comp_kv_[s].host_ptr) + b * kv_bytes, blk.comp_kv_ptr(s), kv_bytes);
+      std::memcpy(static_cast<uint8_t*>(b_idx_k_[s].host_ptr) + b * ik_bytes, blk.idx_k_ptr(s), ik_bytes);
     }
   }
   for (int s = 0; s < 4; ++s) bmw_valid_slots_[s] = 0;
@@ -6587,24 +6780,42 @@ int32_t Dsv41EngineFB::prefill(const std::vector<int32_t>& prompt_tokens,
   int n = static_cast<int>(prompt_tokens.size());
   if (n == 0) return 0;
   update_frspec_dyn_tail(prompt_tokens);
-  for (int32_t tok : prompt_tokens) {
+
+  // Wave 55B + 58B: Compute BLAKE3-128 block hashes FIRST for O(1) DeepSamPoolFB & ARC session lineage!
+  const bool has_images = (images != nullptr && !images->empty());
+  const std::vector<int32_t> hash_keys = build_prefix_hash_keys(prompt_tokens, images);
+  const std::vector<Blake3Hash128> bhashes = PrefixRingCacheFB::hash_blocks(hash_keys);
+
+  // Derive automatic content-addressed session ID (Block-0 lineage or first 32 tokens)
+  const Blake3Hash128 sid_h = !bhashes.empty()
+      ? bhashes[0]
+      : PrefixRingCacheFB::blake3_128(hash_keys.data(),
+                                      std::min<size_t>(hash_keys.size(), 32ULL) * sizeof(int32_t),
+                                      0x5349443053455353ULL, 0ULL);
+  uint32_t sid = static_cast<uint32_t>((sid_h.lo ^ (sid_h.lo >> 32) ^ sid_h.hi ^ (sid_h.hi >> 32)));
+  if (sid == 0u) sid = 1u;
+  if (sid != cur_session_id_) {
+    cur_session_id_ = sid;
+    std::memset(session_exp_hits_, 0, sizeof(session_exp_hits_));
+  }
+  cache_.set_active_session(cur_session_id_, cur_domain_id_);
+
+  // Wave 58B: Tiered <=37.5 MiB DeepSamPoolFB (O(1) delta-append on session switch vs O(N) rebuild!)
+  sam_.activate_session(prompt_tokens, bhashes);
+  const int rec_beg = std::max(0, n - 1024);
+  for (int i = rec_beg; i < n; ++i) {
+    const int32_t tok = prompt_tokens[i];
     if (tok == Config::IMAGE_TOKEN_ID) {
       prev_tok2_ = -1;
       prev_tok1_ = -1;
-      sam_.append(-1);
       continue;
     }
     if (prev_tok2_ >= 0 && prev_tok1_ >= 0) recycle_.record(prev_tok2_, prev_tok1_, tok);
     prev_tok2_ = prev_tok1_;
     prev_tok1_ = tok;
-    sam_.append(tok);
   }
 
-  // Wave 55B: Content-addressed BLAKE3-128 multimodal hash keys (restores PrefixRingCacheFB on multimodal turns & cures L6547!)
-  const bool has_images = (images != nullptr && !images->empty());
-  const std::vector<int32_t> hash_keys = build_prefix_hash_keys(prompt_tokens, images);
-
-  // Block-128 BLAKE3-128 PrefixRingCache + NVMe Tier-2 instant restore (now 100% collision-free for text AND vision!)
+  // Block-128 BLAKE3-128 PrefixRingCache + O_DIRECT io_uring NVMe Tier-2 instant restore!
   int start_offset = 0;
   if (opts_.enable_prefix_cache && n >= PrefixRingCacheFB::kBlockTokens) {
     std::shared_ptr<PrefixLeafState> leaf;
@@ -6621,6 +6832,12 @@ int32_t Dsv41EngineFB::prefill(const std::vector<int32_t>& prompt_tokens,
       engram_.push_tokens(prompt_tokens.data(), hit_len);
       cur_pos_ = hit_len;
       last_prefix_hit_ = hit_len;
+      // Wave 58B: Restore per-session ExpertWorkingSetManifest shield + background LBA-sorted pre-warm!
+      if (leaf->manifest.valid) {
+        merge_session_manifest(leaf->manifest);
+        cache_.set_active_manifest(leaf->manifest.experts, leaf->manifest.count);
+        cache_.prewarm_manifest_bg(leaf->manifest.experts, leaf->manifest.count, 512, 256);
+      }
       if (hit_len == n) {
         return leaf->next_tok;
       }
@@ -6712,7 +6929,7 @@ int32_t Dsv41EngineFB::prefill(const std::vector<int32_t>& prompt_tokens,
   } else if (opts_.enable_prefix_cache && leaf_fits_cache && aligned_n > start_offset && aligned_n < n) {
     int32_t mid_tok = run_span(start_offset, aligned_n, false);
     if (!is_cancelled()) {
-      save_prefix_snapshot(hash_keys, aligned_n, mid_tok);
+      save_prefix_snapshot(hash_keys, aligned_n, mid_tok, images);
       // Wave 50 (B7b): Never re-enter prefill_layerwise (+14s cold SSD sweep!) for <128-token post-snapshot tail!
       final_tok = run_span(aligned_n, n, (n - aligned_n) < PrefixRingCacheFB::kBlockTokens);
     }
@@ -6720,7 +6937,7 @@ int32_t Dsv41EngineFB::prefill(const std::vector<int32_t>& prompt_tokens,
     final_tok = run_span(start_offset, n, false);
     if (!is_cancelled() && opts_.enable_prefix_cache && leaf_fits_cache && aligned_n == n &&
         n >= PrefixRingCacheFB::kBlockTokens) {
-      save_prefix_snapshot(hash_keys, n, final_tok);
+      save_prefix_snapshot(hash_keys, n, final_tok, images);
     }
   }
   return final_tok;

@@ -140,6 +140,14 @@ class ExpertCache {
   void cancel_pending_bg();
   int prefetch_yoco_tail_batch(int& cursor_idx, int max_experts, int free_reserve = 512);
 
+  // Wave 58B (Brief #8 §1 / W8-L7): Multi-Session ARC Dead-Am Shield + 10 KiB Manifest Background Pre-Warm!
+  void set_active_session(uint32_t session_id, uint8_t domain_id = 0);
+  void set_active_manifest(const uint16_t experts[Config::NUM_LAYERS][128],
+                           const uint16_t count[Config::NUM_LAYERS]);
+  int prewarm_manifest_bg(const uint16_t experts[Config::NUM_LAYERS][128],
+                          const uint16_t count[Config::NUM_LAYERS],
+                          int max_experts = 512, int free_reserve = 256);
+
   // Non-blocking lookup (for STBLarge DSpark draft experts that never wait on SSD):
   // If `expert_id` is already Landed in cache, pins it, fills `out`, and returns true.
   // Otherwise returns false (caller may queue prefetch_background).
@@ -242,6 +250,8 @@ class ExpertCache {
     uint64_t lru_tick = 0;
     uint32_t hit_count = 0;
     uint32_t last_prompt_id = 0; // Wave 38 (P0-2): protects current-prompt active experts from L0..9 cannibalization!
+    uint32_t last_session_id = 0; // Wave 58B: ARC Dead-Am multi-session shield (0 B extra bloat in struct padding!)
+    uint8_t domain_id = 0;        // Wave 58B: session domain tag (0=general, 1=code, 2=prose, 3=tool)
     bool promoted = false; // 2Q LRU: false = A1in probationary, true = Am protected (>= 2 hits)
     bool demoted = false;
     std::shared_ptr<Job> job;
@@ -265,6 +275,16 @@ class ExpertCache {
       expert_to_slot_[eid] = -1;
       expert_resident_[eid].store(0u, std::memory_order_release);
     }
+  }
+  inline bool is_manifest_protected_locked(int eid) const {
+    if (eid < 0 || eid >= Config::TOTAL_ROUTED_EXPERTS) return false;
+    return (active_manifest_mask_[static_cast<size_t>(eid >> 6)] & (1ULL << (eid & 63))) != 0ULL;
+  }
+  inline bool is_session_protected_locked(const Slot& sl) const {
+    if (sl.last_session_id == 0u) return false;
+    return (sl.last_session_id == cur_session_id_) ||
+           (recent_session_ids_[0] != 0u && sl.last_session_id == recent_session_ids_[0]) ||
+           (recent_session_ids_[1] != 0u && sl.last_session_id == recent_session_ids_[1]);
   }
 
   void build_pieces_locked(int slot_id, int expert_id, int layer, uint8_t prio,
@@ -324,6 +344,10 @@ class ExpertCache {
   DeviceExpertMeta* dev_meta_ = nullptr; // optional 960 KiB GPU-visible directory (15,360 * 64 B)
   uint64_t lru_clock_ = 1;
   uint32_t cur_prompt_id_ = 0;
+  uint32_t cur_session_id_ = 0;
+  uint8_t cur_domain_id_ = 0;
+  uint32_t recent_session_ids_[2] = {0, 0};
+  std::array<uint64_t, 240> active_manifest_mask_{}; // 15,360 bits = 1,920 B active/incoming session manifest shield!
   float decay_scale_ = 1.0f;
   // Wave 54C (Brief #7 §2 Breakthrough B): ARC-adaptive A1in target + 2800-entry A1out ghost ring (~22 KiB)!
   static constexpr int kA1OutCap = 2800;

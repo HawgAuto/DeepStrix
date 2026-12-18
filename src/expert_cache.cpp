@@ -639,6 +639,8 @@ int ExpertCache::alloc_slot_locked(bool need_raw, bool is_prefill, bool allow_ev
     slot_ready_flags_[victim].store(0u, std::memory_order_release);
     slots_[victim].hit_count = 0;
     slots_[victim].last_prompt_id = 0;
+    slots_[victim].last_session_id = 0;
+    slots_[victim].domain_id = 0;
     slots_[victim].promoted = false;
     slots_[victim].demoted = false;
     return victim;
@@ -733,9 +735,8 @@ int ExpertCache::alloc_slot_locked(bool need_raw, bool is_prefill, bool allow_ev
   if (a1in_victim >= 0 && (a1in_count >= a1in_budget || !allow_evict_am || max_evict_layer >= 0)) {
     return claim_victim(a1in_victim);
   }
-  // Wave 54C (Brief #7 §2 Breakthrough B1): Turn-Boundary Dead-Am Reclamation!
-  // When A1in is below target (or exhausted), reclaim dead prior-turn Am BEFORE current-turn Am!
-  // Speculative prefetch (!allow_evict_am) may only reclaim truly stale (2+ turns old) dead Am.
+  // Wave 54C + 58B (Brief #8 §1 / W8-L7): Turn-Boundary & Multi-Session Dead-Am Shield!
+  // Reclaim dead prior-turn / non-recent-session Am BEFORE active/recent-session or manifest-protected Am!
   if (!is_prefill && cur_prompt_id_ > 0 && max_evict_layer < 0) {
     const uint64_t dead_cutoff = allow_evict_am ? cur_prompt_id_ : (cur_prompt_id_ > 1 ? cur_prompt_id_ - 1 : 0);
     if (dead_cutoff > 0) {
@@ -745,8 +746,15 @@ int ExpertCache::alloc_slot_locked(bool need_raw, bool is_prefill, bool allow_ev
       for (int i = pool_begin; i < pool_end; ++i) {
         const auto& sl = slots_[i];
         if (sl.state != SlotState::Landed || sl.pin_count != 0) continue;
-        if (sl.last_prompt_id < dead_cutoff) {
-          float sc = sl.use_count * (sl.promoted ? 1.0f : 0.35f) * cyc_mult(sl.expert_id, 0.12f);
+        const bool is_old_prompt = (sl.last_prompt_id < dead_cutoff);
+        const bool is_dead_sess  = (cur_session_id_ != 0u && sl.last_session_id != 0u &&
+                                    !is_session_protected_locked(sl) && !is_manifest_protected_locked(sl.expert_id));
+        if (is_old_prompt || is_dead_sess) {
+          float shield = 1.0f;
+          if (is_manifest_protected_locked(sl.expert_id)) shield = 4.0f;
+          else if (is_session_protected_locked(sl))       shield = 2.5f;
+          else if (is_dead_sess)                          shield = 0.25f;
+          float sc = sl.use_count * (sl.promoted ? 1.0f : 0.35f) * shield * cyc_mult(sl.expert_id, 0.12f);
           if (sc < dead_sc || (sc == dead_sc && sl.lru_tick < dead_tk)) {
             dead_sc = sc;
             dead_tk = sl.lru_tick;
@@ -761,15 +769,17 @@ int ExpertCache::alloc_slot_locked(bool need_raw, bool is_prefill, bool allow_ev
     return -1; // Never allow speculative prefetch to evict proven live current-turn Am experts!
   }
 
-  // Wave 54C (Breakthrough B3): Global Am scan (w = 1.0, kills monotone L0..L19 prefill lru_tick bias!)
-  // Single O(N) zero-alloc pass weighted by SpecMD cyclic distance!
+  // Wave 54C + 58B: Global Am scan weighted by Session/Manifest Shield + SpecMD cyclic distance!
   int victim = -1;
   float best_sc = std::numeric_limits<float>::max();
   uint64_t best_tick = std::numeric_limits<uint64_t>::max();
   for (int i = pool_begin; i < pool_end; ++i) {
     const auto& sl = slots_[i];
     if (sl.state == SlotState::Landed && sl.pin_count == 0 && layer_ok(sl.expert_id)) {
-      float sc = sl.use_count * cyc_mult(sl.expert_id, 0.14f);
+      float shield = 1.0f;
+      if (is_manifest_protected_locked(sl.expert_id)) shield = 4.0f;
+      else if (is_session_protected_locked(sl))       shield = 2.5f;
+      float sc = sl.use_count * shield * cyc_mult(sl.expert_id, 0.14f);
       if (sc < best_sc || (sc == best_sc && sl.lru_tick < best_tick)) {
         victim = i;
         best_sc = sc;
@@ -848,6 +858,7 @@ void ExpertCache::replay_warm_pass(const int32_t* pass_eids, const int32_t* pass
       sl.lru_tick = ++lru_clock_;
       sl.hit_count++;
       if (cur_prompt_id_ > 0) sl.last_prompt_id = cur_prompt_id_;
+      if (cur_session_id_ != 0u) { sl.last_session_id = cur_session_id_; sl.domain_id = cur_domain_id_; }
       if (sl.hit_count >= 2) sl.promoted = true;
       sl.demoted = false;
       sl.use_count += decay_scale_;
@@ -1025,6 +1036,7 @@ void ExpertCache::request_layer_into(
       sl.pin_count++;
       sl.lru_tick = ++lru_clock_;
       if (cur_prompt_id_ > 0) sl.last_prompt_id = cur_prompt_id_;
+      if (cur_session_id_ != 0u) { sl.last_session_id = cur_session_id_; sl.domain_id = cur_domain_id_; }
       // Wave 18D: Weight real t==0 hits 3x higher than draft-only t>=1 hits (no demoted thrash!)
       sl.use_count += (is_draft_only ? 0.35f : 1.0f) * decay_scale_;
       sl.hit_count++;
@@ -1076,6 +1088,7 @@ void ExpertCache::request_layer_into(
       sl.pin_count = 1;
       sl.lru_tick = ++lru_clock_;
       if (cur_prompt_id_ > 0) sl.last_prompt_id = cur_prompt_id_;
+      if (cur_session_id_ != 0u) { sl.last_session_id = cur_session_id_; sl.domain_id = cur_domain_id_; }
       sl.use_count = is_prefill ? (0.1f * decay_scale_)
                                 : (ghost_hit ? (1.40f * decay_scale_) : ((is_draft_only ? 0.35f : 1.0f) * decay_scale_));
       sl.hit_count = is_prefill ? 0 : (ghost_hit ? 2 : 1);
@@ -1338,6 +1351,61 @@ int ExpertCache::prefetch_yoco_tail_batch(int& cursor_idx, int max_experts, int 
     int eid = l * Config::N_ROUTED_EXPERTS + e;
     if (has_expert_on_disk(eid) && !is_cached_or_loading(eid)) {
       cands.push_back(eid);
+    }
+  }
+  if (cands.empty()) return 0;
+  sort_by_disk_offset(cands);
+  prefetch_background(cands, free_reserve);
+  return static_cast<int>(cands.size());
+}
+
+void ExpertCache::set_active_session(uint32_t session_id, uint8_t domain_id) {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (session_id != 0u && session_id != cur_session_id_) {
+    if (cur_session_id_ != 0u) {
+      if (recent_session_ids_[0] != cur_session_id_) {
+        recent_session_ids_[1] = recent_session_ids_[0];
+        recent_session_ids_[0] = cur_session_id_;
+      }
+    }
+    cur_session_id_ = session_id;
+  }
+  cur_domain_id_ = domain_id;
+}
+
+void ExpertCache::set_active_manifest(const uint16_t experts[Config::NUM_LAYERS][128],
+                                      const uint16_t count[Config::NUM_LAYERS]) {
+  std::lock_guard<std::mutex> lk(mu_);
+  active_manifest_mask_.fill(0ULL);
+  if (!experts || !count) return;
+  for (int l = 0; l < Config::NUM_LAYERS; ++l) {
+    int n = std::min<int>(128, static_cast<int>(count[l]));
+    for (int k = 0; k < n; ++k) {
+      uint16_t le = experts[l][k];
+      if (le >= Config::N_ROUTED_EXPERTS) continue;
+      int gid = l * Config::N_ROUTED_EXPERTS + static_cast<int>(le);
+      active_manifest_mask_[static_cast<size_t>(gid >> 6)] |= (1ULL << (gid & 63));
+    }
+  }
+}
+
+int ExpertCache::prewarm_manifest_bg(const uint16_t experts[Config::NUM_LAYERS][128],
+                                     const uint16_t count[Config::NUM_LAYERS],
+                                     int max_experts, int free_reserve) {
+  if (!experts || !count || max_experts <= 0) return 0;
+  set_active_manifest(experts, count);
+  std::vector<int> cands;
+  cands.reserve(static_cast<size_t>(max_experts));
+  // Rank-major scan across all 40 layers (rank 0 = hottest expert in each layer first!)
+  for (int rk = 0; rk < 128 && static_cast<int>(cands.size()) < max_experts; ++rk) {
+    for (int l = 0; l < Config::NUM_LAYERS && static_cast<int>(cands.size()) < max_experts; ++l) {
+      if (rk >= static_cast<int>(count[l])) continue;
+      uint16_t le = experts[l][rk];
+      if (le >= Config::N_ROUTED_EXPERTS) continue;
+      int gid = l * Config::N_ROUTED_EXPERTS + static_cast<int>(le);
+      if (has_expert_on_disk(gid) && !is_cached_or_loading(gid)) {
+        cands.push_back(gid);
+      }
     }
   }
   if (cands.empty()) return 0;
@@ -2037,6 +2105,7 @@ bool ExpertCache::promote_from_prefill_ring(int cur_layer, int expert_id, int ri
       rsl.use_count = eff_u * decay_scale_;
       rsl.hit_count = 2;
       if (cur_prompt_id_ > 0) rsl.last_prompt_id = cur_prompt_id_;
+      if (cur_session_id_ != 0u) { rsl.last_session_id = cur_session_id_; rsl.domain_id = cur_domain_id_; }
       rsl.promoted = true;
       rsl.demoted = false;
       rsl.job.reset();

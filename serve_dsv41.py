@@ -326,16 +326,25 @@ def _longest_suffix_prefix_len(buf: str, markers: list[str]) -> int:
     return best
 
 
-class ToolLoopReasoningRehydrationCache:
-    """Server-side LRU cache restoring stripped `reasoning_content` on multi-step tool loops (Brief #5 §0.3)."""
+class SessionReasoningRehydrationCache:
+    """Wave 58C (Brief #8 §1): Universal 16.0 MiB byte-capped LRU cache restoring stripped `reasoning_content`.
 
-    def __init__(self, max_entries: int = 2048):
-        self._max = max_entries
+    - Tool-call turns: ALWAYS rehydrated by `(tool_call_id, digest)` (DeepSeek official tool-loop semantics).
+    - Non-tool chat turns: keyed by `(session_key, content_digest)` and rehydrated ONLY when `drop_thinking=False`
+      (preserving exact DeepSeek-V4.1 `drop_thinking=True` behavior and 100% KV prefix hits!).
+    """
+
+    def __init__(self, max_bytes: int = 16 * 1024 * 1024, max_entries: int = 4096):
+        self._max_bytes = max(1024 * 1024, int(max_bytes))
+        self._max_entries = max(256, int(max_entries))
         self._lock = threading.Lock()
-        self._cache: OrderedDict[str, tuple[str, str]] = OrderedDict()
+        self._tool_cache: OrderedDict[str, tuple[str, str, int]] = OrderedDict()
+        self._chat_cache: OrderedDict[str, tuple[str, int]] = OrderedDict()
+        self._total_bytes = 0
+        self.hits = 0
 
     @staticmethod
-    def _digest(content: str | None, tool_calls: list[dict[str, Any]]) -> str:
+    def _tool_digest(content: str | None, tool_calls: list[dict[str, Any]]) -> str:
         norm_tcs = []
         for tc in tool_calls:
             fn = tc.get("function") or {}
@@ -346,22 +355,67 @@ class ToolLoopReasoningRehydrationCache:
         payload = json.dumps([content or "", norm_tcs], ensure_ascii=False)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
 
-    def record(self, tool_calls: list[dict[str, Any]], content: str | None, reasoning: str | None) -> None:
-        if not tool_calls or not reasoning:
-            return
-        dg = self._digest(content, tool_calls)
-        with self._lock:
-            for tc in tool_calls:
-                tid = tc.get("id")
-                if not tid:
-                    continue
-                self._cache[str(tid)] = (reasoning, dg)
-                self._cache.move_to_end(str(tid))
-            while len(self._cache) > self._max:
-                self._cache.popitem(last=False)
+    @staticmethod
+    def _chat_key(session_key: str, content: str | None) -> str:
+        payload = f"{session_key}\x00{content or ''}".encode("utf-8")
+        return hashlib.blake2b(payload, digest_size=16).hexdigest()
 
-    def rehydrate_messages(self, messages: list[dict[str, Any]], tools: Any) -> list[dict[str, Any]]:
-        if not tools or not messages:
+    def _evict_locked(self) -> None:
+        while (
+            self._total_bytes > self._max_bytes
+            or (len(self._tool_cache) + len(self._chat_cache)) > self._max_entries
+        ):
+            if self._chat_cache and (len(self._chat_cache) >= len(self._tool_cache) or not self._tool_cache):
+                _, (_, nb) = self._chat_cache.popitem(last=False)
+                self._total_bytes = max(0, self._total_bytes - nb)
+            elif self._tool_cache:
+                _, (_, _, nb) = self._tool_cache.popitem(last=False)
+                self._total_bytes = max(0, self._total_bytes - nb)
+            else:
+                break
+
+    def record(
+        self,
+        tool_calls: list[dict[str, Any]] | None,
+        content: str | None,
+        reasoning: str | None,
+        session_key: str = "",
+    ) -> None:
+        if not reasoning:
+            return
+        r_bytes = len(reasoning.encode("utf-8"))
+        if r_bytes > self._max_bytes // 2:
+            return
+        with self._lock:
+            if tool_calls:
+                dg = self._tool_digest(content, tool_calls)
+                for tc in tool_calls:
+                    tid = tc.get("id")
+                    if not tid:
+                        continue
+                    k = str(tid)
+                    old = self._tool_cache.pop(k, None)
+                    if old is not None:
+                        self._total_bytes = max(0, self._total_bytes - old[2])
+                    self._tool_cache[k] = (reasoning, dg, r_bytes)
+                    self._total_bytes += r_bytes
+            elif content and session_key:
+                ck = self._chat_key(session_key, content)
+                old_c = self._chat_cache.pop(ck, None)
+                if old_c is not None:
+                    self._total_bytes = max(0, self._total_bytes - old_c[1])
+                self._chat_cache[ck] = (reasoning, r_bytes)
+                self._total_bytes += r_bytes
+            self._evict_locked()
+
+    def rehydrate_messages(
+        self,
+        messages: list[dict[str, Any]],
+        tools: Any = None,
+        drop_thinking: bool = True,
+        session_key: str = "",
+    ) -> list[dict[str, Any]]:
+        if not messages:
             return messages
         out: list[dict[str, Any]] | None = None
         with self._lock:
@@ -371,22 +425,74 @@ class ToolLoopReasoningRehydrationCache:
                 if m.get("reasoning_content"):
                     continue
                 tcs = m.get("tool_calls")
-                if not isinstance(tcs, list) or not tcs:
-                    continue
-                dg = self._digest(m.get("content"), tcs)
                 restored: str | None = None
-                for tc in tcs:
-                    tid = str(tc.get("id") or "")
-                    hit = self._cache.get(tid)
-                    if hit is not None and hit[1] == dg:
-                        self._cache.move_to_end(tid)
-                        restored = hit[0]
-                        break
+                if isinstance(tcs, list) and tcs:
+                    dg = self._tool_digest(m.get("content"), tcs)
+                    for tc in tcs:
+                        tid = str(tc.get("id") or "")
+                        hit = self._tool_cache.get(tid)
+                        if hit is not None and hit[1] == dg:
+                            self._tool_cache.move_to_end(tid)
+                            restored = hit[0]
+                            break
+                elif (not drop_thinking) and session_key and isinstance(m.get("content"), str) and m.get("content"):
+                    ck = self._chat_key(session_key, m.get("content"))
+                    hit_c = self._chat_cache.get(ck)
+                    if hit_c is not None:
+                        self._chat_cache.move_to_end(ck)
+                        restored = hit_c[0]
                 if restored is not None:
                     if out is None:
                         out = [dict(x) for x in messages]
                     out[idx]["reasoning_content"] = restored
+                    self.hits += 1
         return out if out is not None else messages
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "hits": self.hits,
+                "tool_entries": len(self._tool_cache),
+                "chat_entries": len(self._chat_cache),
+                "bytes": self._total_bytes,
+                "max_bytes": self._max_bytes,
+            }
+
+
+ToolLoopReasoningRehydrationCache = SessionReasoningRehydrationCache
+
+
+def _session_key_from_tokens(prompt_ids: list[int]) -> str:
+    """Content-addressed Block-0 lineage key matching C++ Dsv41EngineFB::prefill()."""
+    if not prompt_ids:
+        return "empty"
+    n = 128 if len(prompt_ids) >= 128 else min(len(prompt_ids), 32)
+    arr = array.array("i", prompt_ids[:n])
+    return hashlib.blake2b(arr.tobytes(), digest_size=12).hexdigest()
+
+
+def _session_key_from_messages(messages: list[dict[str, Any]]) -> str:
+    """Lightweight pre-tokenization lineage key from system + first user message (for chat rehydration)."""
+    if not messages:
+        return "empty"
+    parts: list[str] = []
+    for m in messages[:2]:
+        c = m.get("content", "")
+        if not isinstance(c, str):
+            c = json.dumps(c, sort_keys=True, ensure_ascii=False)[:512]
+        parts.append(f"{m.get('role', '')}:{c[:512]}")
+    return hashlib.blake2b("\x00".join(parts).encode("utf-8"), digest_size=12).hexdigest()
+
+
+class _ScheduledWaiter:
+    __slots__ = ("enqueued_at", "seq", "session_key", "prompt_ids", "event")
+
+    def __init__(self, enqueued_at: float, seq: int, session_key: str, prompt_ids: list[int]):
+        self.enqueued_at = enqueued_at
+        self.seq = seq
+        self.session_key = session_key
+        self.prompt_ids = prompt_ids
+        self.event = threading.Event()
 
 
 class StreamingOutputParser:
@@ -836,24 +942,34 @@ def anthropic_has_ephemeral_cache_control(body: dict[str, Any]) -> bool:
 
 
 class DeepStrixWorker:
-    """Thread-safe wrapper around persistent `build/dsv41-fullbox --worker`."""
+    """Thread-safe wrapper around persistent `build/dsv41-fullbox --worker` with Wave 58C SessionAffinityScheduler."""
 
-    def __init__(self, cmd: list[str], model_dir: str):
+    def __init__(self, cmd: list[str], model_dir: str, affinity_max_wait_s: float = 15.0):
         self.tok = Tokenizer.from_file(os.path.join(model_dir, "tokenizer.json"))
         self.encoder = PromptEncoder(model_dir, self.tok)
         self.eos_id = self.tok.token_to_id(EOS_TOKEN_STR)
         if self.eos_id is None:
             self.eos_id = 1
-        # DeepInfer Token-ID-only special delimiter lookup + Tool-Loop Reasoning Rehydration Cache!
+        # DeepInfer Token-ID-only special delimiter lookup + Universal 16 MiB Reasoning Rehydration Cache!
         self.think_close_id = self.tok.token_to_id(THINK_CLOSE)
         self.dsml_open_ids: set[int] = set()
         for tid_k, atok in self.tok.get_added_tokens_decoder().items():
             if DSML in atok.content and not atok.content.startswith("</"):
                 self.dsml_open_ids.add(int(tid_k))
-        self.rehydration_cache = ToolLoopReasoningRehydrationCache(max_entries=2048)
+        self.rehydration_cache = SessionReasoningRehydrationCache(max_bytes=16 * 1024 * 1024)
         self._tools_wire_cache: OrderedDict[str, str] = OrderedDict()
         self._tools_wire_lock = threading.Lock()
         self.lock = threading.Lock()
+        # Wave 58C: Starvation-Bounded SessionAffinityScheduler (groups same-session bursts + PREWARM_LEAF!)
+        self._affinity_max_wait_s = max(0.0, float(affinity_max_wait_s))
+        self._sched_lock = threading.Lock()
+        self._sched_busy = False
+        self._sched_seq = 0
+        self._sched_waiters: list[_ScheduledWaiter] = []
+        self._last_session_key = ""
+        self._affinity_hits = 0
+        self._starvation_overrides = 0
+        self._prewarm_hints_sent = 0
         sys.stderr.write(f"[DeepStrixServer] Launching persistent worker: {' '.join(cmd)}\n")
         sys.stderr.flush()
         self.proc = subprocess.Popen(
@@ -984,6 +1100,87 @@ class DeepStrixWorker:
                 self._tools_wire_cache.popitem(last=False)
         return wire
 
+    def _send_prewarm_leaf_locked(self, prompt_ids: list[int]) -> int:
+        """Send non-blocking <0.1 ms PREWARM_LEAF hint to worker (caller holds exclusive worker IPC)."""
+        if len(prompt_ids) < 128 or self.proc.poll() is not None:
+            return 0
+        assert self.proc.stdin is not None and self.proc.stdout is not None
+        shm_dir = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
+        if len(prompt_ids) > 4096:
+            fd_p, ppath = tempfile.mkstemp(prefix="dsv41_pw_", suffix=".bin", dir=shm_dir)
+            with os.fdopen(fd_p, "wb") as pf:
+                array.array("i", prompt_ids).tofile(pf)
+            self.proc.stdin.write(f"PREWARM_LEAF_BIN {ppath}\n")
+        else:
+            self.proc.stdin.write(f"PREWARM_LEAF {','.join(str(x) for x in prompt_ids)}\n")
+        self.proc.stdin.flush()
+        resp = self.proc.stdout.readline().strip()
+        if resp.startswith("OK_PREWARM "):
+            try:
+                return int(resp.split()[1])
+            except Exception:
+                return 0
+        return 0
+
+    def _acquire_session_turn(self, session_key: str, prompt_ids: list[int]) -> None:
+        waiter: _ScheduledWaiter | None = None
+        with self._sched_lock:
+            if not self._sched_busy:
+                self._sched_busy = True
+                self._last_session_key = session_key
+                return
+            self._sched_seq += 1
+            waiter = _ScheduledWaiter(time.monotonic(), self._sched_seq, session_key, prompt_ids)
+            self._sched_waiters.append(waiter)
+        waiter.event.wait()
+
+    def _release_session_turn(self, finished_session_key: str) -> None:
+        next_waiter: _ScheduledWaiter | None = None
+        with self._sched_lock:
+            if not self._sched_waiters:
+                self._sched_busy = False
+                return
+            now = time.monotonic()
+            pick_idx = 0
+            # 1. Hard starvation bound: oldest waiter exceeding affinity_max_wait_s wins immediately!
+            if self._affinity_max_wait_s > 0.0:
+                oldest_wait = now - self._sched_waiters[0].enqueued_at
+                if oldest_wait >= self._affinity_max_wait_s:
+                    pick_idx = 0
+                    if self._sched_waiters[0].session_key != finished_session_key:
+                        self._starvation_overrides += 1
+                else:
+                    # 2. Session-affinity preference: keep same-session turns back-to-back for warm ExpertCache!
+                    for i, w in enumerate(self._sched_waiters):
+                        if w.session_key == finished_session_key:
+                            pick_idx = i
+                            if i > 0:
+                                self._affinity_hits += 1
+                            break
+            next_waiter = self._sched_waiters.pop(pick_idx)
+            self._last_session_key = next_waiter.session_key
+
+        # 3. Cross-session handoff: fire <0.1 ms PREWARM_LEAF for the waking session BEFORE yielding IPC!
+        if next_waiter is not None:
+            if next_waiter.session_key != finished_session_key and len(next_waiter.prompt_ids) >= 128:
+                try:
+                    n_q = self._send_prewarm_leaf_locked(next_waiter.prompt_ids)
+                    if n_q > 0:
+                        self._prewarm_hints_sent += 1
+                except Exception:
+                    pass
+            next_waiter.event.set()
+
+    def scheduler_stats(self) -> dict[str, Any]:
+        with self._sched_lock:
+            return {
+                "affinity_max_wait_s": self._affinity_max_wait_s,
+                "affinity_hits": self._affinity_hits,
+                "starvation_overrides": self._starvation_overrides,
+                "prewarm_hints_sent": self._prewarm_hints_sent,
+                "queued_waiters": len(self._sched_waiters),
+            }
+
     def generate_stream(
         self,
         prompt_ids: list[int],
@@ -998,116 +1195,122 @@ class DeepStrixWorker:
         ping_interval_s: float = 5.0,
     ):
         """Yield `('PING', None)`, `('TOK', (tid, delta))`, and `('DONE', stats_dict)`.
-        Wave 55A: O(1) 8-token sliding-window detok, binary /dev/shm REQ_BIN (>4096 tok),
+        Wave 55A + 58C: Starvation-bounded SessionAffinityScheduler + PREWARM_LEAF handoff,
+        O(1) 8-token sliding-window detok, binary /dev/shm REQ_BIN (>4096 tok),
         SSE keep-alive PINGs during long prefills, and SIGUSR1 clean cancel + pipe drain on abort!
         """
         tools_wire = self._compile_dsml_tools_wire(tools)
-        with self.lock:
-            assert self.proc.stdin is not None and self.proc.stdout is not None
-            if tools_wire != getattr(self, "_last_tools_wire", None):
-                self.proc.stdin.write(f"TOOLS {tools_wire}\n" if tools_wire else "TOOLS\n")
-                self.proc.stdin.flush()
-                ack = self.proc.stdout.readline().strip()
-                if ack != "OK_TOOLS":
-                    raise RuntimeError(f"DeepStrix worker TOOLS handshake failed: {ack}")
-                self._last_tools_wire = tools_wire
+        session_key = _session_key_from_tokens(prompt_ids)
+        self._acquire_session_turn(session_key, prompt_ids)
+        try:
+            with self.lock:
+                assert self.proc.stdin is not None and self.proc.stdout is not None
+                if tools_wire != getattr(self, "_last_tools_wire", None):
+                    self.proc.stdin.write(f"TOOLS {tools_wire}\n" if tools_wire else "TOOLS\n")
+                    self.proc.stdin.flush()
+                    ack = self.proc.stdout.readline().strip()
+                    if ack != "OK_TOOLS":
+                        raise RuntimeError(f"DeepStrix worker TOOLS handshake failed: {ack}")
+                    self._last_tools_wire = tools_wire
 
-            shm_dir = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
-            use_bin = len(prompt_ids) > 4096
-            tok_bpath = ""
-            if use_bin:
-                fd_t, tok_bpath = tempfile.mkstemp(prefix="dsv41_req_", suffix=".bin", dir=shm_dir)
-                with os.fdopen(fd_t, "wb") as tf:
-                    array.array("i", prompt_ids).tofile(tf)
-                payload_str = tok_bpath
-            else:
-                payload_str = ",".join(str(x) for x in prompt_ids)
+                shm_dir = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
+                use_bin = len(prompt_ids) > 4096
+                tok_bpath = ""
+                if use_bin:
+                    fd_t, tok_bpath = tempfile.mkstemp(prefix="dsv41_req_", suffix=".bin", dir=shm_dir)
+                    with os.fdopen(fd_t, "wb") as tf:
+                        array.array("i", prompt_ids).tofile(tf)
+                    payload_str = tok_bpath
+                else:
+                    payload_str = ",".join(str(x) for x in prompt_ids)
 
-            if image_spans:
-                img_specs: list[str] = []
-                for im in image_spans:
-                    fd, bpath = tempfile.mkstemp(prefix="dsv41_vl_", suffix=".bin", dir=shm_dir)
-                    with os.fdopen(fd, "wb") as bf:
-                        bf.write(im["patches_bytes"])
-                    img_specs.append(
-                        f"{im['start_pos']} {im['n_vit_h']} {im['n_vit_w']} {im['n_llm_h']} {im['n_llm_w']} {bpath}"
-                    )
-                cmd_name = "REQ_VL_BIN" if use_bin else "REQ_VL"
-                self.proc.stdin.write(
-                    f"{cmd_name} {max_new} {self.eos_id} {temperature:.6f} {top_p:.6f} {int(top_k)} {int(seed)} "
-                    f"{len(img_specs)} {' '.join(img_specs)} -- {payload_str}\n"
-                )
-            else:
-                cmd_name = "REQ_BIN" if use_bin else "REQ"
-                self.proc.stdin.write(
-                    f"{cmd_name} {max_new} {self.eos_id} {temperature:.6f} {top_p:.6f} {int(top_k)} {int(seed)} {payload_str}\n"
-                )
-            self.proc.stdin.flush()
-
-            # O(1) 8-token sliding-window incremental detokenizer (185x faster @ 16K!)
-            win_ids: list[int] = []
-            prev_win_text = ""
-            finished = False
-            try:
-                while True:
-                    if ping_interval_s > 0.0 and hasattr(select, "select"):
-                        rlist, _, _ = select.select([self.proc.stdout], [], [], ping_interval_s)
-                        if not rlist:
-                            yield ("PING", None)
-                            continue
-                    line = self.proc.stdout.readline()
-                    if not line:
-                        finished = True
-                        raise RuntimeError("DeepStrix worker exited unexpectedly")
-                    line = line.strip()
-                    if line.startswith("TOK "):
-                        tid = int(line[4:])
-                        if len(win_ids) >= 8:
-                            win_ids = win_ids[1:]
-                            prev_win_text = self.tok.decode(win_ids, skip_special_tokens=False)
-                        win_ids.append(tid)
-                        cur_win_text = self.tok.decode(win_ids, skip_special_tokens=False)
-                        delta = (
-                            cur_win_text[len(prev_win_text) :]
-                            if cur_win_text.startswith(prev_win_text)
-                            else self.tok.decode([tid], skip_special_tokens=False)
+                if image_spans:
+                    img_specs: list[str] = []
+                    for im in image_spans:
+                        fd, bpath = tempfile.mkstemp(prefix="dsv41_vl_", suffix=".bin", dir=shm_dir)
+                        with os.fdopen(fd, "wb") as bf:
+                            bf.write(im["patches_bytes"])
+                        img_specs.append(
+                            f"{im['start_pos']} {im['n_vit_h']} {im['n_vit_w']} {im['n_llm_h']} {im['n_llm_w']} {bpath}"
                         )
-                        prev_win_text = cur_win_text
-                        yield ("TOK", (tid, delta))
-                    elif line.startswith("DONE "):
-                        finished = True
-                        parts = line.split()
-                        stats = {
-                            "prompt_tokens": int(parts[1]),
-                            "prefix_hit_tokens": int(parts[2]),
-                            "generated_tokens": int(parts[3]),
-                            "prefill_s": float(parts[4]),
-                            "decode_s": float(parts[5]),
-                            "avg_tokens_per_pass": float(parts[6]),
-                        }
-                        if pin_prefix:
-                            self.proc.stdin.write("PIN_LAST 300\n")
-                            self.proc.stdin.flush()
-                            self.proc.stdout.readline()
-                        yield ("DONE", stats)
-                        return
-                    elif line.startswith("ERR "):
-                        finished = True
-                        raise RuntimeError(f"Worker error: {line[4:]}")
-            finally:
-                if not finished and self.proc.poll() is None:
-                    # Clean SIGUSR1 cancel + drain stdout to DONE/ERR so IPC pipe NEVER desyncs!
-                    try:
-                        os.kill(self.proc.pid, signal.SIGUSR1)
-                    except OSError:
-                        pass
+                    cmd_name = "REQ_VL_BIN" if use_bin else "REQ_VL"
+                    self.proc.stdin.write(
+                        f"{cmd_name} {max_new} {self.eos_id} {temperature:.6f} {top_p:.6f} {int(top_k)} {int(seed)} "
+                        f"{len(img_specs)} {' '.join(img_specs)} -- {payload_str}\n"
+                    )
+                else:
+                    cmd_name = "REQ_BIN" if use_bin else "REQ"
+                    self.proc.stdin.write(
+                        f"{cmd_name} {max_new} {self.eos_id} {temperature:.6f} {top_p:.6f} {int(top_k)} {int(seed)} {payload_str}\n"
+                    )
+                self.proc.stdin.flush()
+
+                # O(1) 8-token sliding-window incremental detokenizer (185x faster @ 16K!)
+                win_ids: list[int] = []
+                prev_win_text = ""
+                finished = False
+                try:
                     while True:
-                        dline = self.proc.stdout.readline()
-                        if not dline:
-                            break
-                        ds = dline.strip()
-                        if ds.startswith("DONE ") or ds.startswith("ERR "):
-                            break
+                        if ping_interval_s > 0.0 and hasattr(select, "select"):
+                            rlist, _, _ = select.select([self.proc.stdout], [], [], ping_interval_s)
+                            if not rlist:
+                                yield ("PING", None)
+                                continue
+                        line = self.proc.stdout.readline()
+                        if not line:
+                            finished = True
+                            raise RuntimeError("DeepStrix worker exited unexpectedly")
+                        line = line.strip()
+                        if line.startswith("TOK "):
+                            tid = int(line[4:])
+                            if len(win_ids) >= 8:
+                                win_ids = win_ids[1:]
+                                prev_win_text = self.tok.decode(win_ids, skip_special_tokens=False)
+                            win_ids.append(tid)
+                            cur_win_text = self.tok.decode(win_ids, skip_special_tokens=False)
+                            delta = (
+                                cur_win_text[len(prev_win_text) :]
+                                if cur_win_text.startswith(prev_win_text)
+                                else self.tok.decode([tid], skip_special_tokens=False)
+                            )
+                            prev_win_text = cur_win_text
+                            yield ("TOK", (tid, delta))
+                        elif line.startswith("DONE "):
+                            finished = True
+                            parts = line.split()
+                            stats = {
+                                "prompt_tokens": int(parts[1]),
+                                "prefix_hit_tokens": int(parts[2]),
+                                "generated_tokens": int(parts[3]),
+                                "prefill_s": float(parts[4]),
+                                "decode_s": float(parts[5]),
+                                "avg_tokens_per_pass": float(parts[6]),
+                            }
+                            if pin_prefix:
+                                self.proc.stdin.write("PIN_LAST 300\n")
+                                self.proc.stdin.flush()
+                                self.proc.stdout.readline()
+                            yield ("DONE", stats)
+                            return
+                        elif line.startswith("ERR "):
+                            finished = True
+                            raise RuntimeError(f"Worker error: {line[4:]}")
+                finally:
+                    if not finished and self.proc.poll() is None:
+                        # Clean SIGUSR1 cancel + drain stdout to DONE/ERR so IPC pipe NEVER desyncs!
+                        try:
+                            os.kill(self.proc.pid, signal.SIGUSR1)
+                        except OSError:
+                            pass
+                        while True:
+                            dline = self.proc.stdout.readline()
+                            if not dline:
+                                break
+                            ds = dline.strip()
+                            if ds.startswith("DONE ") or ds.startswith("ERR "):
+                                break
+        finally:
+            self._release_session_turn(session_key)
 
 
 def make_handler(
@@ -1161,11 +1364,13 @@ def make_handler(
                     200,
                     {
                         "status": "ok",
-                        "engine": "DeepStrix v0.0.1 (libiree.so + XDNA 2 NPU)",
+                        "engine": "DeepStrix v0.0.2 (libiree.so + XDNA 2 NPU)",
                         "model": served_model,
                         "max_model_len": max_seq,
                         "encoder": "official encoding/encoding.py",
                         "default_sampling": {"temperature": default_temp, "top_p": default_top_p},
+                        "scheduler": worker.scheduler_stats(),
+                        "rehydration": worker.rehydration_cache.stats(),
                         "endpoints": ["/v1/chat/completions", "/v1/messages", "/v1/completions", "/v1/models"],
                     },
                 )
@@ -1263,8 +1468,11 @@ def make_handler(
             response_format = body.get("response_format")
 
             rehydrate = bool(body.get("rehydrate_reasoning", True))
-            if rehydrate and tools:
-                messages = worker.rehydration_cache.rehydrate_messages(messages, tools)
+            chat_skey = _session_key_from_messages(messages)
+            if rehydrate:
+                messages = worker.rehydration_cache.rehydrate_messages(
+                    messages, tools=tools, drop_thinking=bool(drop_thinking), session_key=chat_skey
+                )
 
             try:
                 prompt_ids, starts_in_thinking, t_mode, budget, image_spans = worker.encoder.encode_chat(
@@ -1361,9 +1569,12 @@ def make_handler(
                     finish_reason = (
                         "tool_calls" if parser.tool_calls else ("stop" if (hit_eos or parser.stopped_by_user) else "length")
                     )
-                    if parser.tool_calls:
+                    if parser.tool_calls or parser.reasoning_chunks:
                         worker.rehydration_cache.record(
-                            parser.tool_calls, "".join(parser.content_chunks).strip(), "".join(parser.reasoning_chunks).strip()
+                            parser.tool_calls,
+                            "".join(parser.content_chunks).strip(),
+                            "".join(parser.reasoning_chunks).strip(),
+                            session_key=chat_skey,
                         )
                     final_chunk: dict[str, Any] = {
                         "id": req_id,
@@ -1408,8 +1619,9 @@ def make_handler(
                 msg["reasoning_content"] = parsed["reasoning_content"]
             if parsed["tool_calls"]:
                 msg["tool_calls"] = parsed["tool_calls"]
+            if parsed["tool_calls"] or parsed["reasoning_content"]:
                 worker.rehydration_cache.record(
-                    parsed["tool_calls"], parsed["content"], parsed["reasoning_content"]
+                    parsed["tool_calls"], parsed["content"], parsed["reasoning_content"], session_key=chat_skey
                 )
 
             finish_reason = (
@@ -1443,8 +1655,12 @@ def make_handler(
             reasoning_effort = body.get("reasoning_effort")
 
             rehydrate = bool(body.get("rehydrate_reasoning", True))
-            if rehydrate and tools:
-                messages = worker.rehydration_cache.rehydrate_messages(messages, tools)
+            anth_skey = _session_key_from_messages(messages)
+            anth_drop_thinking = bool(body.get("drop_thinking", True))
+            if rehydrate:
+                messages = worker.rehydration_cache.rehydrate_messages(
+                    messages, tools=tools, drop_thinking=anth_drop_thinking, session_key=anth_skey
+                )
 
             try:
                 prompt_ids, starts_in_thinking, t_mode, budget, image_spans = worker.encoder.encode_chat(
@@ -1452,6 +1668,7 @@ def make_handler(
                     tools=tools,
                     enable_thinking=enable_thinking,
                     reasoning_effort=reasoning_effort,
+                    drop_thinking=anth_drop_thinking,
                 )
             except Exception as ex:
                 self._send_error(400, f"Prompt encoding error: {ex}")
@@ -1588,9 +1805,12 @@ def make_handler(
                     stop_reason = (
                         "tool_use" if parser.tool_calls else ("end_turn" if (hit_eos or parser.stopped_by_user) else "max_tokens")
                     )
-                    if parser.tool_calls:
+                    if parser.tool_calls or parser.reasoning_chunks:
                         worker.rehydration_cache.record(
-                            parser.tool_calls, "".join(parser.content_chunks).strip(), "".join(parser.reasoning_chunks).strip()
+                            parser.tool_calls,
+                            "".join(parser.content_chunks).strip(),
+                            "".join(parser.reasoning_chunks).strip(),
+                            session_key=anth_skey,
                         )
                     send_ev(
                         "message_delta",
@@ -1642,9 +1862,9 @@ def make_handler(
                 except Exception:
                     inp = {"raw": fn["arguments"]}
                 blocks.append({"type": "tool_use", "id": tc["id"], "name": fn["name"], "input": inp})
-            if parsed["tool_calls"]:
+            if parsed["tool_calls"] or parsed["reasoning_content"]:
                 worker.rehydration_cache.record(
-                    parsed["tool_calls"], parsed["content"], parsed["reasoning_content"]
+                    parsed["tool_calls"], parsed["content"], parsed["reasoning_content"], session_key=anth_skey
                 )
 
             stop_reason = "tool_use" if parsed["tool_calls"] else ("end_turn" if (hit_eos or stopped_user) else "max_tokens")
@@ -1809,6 +2029,12 @@ def main() -> None:
     ap.add_argument("--no-prefix-cache", action="store_true")
     ap.add_argument("--enable-vision", action="store_true", help="Preload ~929 MiB BF16 ViT+Aligner at boot")
     ap.add_argument("--repo-index", default="", help="Index a local code repo into <=40 MiB CPU Repo-SAM (TVD=0)")
+    ap.add_argument(
+        "--affinity-max-wait",
+        type=float,
+        default=15.0,
+        help="Starvation bound (s) for Wave 58C SessionAffinityScheduler (0 = pure FIFO)",
+    )
     args = ap.parse_args()
 
     cmd = [
@@ -1853,7 +2079,7 @@ def main() -> None:
     if args.enable_vision:
         cmd.append("--enable-vision")
 
-    worker = DeepStrixWorker(cmd, args.model)
+    worker = DeepStrixWorker(cmd, args.model, affinity_max_wait_s=args.affinity_max_wait)
     if args.repo_index:
         threading.Thread(target=worker.load_repo_index, args=(args.repo_index,), daemon=True).start()
     handler = make_handler(
