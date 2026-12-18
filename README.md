@@ -2,11 +2,30 @@
 
 Run the official **DeepSeek-V4.1-Flash-1214 (763B)** checkpoint on AMD Strix Halo without re-quantizing its weights. DeepStrix streams experts from NVMe and uses `libiree.so` to drive the RDNA 3.5 GPU and XDNA 2 NPU. The native runtime does not link HIP, HSA or XRT.
 
-**New in this experimental release:** image prompts, up to 16 parallel text branches, disk-backed session reuse and shared-expert prefill across the GPU, NPU and Zen 5 CPU. [Release notes and test conditions](RELEASE_NOTES_v0.0.2.md) · [Quick start](#quick-start) · [Previous release](RELEASE_NOTES_v0.0.1.md)
+**New in this experimental release:** [agent swarms and concurrent serving](#agent-swarms-and-concurrent-serving), [Best-of-N with up to 16 branches](#best-of-n-and-deepconf), image prompts, disk-backed session reuse and shared-expert prefill across the GPU, NPU and Zen 5 CPU.
+
+[Quick start](#quick-start) · [Release notes and test conditions](RELEASE_NOTES_v0.0.2.md) · [Previous release](RELEASE_NOTES_v0.0.1.md)
 
 ## Performance on Strix Halo
 
 Measured during v0.0.2 development on a GMKtec EVO-X2 (Ryzen AI Max+ 395, 128 GB LPDDR5X-8000). Prefill and generation are separate measurements.
+
+### Single-stream prefill and decode
+
+One request, one answer (`n=1`). Each pair repeats the same prompt in one process. **Cold** is the first turn after model load; **warm** is the second. Neither includes startup or HTTP queue time. Rates are in tokens per second.
+
+| Workload | Turn | Reused / input | Prefill | Prefill time | Decode | Decode time |
+|---|---|---:|---:|---:|---:|---:|
+| Code · speculative | Cold | 0 / 83 | 5.6 | 14.8659 s | **11.11** | 4.86 s |
+| Code · speculative | Warm | 0 / 83 | 23.2 | 3.5789 s | **22.59** | 2.39 s |
+| Short prompt · no drafting | Cold | 0 / 132 | 7.3 | 18.0298 s | **9.55** | 3.25 s |
+| Short prompt · no drafting | Warm | 128 / 132 | 670.8¹ | 0.1968 s | **13.69** | 2.26 s |
+
+¹ **670.8 tok/s is the effective rate including cache hits.** The engine restored 128 tokens and processed only 4 more in 0.1968 s (about 20.3 new prompt tok/s including restore). The code prompt processed all 83 tokens on both turns.
+
+Prefill produces the first output token. The decode timer covers the next 54 tokens for code and 31 for the short prompt. These are different workloads, not a controlled comparison of drafting on versus off.
+
+### Long-prompt prefill and aggregate branch throughput
 
 | Workload | Mode | Throughput | Timing |
 |---|---|---:|---:|
@@ -106,7 +125,7 @@ ANTHROPIC_BASE_URL=http://localhost:8000 \
 ANTHROPIC_AUTH_TOKEN=deepstrix \
 claude --model deepseek-ai/DeepSeek-V4.1-Flash-1214
 
-# Or query via OpenAI SDK / curl (streaming SSE + parallel DSML tool calling + reasoning_content):
+# Or send an OpenAI-compatible chat request (add "stream": true for SSE):
 curl http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
@@ -120,10 +139,30 @@ The server listens on loopback by default and does not authenticate clients. Put
 
 **Image input:** send inline base64 in an OpenAI `image_url` data URI or an Anthropic `image.source` block. `--enable-vision` preloads the encoder instead of waiting for the first image. Only set `DSV41_TRUST_IMAGE_LOCATIONS=1` for trusted callers: it permits reading local paths and making HTTP(S) requests from the server.
 
-**Parallel text:** use `n` from 1 to 16 on non-streaming, text-only `/v1/chat/completions`. For example, add these fields to a chat request to prune weak branches and return one confidence-weighted result:
+#### Agent swarms and concurrent serving
+
+For a **swarm** with a planner, coder and reviewer, point all three clients at the same server. Send each agent’s history in its own request to `/v1/chat/completions` or `/v1/messages`. Your application assigns roles, runs tools and passes results between agents. DeepStrix keeps one model loaded and can reuse matching prompt blocks and prefetch experts when switching sessions.
+
+**Concurrent serving** means the HTTP server accepts overlapping requests, but one native worker runs one request at a time. If a planner is running while a reviewer and a planner follow-up arrive, the follow-up can go first to reuse cached state. At each handoff, the oldest request takes priority once it has waited 15 seconds. This does not interrupt an active generation or guarantee a 15-second response. Set `--affinity-max-wait 0` for strict arrival order.
+
+The scheduler matches the first 128 prompt tokens (up to 32 for shorter prompts), not client identities. Inspect `scheduler` in `GET /health` for queue depth (`queued_waiters`), affinity hits, fairness overrides and prewarm hints.
+
+#### Best-of-N and DeepConf
+
+For **several answers to one prompt**, send one non-streaming, text-only `POST /v1/chat/completions` request. Set `n` from 1 to 16. The engine processes the prompt once, then decodes the branches together, each with its own continuation. Use a positive temperature for variety; greedy branches can repeat the same answer. Streaming and image requests use the single-answer path.
+
+- **Compare candidates yourself:** use `"n": 8` and omit `parallel_thinking`. The response contains eight `choices` without pruning.
+- **Return one answer:** add `"parallel_thinking": {"return_all_branches": false}`. The server groups identical answer text after trimming whitespace and sums the branches’ confidence weights. It returns the strongest representative of the winning group. This is a vote, not a correctness check.
+- **Stop weaker branches early:** add `"mode": "deepconf_online"` inside `parallel_thinking`. After warmup, DeepConf checks rolling confidence and can retire weaker branches. With eight branches and `keep_ratio: 0.25`, pruning alone will not reduce the batch below two. Branches can still finish normally.
+
+This example combines early stopping with a single winning answer:
 
 ```json
 {
+  "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  "messages": [{"role": "user", "content": "What is 17 * 23? Return just the integer."}],
+  "temperature": 1.0,
+  "max_tokens": 512,
   "n": 8,
   "stream": false,
   "parallel_thinking": {
@@ -133,7 +172,7 @@ The server listens on loopback by default and does not authenticate clients. Put
 }
 ```
 
-Omit `parallel_thinking` to keep all branches without pruning. The native CLI accepts `--n`, `--deepconf`, `--dc-keep`, `--dc-win` and `--dc-warmup`. The HTTP scheduler uses `--affinity-max-wait` (15 seconds by default; 0 for FIFO).
+Check `usage.parallel_thinking` for `n_branches`, `pruned_branches` and `agg_decode_tok_s`. Set `return_all_branches` to `true` to inspect individual choices, including partial answers marked `finish_reason: "deepconf_pruned"`. The CLI supports `--n`, `--deepconf`, `--dc-keep`, `--dc-win` and `--dc-warmup`.
 
 ### 5. Run Standalone CLI Benchmarks & Inference
 ```bash
