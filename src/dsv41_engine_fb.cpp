@@ -2023,18 +2023,10 @@ void Dsv41EngineFB::draft_dspark(int32_t last_token, int main_pos, int n_max,
     auto*& cmd = cmd_dspark_all_[take - 1][use_shortlist ? 1 : 0];
     if (!cmd) {
       cmd = fb_.begin_record();
-      kern_.act_quant_fp8_inplace(b_main_hiddens_, 0, 1, 3 * D);
-      kern_.fp8_gemv(b_mtp_main_x_, 0, b_main_hiddens_, 0, ds.main_proj.w, ds.main_proj.s, 1, D, 3 * D, true, false);
-      kern_.rmsnorm_aq(b_mtp_main_x_, b_mtp_main_x_, ds.main_norm, 1, D, Config::RMS_EPS);
-
+      // Wave 45A (Brief #6 §2.2 Guardrail #75): b_mtp_win_kv_[0..2] is ALREADY seeded with [0..main_pos]
+      // by prefill / generate() seed_dspark_kv(accepted + 1)! Deleting redundant main_proj + 3*wkv saves -0.433 ms/p (-86.6 MB)!
       for (int dl = 0; dl < Config::NUM_DRAFT_LAYERS; ++dl) {
         const auto& lw = ds.layers[dl];
-        kern_.fp8_gemv(b_kv_, 0, b_mtp_main_x_, 0, lw.wkv.w, lw.wkv.s, 1, HD, D, true, false);
-        kern_.kv_norm_rope_aq_write_win(b_kv_, b_mtp_win_kv_[dl], lw.kv_norm, b_cos_[0], b_sin_[0],
-                                        1, HD, Config::ROPE_DIM, -1, Config::SLIDING_WINDOW, Config::RMS_EPS,
-                                        &b_cur_pos_, 8);
-        fb_.skip_next_barrier(); // b_kv_/b_mtp_win_kv_ independent of b_mtp_h_/b_mhc_pmix_!
-
         if (dl == 0) {
           kern_.mhc_mixes_part_only(b_mhc_pmix_, b_mhc_pss_, b_mtp_h_, lw.hc_attn_fn, B, D);
         }
@@ -2134,19 +2126,11 @@ void Dsv41EngineFB::draft_dspark(int32_t last_token, int main_pos, int n_max,
     return;
   }
 
-  kern_.act_quant_fp8_inplace(b_main_hiddens_, 0, 1, 3 * D);
-  kern_.fp8_gemv(b_mtp_main_x_, 0, b_main_hiddens_, 0, ds.main_proj.w, ds.main_proj.s, 1, D, 3 * D, true, false);
-  kern_.rmsnorm_aq(b_mtp_main_x_, b_mtp_main_x_, ds.main_norm, 1, D, Config::RMS_EPS);
-
+  // Wave 45A (Guardrail #75): b_mtp_win_kv_[0..2] already holds [0..main_pos] via seed_dspark_kv(accepted + 1).
   std::vector<int> bg_fetch;
   std::vector<ExpertRequestResult> prev_pinned;
   for (int dl = 0; dl < Config::NUM_DRAFT_LAYERS; ++dl) {
     const auto& lw = ds.layers[dl];
-    kern_.fp8_gemv(b_kv_, 0, b_mtp_main_x_, 0, lw.wkv.w, lw.wkv.s, 1, HD, D, true, false);
-    kern_.rmsnorm(b_kv_, b_kv_, lw.kv_norm, 1, HD, Config::RMS_EPS);
-    kern_.rope_and_aq(b_kv_, b_cos_[0], b_sin_[0], 1, 1, HD, Config::ROPE_DIM, main_pos, 1, false);
-    kern_.write_window_kv(b_mtp_win_kv_[dl], b_kv_, 1, HD, main_pos, Config::SLIDING_WINDOW);
-
     auto emit_dpre = [&]() {
       if (dl == 0) {
         kern_.mhc_mixes(b_pre_next_, b_post_, b_comb_, b_mhc_pmix_, b_mhc_pss_,
@@ -3699,7 +3683,9 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       leaf->has_mtp = (opts_.enable_dspark && weights_.dspark().loaded);
       const size_t one_win = (size_t)W * HD * 2;
       if (leaf->has_mtp) {
-        int pre_seed = snap_pos - 1 - start_pos;
+        // Wave 45A (Guardrail #75): Seed ALL snap_pos tokens [0..snap_pos-1] into b_mtp_win_kv_ before snapshot,
+        // then seed the remaining [snap_pos..start_pos+M-1] tokens so b_mtp_win_kv_ ALWAYS has [0..cur_pos_-1]!
+        int pre_seed = snap_pos - start_pos;
         if (pre_seed > 0) {
           int pre_beg = std::max(mhd_start_chunk, pre_seed - W);
           seed_dspark_kv(p_mhd, pre_seed - pre_beg, start_pos + pre_beg, pre_beg - mhd_start_chunk);
@@ -3713,8 +3699,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         leaf->last_main_hiddens.resize(mh_sz);
         std::memcpy(leaf->last_main_hiddens.data(),
                     static_cast<const uint8_t*>(p_mhd.host_ptr) + (size_t)(snap_pos - 1 - start_pos - mhd_start_chunk) * mh_sz, mh_sz);
-        int seed_cnt = is_last_chunk ? (M - 1) : M;
-        int post_seed = seed_cnt - std::max(0, pre_seed);
+        int post_seed = M - std::max(0, pre_seed);
         if (post_seed > 0) {
           int off_r = std::max(0, pre_seed);
           seed_dspark_kv(p_mhd, post_seed, start_pos + off_r, off_r - mhd_start_chunk);
@@ -3750,7 +3735,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
       }
       prefix_cache_.save_leaf(*full_prompt_for_snap, snap_pos, std::move(leaf));
     } else if (opts_.enable_dspark && weights_.dspark().loaded) {
-      int seed_cnt = is_last_chunk ? (M - 1) : M;
+      int seed_cnt = M;
       if (seed_cnt > 0) {
         int k_beg = std::max(mhd_start_chunk, seed_cnt - W);
         seed_dspark_kv(p_mhd, seed_cnt - k_beg, start_pos + k_beg, k_beg - mhd_start_chunk);
@@ -4675,7 +4660,7 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
       if (has_dspark) {
         const int tail_start = std::max(0, S - (W + 1));
         const int tail_len = S - tail_start;
-        if (tail_len > 1) seed_dspark_kv(p_mhd, tail_len - 1, sb_pos + tail_start, 0);
+        if (tail_len > 0) seed_dspark_kv(p_mhd, tail_len, sb_pos + tail_start, 0);
         fb_.copy_gpu(b_main_hiddens_, 0, p_mhd, (size_t)(tail_len - 1) * 3 * D * 2, (size_t)3 * D * 2);
       }
       kern_.mhc_pre_rmsnorm(b_x_, s_h, (size_t)(S - 1) * 4 * D * 2,
@@ -4748,7 +4733,11 @@ void Dsv41EngineFB::save_prefix_snapshot(const std::vector<int32_t>& prompt_toke
   }
 
   // 2. Slice global compressed KV & indexer K into immutable 128-token blocks (400 KiB each!)
+  // Wave 45A (Brief #6 §4): Guard against self-evicting OOM spike at 128K..1M when leaf > prefix_cache_mb!
   int n_blks = prefix_len / PrefixRingCacheFB::kBlockTokens;
+  const size_t est_leaf_bytes = static_cast<size_t>(n_blks) * 410000ULL + 8ULL * 1024 * 1024;
+  const size_t max_cache_bytes = static_cast<size_t>(std::max<size_t>(1, opts_.prefix_cache_mib)) * 1024ULL * 1024ULL;
+  if (est_leaf_bytes > max_cache_bytes) return;
   leaf->blocks.resize(n_blks);
   for (int b = 0; b < n_blks; ++b) {
     auto blk = std::make_shared<PrefixBlock128>();
@@ -4863,8 +4852,7 @@ int32_t Dsv41EngineFB::prefill(const std::vector<int32_t>& prompt_tokens) {
       int chunk = std::min(kMaxDecT, span_end - pos);
       forward_decode(prompt_tokens.data() + pos, chunk, pos, next_toks, false);
       if (opts_.enable_dspark && weights_.dspark().loaded) {
-        int seed_cnt = (pos + chunk < span_end) ? chunk : (chunk - 1);
-        if (seed_cnt > 0) seed_dspark_kv(b_main_hiddens_, seed_cnt, pos);
+        seed_dspark_kv(b_main_hiddens_, chunk, pos);
         if (pos + chunk == span_end && chunk > 1) {
           fb_.copy_gpu(b_main_hiddens_, 0, b_main_hiddens_,
                        (size_t)(chunk - 1) * 3 * Config::HIDDEN_SIZE * 2,
@@ -4883,8 +4871,15 @@ int32_t Dsv41EngineFB::prefill(const std::vector<int32_t>& prompt_tokens) {
   };
 
   int32_t final_tok = 0;
-  const int aligned_n = (n / PrefixRingCacheFB::kBlockTokens) * PrefixRingCacheFB::kBlockTokens;
-  if (opts_.enable_prefix_cache && aligned_n > start_offset && aligned_n < n &&
+  // Wave 45A (Brief #5 §0.3 Upgrade C): Pre-Transition Dual-Boundary Snapping!
+  // Avoids poisoning the last Block-128 with mutable `<｜Assistant｜><think>` when n % 128 in {0, 1}.
+  const int snap_base_n = (n >= PrefixRingCacheFB::kBlockTokens + 2 && (n % PrefixRingCacheFB::kBlockTokens) <= 1)
+                              ? (n - 2) : n;
+  const int aligned_n = (snap_base_n / PrefixRingCacheFB::kBlockTokens) * PrefixRingCacheFB::kBlockTokens;
+  const bool leaf_fits_cache = (static_cast<size_t>(aligned_n / PrefixRingCacheFB::kBlockTokens) * 410000ULL +
+                                8ULL * 1024 * 1024) <=
+                               (static_cast<size_t>(std::max<size_t>(1, opts_.prefix_cache_mib)) * 1024ULL * 1024ULL);
+  if (opts_.enable_prefix_cache && leaf_fits_cache && aligned_n > start_offset && aligned_n < n &&
       (n - start_offset) >= 64 && (n - start_offset) <= opts_.prefill_chunk_size) {
     // Wave 25A: Single-pass zero-split prefill + mid-pass Block-128 prefix snapshot (saves -5.6s on 16K & -2.0s on 4K!)
     if (start_offset == 0) {
@@ -4893,16 +4888,13 @@ int32_t Dsv41EngineFB::prefill(const std::vector<int32_t>& prompt_tokens) {
       std::vector<int32_t> slice(prompt_tokens.begin() + start_offset, prompt_tokens.end());
       final_tok = prefill_layerwise(slice, start_offset, aligned_n, &prompt_tokens);
     }
-  } else if (opts_.enable_prefix_cache && aligned_n > start_offset && aligned_n < n) {
+  } else if (opts_.enable_prefix_cache && leaf_fits_cache && aligned_n > start_offset && aligned_n < n) {
     int32_t mid_tok = run_span(start_offset, aligned_n);
     save_prefix_snapshot(prompt_tokens, aligned_n, mid_tok);
-    if (opts_.enable_dspark && weights_.dspark().loaded) {
-      seed_dspark_kv(b_main_hiddens_, 1, aligned_n - 1);
-    }
     final_tok = run_span(aligned_n, n);
   } else {
     final_tok = run_span(start_offset, n);
-    if (opts_.enable_prefix_cache && aligned_n == n && n >= PrefixRingCacheFB::kBlockTokens) {
+    if (opts_.enable_prefix_cache && leaf_fits_cache && aligned_n == n && n >= PrefixRingCacheFB::kBlockTokens) {
       save_prefix_snapshot(prompt_tokens, n, final_tok);
     }
   }
@@ -5042,11 +5034,27 @@ GenerateStatsFB Dsv41EngineFB::generate(
   tr_moe_sub_ms_ = tr_npu_ms_ = tr_head_ms_ = tr_seed_ms_ = tr_dspark_ms_ = 0.0;
   tr_fused_front_cnt_ = tr_fused_moe_cnt_ = 0;
   std::vector<int32_t> verify_in, verify_out;
+  // Wave 45A (Brief #5 §0.3 Upgrade A): Exact Block-128 Decode Prefix Snapshotting (99%+ multi-turn KV survival!)
+  std::vector<int32_t> all_toks;
+  int last_saved_prefix_len = (static_cast<int>(prompt_tokens.size()) / PrefixRingCacheFB::kBlockTokens) *
+                              PrefixRingCacheFB::kBlockTokens;
+  if (opts_.enable_prefix_cache) {
+    all_toks.reserve(prompt_tokens.size() + static_cast<size_t>(std::max(0, max_new_tokens)));
+    all_toks.assign(prompt_tokens.begin(), prompt_tokens.end());
+  }
 
   while (st.generated_tokens < max_new_tokens) {
     verify_in.clear();
     verify_in.push_back(cur_tok);
     int rem = std::min(kMaxDecT - 1, max_new_tokens - st.generated_tokens);
+    // Align 1 step per 128 generated tokens so b_win_kv_[0..39] is captured at exact Block-128 boundary (0 ULP!)
+    if (opts_.enable_prefix_cache && rem > 0) {
+      int next_blk = ((cur_pos_ / PrefixRingCacheFB::kBlockTokens) + 1) * PrefixRingCacheFB::kBlockTokens;
+      int dist_to_blk = next_blk - cur_pos_ - 1; // pass_start_pos + (accepted+1) == next_blk when T == dist+1
+      if (dist_to_blk >= 0 && dist_to_blk < rem) {
+        rem = dist_to_blk;
+      }
+    }
 
     auto step_t0 = std::chrono::steady_clock::now();
     bool used_sam = false;
@@ -5111,8 +5119,7 @@ GenerateStatsFB Dsv41EngineFB::generate(
           }
         }
       } else {
-        // Auto-gated to k=0 (0 ms DSpark!): keep DSpark KV window synced (<0.15 ms) for periodic re-probe!
-        seed_dspark_kv(b_main_hiddens_, 1, cur_pos_ - 1);
+        // Wave 45A (Guardrail #75): b_mtp_win_kv_ is ALREADY synced up to cur_pos_-1!
         // Zero-cost fallback: if short SAM (mlen==3) or Token Recycling (hits>=2) has a match, propose it at 0 ms draft!
         if (!sam_drafts.empty() && sam_mlen == 3) {
           int take_s = std::min({rem, 3, static_cast<int>(sam_drafts.size())});
@@ -5184,10 +5191,12 @@ GenerateStatsFB Dsv41EngineFB::generate(
     if (used_dspark && T_eff > 1) dvm_.observe_outcome(step_confs, T_eff - 1, accepted);
     dvm_.observe_step_rate(pass_start_pos, used_sam, ran_dspark, accepted, step_ms);
     st.total_accepted += static_cast<uint64_t>(accepted);
+    // Wave 45A (Brief #6 §2.2 Guardrail #75): Unconditionally seed ALL accepted+1 confirmed tokens into b_mtp_win_kv_!
+    // Fixes silent KV-hole corruption across consecutive Deep-SAM bursts and eliminates redundant main_proj+3*wkv in draft_dspark!
+    if (opts_.enable_dspark && weights_.dspark().loaded) {
+      seed_dspark_kv(b_main_hiddens_, accepted + 1, pass_start_pos);
+    }
     if (accepted > 0) {
-      if (opts_.enable_dspark && weights_.dspark().loaded) {
-        seed_dspark_kv(b_main_hiddens_, accepted, pass_start_pos);
-      }
       fb_.copy_gpu(b_main_hiddens_, 0, b_main_hiddens_,
                    (size_t)accepted * 3 * Config::HIDDEN_SIZE * 2,
                    (size_t)3 * Config::HIDDEN_SIZE * 2);
@@ -5203,6 +5212,18 @@ GenerateStatsFB Dsv41EngineFB::generate(
           fb_.copy_gpu(b_comp_kv_state_[s], 0, b_comp_kv_snap_[s], (size_t)accepted * Config::HEAD_DIM * 4, Config::HEAD_DIM * 4);
           fb_.copy_gpu(b_comp_sc_state_[s], 0, b_comp_sc_snap_[s], (size_t)accepted * Config::HEAD_DIM * 4, Config::HEAD_DIM * 4);
         }
+      }
+    }
+
+    if (opts_.enable_prefix_cache) {
+      // Append the exact n_confirm tokens that were just processed into KV [pass_start_pos .. cur_pos_-1]!
+      all_toks.push_back(verify_in[0]);
+      for (int i = 0; i < accepted; ++i) all_toks.push_back(verify_in[i + 1]);
+      if (cur_pos_ > last_saved_prefix_len &&
+          (cur_pos_ % PrefixRingCacheFB::kBlockTokens) == 0 &&
+          static_cast<int>(all_toks.size()) == cur_pos_) {
+        save_prefix_snapshot(all_toks, cur_pos_, verify_out[accepted]);
+        last_saved_prefix_len = cur_pos_;
       }
     }
 

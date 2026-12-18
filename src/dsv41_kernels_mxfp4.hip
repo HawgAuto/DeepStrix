@@ -3279,15 +3279,15 @@ void k_mxfp4_grouped_w1w3_swiglu_aq_128(
   const int32_t*  ridx_p = row_idxs + td.row_idx_off;
   const int ar_base = tid >> 3;
   const int ac      = tid & 7;
-  uint32_t a_off[4];
+  uint64_t a_off[4];
   uint32_t a_mask = 0u;
 #pragma unroll
   for (int rp = 0; rp < 4; ++rp) {
     uint32_t r = rp * 32u + static_cast<uint32_t>(ar_base);
     bool ok = (r < m_valid);
     if (ok) a_mask |= (1u << rp);
-    uint32_t src_r = ok ? (direct_x ? r : static_cast<uint32_t>(ridx_p[r])) : 0u;
-    a_off[rp] = src_r * static_cast<uint32_t>(K) + static_cast<uint32_t>(ac * 8);
+    uint64_t src_r = ok ? (direct_x ? static_cast<uint64_t>(r) : static_cast<uint64_t>(ridx_p[r])) : 0ULL;
+    a_off[rp] = src_r * static_cast<uint64_t>(K) + static_cast<uint64_t>(ac * 8);
   }
 
   // Wave 40D: 2 threads/row coalesced 32B loads + ZERO-LDS v_permlane16/x16 pre-unpack transpose!
@@ -3462,15 +3462,15 @@ void k_mxfp4_grouped_w1w3_swiglu_aq_tail(
   const int32_t*  ridx_p = row_idxs + td.row_idx_off;
   const int ar_base = tid >> 3;
   const int ac      = tid & 7;
-  uint32_t a_off[2];
+  uint64_t a_off[2];
   uint32_t a_mask = 0u;
 #pragma unroll
   for (int rp = 0; rp < 2; ++rp) {
     uint32_t r = rp * 32u + static_cast<uint32_t>(ar_base);
     bool ok = (r < m_valid);
     if (ok) a_mask |= (1u << rp);
-    uint32_t src_r = ok ? (direct_x ? r : static_cast<uint32_t>(ridx_p[r])) : 0u;
-    a_off[rp] = src_r * static_cast<uint32_t>(K) + static_cast<uint32_t>(ac * 8);
+    uint64_t src_r = ok ? (direct_x ? static_cast<uint64_t>(r) : static_cast<uint64_t>(ridx_p[r])) : 0ULL;
+    a_off[rp] = src_r * static_cast<uint64_t>(K) + static_cast<uint64_t>(ac * 8);
   }
 
   const int is_w3   = (tid >= 128) ? 1 : 0;

@@ -25,7 +25,9 @@ Official DeepSeek-V4.1 & deepseek-recipe Compliance:
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import copy
+import hashlib
 import importlib.util
 import json
 import os
@@ -221,17 +223,93 @@ def _longest_suffix_prefix_len(buf: str, markers: list[str]) -> int:
     return best
 
 
-class StreamingOutputParser:
-    """Incremental parser for DeepSeek-V4.1 `<think>...</think>` + `<｜DSML｜ calls>` + stop strings."""
+class ToolLoopReasoningRehydrationCache:
+    """Server-side LRU cache restoring stripped `reasoning_content` on multi-step tool loops (Brief #5 §0.3)."""
 
-    def __init__(self, starts_in_thinking: bool, stop_strings: list[str]):
+    def __init__(self, max_entries: int = 2048):
+        self._max = max_entries
+        self._lock = threading.Lock()
+        self._cache: OrderedDict[str, tuple[str, str]] = OrderedDict()
+
+    @staticmethod
+    def _digest(content: str | None, tool_calls: list[dict[str, Any]]) -> str:
+        norm_tcs = []
+        for tc in tool_calls:
+            fn = tc.get("function") or {}
+            args_v = fn.get("arguments", "")
+            if not isinstance(args_v, str):
+                args_v = json.dumps(args_v, sort_keys=True, ensure_ascii=False)
+            norm_tcs.append((str(fn.get("name", "")), args_v))
+        payload = json.dumps([content or "", norm_tcs], ensure_ascii=False)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+    def record(self, tool_calls: list[dict[str, Any]], content: str | None, reasoning: str | None) -> None:
+        if not tool_calls or not reasoning:
+            return
+        dg = self._digest(content, tool_calls)
+        with self._lock:
+            for tc in tool_calls:
+                tid = tc.get("id")
+                if not tid:
+                    continue
+                self._cache[str(tid)] = (reasoning, dg)
+                self._cache.move_to_end(str(tid))
+            while len(self._cache) > self._max:
+                self._cache.popitem(last=False)
+
+    def rehydrate_messages(self, messages: list[dict[str, Any]], tools: Any) -> list[dict[str, Any]]:
+        if not tools or not messages:
+            return messages
+        out: list[dict[str, Any]] | None = None
+        with self._lock:
+            for idx, m in enumerate(messages):
+                if m.get("role") != "assistant":
+                    continue
+                if m.get("reasoning_content"):
+                    continue
+                tcs = m.get("tool_calls")
+                if not isinstance(tcs, list) or not tcs:
+                    continue
+                dg = self._digest(m.get("content"), tcs)
+                restored: str | None = None
+                for tc in tcs:
+                    tid = str(tc.get("id") or "")
+                    hit = self._cache.get(tid)
+                    if hit is not None and hit[1] == dg:
+                        self._cache.move_to_end(tid)
+                        restored = hit[0]
+                        break
+                if restored is not None:
+                    if out is None:
+                        out = [dict(x) for x in messages]
+                    out[idx]["reasoning_content"] = restored
+        return out if out is not None else messages
+
+
+class StreamingOutputParser:
+    """Incremental parser for DeepSeek-V4.1 `<think>...</think>` + `<｜DSML｜ calls>` + stop strings.
+
+    Enforces DeepInfer token-ID-only special delimiter checks when `think_close_id` / `dsml_token_ids`
+    are provided (blocking literal-text `</think>` or `<｜DSML｜ calls>` injection!).
+    """
+
+    def __init__(
+        self,
+        starts_in_thinking: bool,
+        stop_strings: list[str],
+        think_close_id: int | None = None,
+        dsml_token_ids: set[int] | None = None,
+    ):
         self.state = "THINKING" if starts_in_thinking else "CONTENT"
         self.buf = ""
         self.dsml_buf = ""
         self.stop_strings = [s for s in stop_strings if s]
+        self.think_close_id = think_close_id
+        self.dsml_token_ids = dsml_token_ids or set()
         self.stopped_by_user = False
         self.tool_calls: list[dict[str, Any]] = []
         self.reasoning_chunks: list[str] = []
+        self.content_chunks: list[str] = []
 
     def _find_earliest_stop(self, text: str) -> tuple[int, str | None]:
         best_i = -1
@@ -243,10 +321,43 @@ class StreamingOutputParser:
                 best_s = s
         return best_i, best_s
 
-    def feed(self, piece: str) -> list[dict[str, Any]]:
+    def feed(self, piece: str, tid: int | None = None) -> list[dict[str, Any]]:
         if not piece or self.stopped_by_user:
             return []
         deltas: list[dict[str, Any]] = []
+
+        # DeepInfer Token-ID-Only Security (Brief #6 §3.2): strictly match real special token IDs!
+        if self.state == "THINKING" and self.think_close_id is not None and tid is not None:
+            if tid == self.think_close_id:
+                if self.buf:
+                    self.reasoning_chunks.append(self.buf)
+                    deltas.append({"reasoning_content": self.buf})
+                    self.buf = ""
+                self.state = "CONTENT"
+                return deltas
+            self.reasoning_chunks.append(piece)
+            deltas.append({"reasoning_content": piece})
+            return deltas
+
+        if self.state == "CONTENT" and self.dsml_token_ids and tid is not None and tid in self.dsml_token_ids:
+            if self.buf:
+                st_i, _ = self._find_earliest_stop(self.buf)
+                if st_i != -1:
+                    pre = self.buf[:st_i]
+                    if pre:
+                        self.content_chunks.append(pre)
+                        deltas.append({"content": pre})
+                    self.buf = ""
+                    self.stopped_by_user = True
+                    return deltas
+                self.content_chunks.append(self.buf)
+                deltas.append({"content": self.buf})
+                self.buf = ""
+            # Real special DSML token -> enter DSML buffer (trim leading DSML_CALLS_OPEN if full token)
+            self.state = "DSML"
+            self.dsml_buf = "" if piece == DSML_CALLS_OPEN else piece
+            return deltas
+
         self.buf += piece
 
         while self.buf:
@@ -274,16 +385,18 @@ class StreamingOutputParser:
                 if eos_i != -1:
                     self.buf = self.buf[:eos_i]
                     if self.buf:
+                        self.content_chunks.append(self.buf)
                         deltas.append({"content": self.buf})
                         self.buf = ""
                     break
 
                 st_i, _ = self._find_earliest_stop(self.buf)
-                ds_i = self.buf.find(DSML_CALLS_OPEN)
+                ds_i = -1 if (self.dsml_token_ids and tid is not None) else self.buf.find(DSML_CALLS_OPEN)
 
                 if st_i != -1 and (ds_i == -1 or st_i < ds_i):
                     pre = self.buf[:st_i]
                     if pre:
+                        self.content_chunks.append(pre)
                         deltas.append({"content": pre})
                     self.buf = ""
                     self.stopped_by_user = True
@@ -292,17 +405,20 @@ class StreamingOutputParser:
                 if ds_i != -1:
                     pre = self.buf[:ds_i]
                     if pre:
+                        self.content_chunks.append(pre)
                         deltas.append({"content": pre})
                     self.buf = self.buf[ds_i + len(DSML_CALLS_OPEN) :]
                     self.state = "DSML"
                     self.dsml_buf = ""
                     continue
 
-                markers = [DSML_CALLS_OPEN, EOS_TOKEN_STR] + self.stop_strings
+                markers = ([EOS_TOKEN_STR] if (self.dsml_token_ids and tid is not None) else [DSML_CALLS_OPEN, EOS_TOKEN_STR]) + self.stop_strings
                 hold = _longest_suffix_prefix_len(self.buf, markers)
                 emit_n = len(self.buf) - hold
                 if emit_n > 0:
-                    deltas.append({"content": self.buf[:emit_n]})
+                    c_chunk = self.buf[:emit_n]
+                    self.content_chunks.append(c_chunk)
+                    deltas.append({"content": c_chunk})
                     self.buf = self.buf[emit_n:]
                 break
 
@@ -311,6 +427,8 @@ class StreamingOutputParser:
                 self.buf = ""
                 if DSML_CALLS_CLOSE in self.dsml_buf:
                     body, tail = self.dsml_buf.split(DSML_CALLS_CLOSE, 1)
+                    if DSML_CALLS_OPEN in body:
+                        body = body.split(DSML_CALLS_OPEN, 1)[1]
                     parsed = parse_dsml_calls(body)
                     base_idx = len(self.tool_calls)
                     for k, tc in enumerate(parsed):
@@ -340,10 +458,12 @@ class StreamingOutputParser:
             if st_i != -1:
                 clean = clean[:st_i]
             if clean:
+                self.content_chunks.append(clean)
                 deltas.append({"content": clean})
             self.buf = ""
         elif self.state == "DSML" and self.dsml_buf:
-            parsed = parse_dsml_calls(self.dsml_buf)
+            body = self.dsml_buf.split(DSML_CALLS_OPEN, 1)[1] if DSML_CALLS_OPEN in self.dsml_buf else self.dsml_buf
+            parsed = parse_dsml_calls(body)
             if parsed:
                 base_idx = len(self.tool_calls)
                 for k, tc in enumerate(parsed):
@@ -562,6 +682,13 @@ class DeepStrixWorker:
         self.eos_id = self.tok.token_to_id(EOS_TOKEN_STR)
         if self.eos_id is None:
             self.eos_id = 1
+        # DeepInfer Token-ID-only special delimiter lookup + Tool-Loop Reasoning Rehydration Cache!
+        self.think_close_id = self.tok.token_to_id(THINK_CLOSE)
+        self.dsml_open_ids: set[int] = set()
+        for tid_k, atok in self.tok.get_added_tokens_decoder().items():
+            if DSML in atok.content and not atok.content.startswith("</"):
+                self.dsml_open_ids.add(int(tid_k))
+        self.rehydration_cache = ToolLoopReasoningRehydrationCache(max_entries=2048)
         self.lock = threading.Lock()
         sys.stderr.write(f"[DeepStrixServer] Launching persistent worker: {' '.join(cmd)}\n")
         sys.stderr.flush()
@@ -802,6 +929,10 @@ def make_handler(
             drop_thinking = body.get("drop_thinking", ct_kwargs.get("drop_thinking", True))
             response_format = body.get("response_format")
 
+            rehydrate = bool(body.get("rehydrate_reasoning", True))
+            if rehydrate and tools:
+                messages = worker.rehydration_cache.rehydrate_messages(messages, tools)
+
             try:
                 prompt_ids, starts_in_thinking, t_mode, budget = worker.encoder.encode_chat(
                     messages=messages,
@@ -854,7 +985,9 @@ def make_handler(
                         "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}],
                     }
                 )
-                parser = StreamingOutputParser(starts_in_thinking, stop_strings)
+                parser = StreamingOutputParser(
+                    starts_in_thinking, stop_strings, worker.think_close_id, worker.dsml_open_ids
+                )
                 stats: dict[str, Any] = {}
                 hit_eos = False
                 for kind, val in worker.generate_stream(prompt_ids, max_tokens, temp, top_p, top_k, seed):
@@ -863,7 +996,7 @@ def make_handler(
                         if tid == worker.eos_id:
                             hit_eos = True
                             continue
-                        for d in parser.feed(text_delta):
+                        for d in parser.feed(text_delta, tid=tid):
                             send_sse(
                                 {
                                     "id": req_id,
@@ -889,6 +1022,10 @@ def make_handler(
                 finish_reason = (
                     "tool_calls" if parser.tool_calls else ("stop" if (hit_eos or parser.stopped_by_user) else "length")
                 )
+                if parser.tool_calls:
+                    worker.rehydration_cache.record(
+                        parser.tool_calls, "".join(parser.content_chunks).strip(), "".join(parser.reasoning_chunks).strip()
+                    )
                 final_chunk: dict[str, Any] = {
                     "id": req_id,
                     "object": "chat.completion.chunk",
@@ -930,6 +1067,9 @@ def make_handler(
                 msg["reasoning_content"] = parsed["reasoning_content"]
             if parsed["tool_calls"]:
                 msg["tool_calls"] = parsed["tool_calls"]
+                worker.rehydration_cache.record(
+                    parsed["tool_calls"], parsed["content"], parsed["reasoning_content"]
+                )
 
             finish_reason = (
                 "tool_calls" if parsed["tool_calls"] else ("stop" if (hit_eos or stopped_user) else "length")
@@ -960,6 +1100,10 @@ def make_handler(
             elif isinstance(thinking_cfg, bool):
                 enable_thinking = thinking_cfg
             reasoning_effort = body.get("reasoning_effort")
+
+            rehydrate = bool(body.get("rehydrate_reasoning", True))
+            if rehydrate and tools:
+                messages = worker.rehydration_cache.rehydrate_messages(messages, tools)
 
             try:
                 prompt_ids, starts_in_thinking, t_mode, budget = worker.encoder.encode_chat(
@@ -1015,7 +1159,9 @@ def make_handler(
                         },
                     },
                 )
-                parser = StreamingOutputParser(starts_in_thinking, stop_strings)
+                parser = StreamingOutputParser(
+                    starts_in_thinking, stop_strings, worker.think_close_id, worker.dsml_open_ids
+                )
                 stats: dict[str, Any] = {}
                 hit_eos = False
                 block_idx = -1
@@ -1084,7 +1230,7 @@ def make_handler(
                         if tid == worker.eos_id:
                             hit_eos = True
                             continue
-                        for d in parser.feed(text_delta):
+                        for d in parser.feed(text_delta, tid=tid):
                             emit_delta(d)
                     elif kind == "DONE":
                         stats = val
@@ -1095,6 +1241,10 @@ def make_handler(
                 stop_reason = (
                     "tool_use" if parser.tool_calls else ("end_turn" if (hit_eos or parser.stopped_by_user) else "max_tokens")
                 )
+                if parser.tool_calls:
+                    worker.rehydration_cache.record(
+                        parser.tool_calls, "".join(parser.content_chunks).strip(), "".join(parser.reasoning_chunks).strip()
+                    )
                 send_ev(
                     "message_delta",
                     {
@@ -1139,6 +1289,10 @@ def make_handler(
                 except Exception:
                     inp = {"raw": fn["arguments"]}
                 blocks.append({"type": "tool_use", "id": tc["id"], "name": fn["name"], "input": inp})
+            if parsed["tool_calls"]:
+                worker.rehydration_cache.record(
+                    parsed["tool_calls"], parsed["content"], parsed["reasoning_content"]
+                )
 
             stop_reason = "tool_use" if parsed["tool_calls"] else ("end_turn" if (hit_eos or stopped_user) else "max_tokens")
             self._send_json(

@@ -23,7 +23,7 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
   std::memset(dummy_buf_.host_ptr, 0, 16384);
   float* ones_f = reinterpret_cast<float*>(static_cast<uint8_t*>(dummy_buf_.host_ptr) + 16384);
   for (int i = 0; i < 32768; ++i) ones_f[i] = 1.0f;
-  std::memset(static_cast<uint8_t*>(dummy_buf_.host_ptr) + 147456, 1, 114688);
+  std::memset(static_cast<uint8_t*>(dummy_buf_.host_ptr) + 147456, 0xff, 114688);
   // Wave 41 (Report #4 §0.1): 8-way Split-K Flash-Decoding scratch (max T=8, H=64, S=8, D=512 f32 + ml = ~8.03 MiB)
   splitk_buf_ = fb.alloc_gpu_host((8ULL * 64 * 8 * 512 + 8ULL * 64 * 8 * 2) * sizeof(float));
 
@@ -1375,7 +1375,7 @@ void FullBoxKernels::indexer_scores(const FbBuf& scores, const FbBuf& q_idx, con
     fb_->dispatch_gpu(k_idx_scores_wmma_, (comp_len + 63) / 64, (T + 3) / 4, 1, 256, 1, 1, refs, 5, c, sizeof(c));
     return;
   }
-  int32_t c_old[4] = {T, comp_len, start_pos, cr};
+  int32_t c_old[4] = {T, comp_len, start_pos, has_cm ? cr : -cr};
   fb_->dispatch_gpu(k_idx_scores_, (comp_len + 255) / 256, (T + 2) / 3, 1, 256, 1, 1, refs, 5, c_old, sizeof(c_old));
 }
 
