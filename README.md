@@ -2,39 +2,52 @@
 
 Run the official **DeepSeek-V4.1-Flash-1214 (763B)** checkpoint on AMD Strix Halo without re-quantizing its weights. DeepStrix streams experts from NVMe and uses `libiree.so` to drive the RDNA 3.5 GPU and XDNA 2 NPU. The native runtime does not link HIP, HSA or XRT.
 
-**New in this experimental release:** [agent swarms and concurrent serving](#agent-swarms-and-concurrent-serving), [Best-of-N with up to 16 branches](#best-of-n-and-deepconf), image prompts, disk-backed session reuse and shared-expert prefill across the GPU, NPU and Zen 5 CPU.
+## What's new in v0.0.2
+
+- **Faster long prompts.** With XDNA 2 helping the GPU, DeepStrix processed a 64K prompt at **867.7 tok/s**, up from 846.4 tok/s in the same test without shared-expert offload.
+- **Image input.** Send images alongside text through the OpenAI or Anthropic API.
+- **[Agent swarms and concurrent serving](#agent-swarms-and-concurrent-serving).** Agents share one loaded model. The server queues requests and can reuse session state from disk.
+- **[Best-of-N and DeepConf](#best-of-n-and-deepconf).** Generate up to 16 answers in parallel from one prompt and optionally stop weaker branches early.
 
 [Quick start](#quick-start) · [Release notes and test conditions](RELEASE_NOTES_v0.0.2.md) · [Previous release](RELEASE_NOTES_v0.0.1.md)
 
 ## Performance on Strix Halo
 
-Measured during v0.0.2 development on a GMKtec EVO-X2 (Ryzen AI Max+ 395, 128 GB LPDDR5X-8000). Prefill and generation are separate measurements.
+Measured during v0.0.2 development on a GMKtec EVO-X2 (Ryzen AI Max+ 395, 128 GB LPDDR5X-8000). Timings exclude model startup and HTTP queue time.
 
-### Single-stream prefill and decode
+### Single-stream prefill
 
-One request, one answer (`n=1`). Each pair repeats the same prompt in one process. **Cold** is the first turn after model load; **warm** is the second. Neither includes startup or HTTP queue time. Rates are in tokens per second.
+**8K: 480.7 tok/s cold, 767.9 tok/s warm.** Both turns processed all 8,192 tokens. The second turn reused experts in memory, not a cached prompt. Every prefill run in this table reported `prefix_hit=0`.
 
-| Workload | Turn | Reused / input | Prefill | Prefill time | Decode | Decode time |
-|---|---|---:|---:|---:|---:|---:|
-| Code · speculative | Cold | 0 / 83 | 5.6 | 14.8659 s | **11.11** | 4.86 s |
-| Code · speculative | Warm | 0 / 83 | 23.2 | 3.5789 s | **22.59** | 2.39 s |
-| Short prompt · no drafting | Cold | 0 / 132 | 7.3 | 18.0298 s | **9.55** | 3.25 s |
-| Short prompt · no drafting | Warm | 128 / 132 | 670.8¹ | 0.1968 s | **13.69** | 2.26 s |
+| Prompt tokens | Test | Prefill (tok/s) | Time |
+|---:|---|---:|---:|
+| 8,192 | Cold · Wave 52 | **480.7** | 17.04 s |
+| 8,192 | Warm · Wave 52 | **767.9** | 10.67 s |
+| 32,768 | Cold · Wave 52 | **709.3** | 46.19 s |
+| 32,766 | Cold · Wave 56B | **743.0** | 44.10 s |
+| 65,532 | Cold · Wave 52 | **835.0** | 78.49 s |
+| 65,532 | GPU shared experts · Wave 60 | **846.4** | 77.42 s |
+| 65,532 | XDNA 2 shared-expert offload · Wave 60 | **867.7** | 75.52 s |
 
-¹ **670.8 tok/s is the effective rate including cache hits.** The engine restored 128 tokens and processed only 4 more in 0.1968 s (about 20.3 new prompt tok/s including restore). The code prompt processed all 83 tokens on both turns.
+**Cold** means the first turn after model load. **Warm** means a repeat in the same process. Only the 8K rows form a cold/warm pair. The last two rows compare offload settings on the same 64K prompt: the NPU saved **1.90 seconds** in that run, with identical 16-token greedy output.
 
-Prefill produces the first output token. The decode timer covers the next 54 tokens for code and 31 for the short prompt. These are different workloads, not a controlled comparison of drafting on versus off.
+### Single-stream decode
 
-### Long-prompt prefill and aggregate branch throughput
+| Prompt | Cold (tok/s) | Warm (tok/s) | Tokens timed per turn |
+|---|---:|---:|---:|
+| Code, 83 tokens · DSpark | 11.11 | **22.59** | 54 |
+| Short prompt, 132 tokens · no drafting | 9.55 | **13.69** | 31 |
 
-| Workload | Mode | Throughput | Timing |
-|---|---|---:|---:|
-| 65,532-token prefill | GPU shared experts | 846.4 tok/s | 77.42 s |
-| Same prompt | XDNA 2 shared-expert offload | **867.7 tok/s** | **75.52 s** |
-| Warm greedy decode | 8 branches | 63.10 tok/s **aggregate** | 126.8 ms/pass |
-| Warm greedy decode | 16 branches | 78.09 tok/s **aggregate** | 204.9 ms/pass |
+Prefill produces the first output token. Decode measures the tokens that follow. These short prompts test generation speed, not sustained prefill. The warm 132-token turn reused 128 prompt tokens; the code run reused none.
 
-The paired prefill run saved **1.90 seconds** with identical 16-token greedy output and no prefix hit. This was one comparison, not a guaranteed speedup. Parallel decode measured the second turn on a 132-token prompt with 32 output tokens per branch, without pruning. Those rates count tokens across all branches, not the speed of one answer.
+### Best-of-N decode
+
+| Branches | Aggregate decode (tok/s) | Time per pass |
+|---:|---:|---:|
+| 8 | 63.10 | 126.8 ms |
+| 16 | 78.09 | 204.9 ms |
+
+These rates count tokens across all branches of one prompt, not the speed of one answer. Each run used the second turn of a 132-token prompt, greedy decoding and 32 output tokens per branch with pruning off.
 
 > **Scaling with a 2nd NVMe drive:** `dsv41-repack` and `ExpertCache` natively support multi-drive round-robin striping via `--packed-dirs dir0,dir1,...` (~2× cold-miss SSD bandwidth, automatically raising `pred_max_inflight` from `2` to `4`!).
 
