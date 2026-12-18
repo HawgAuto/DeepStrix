@@ -131,6 +131,8 @@ struct Config {
 
   // Bit-exact NVFP4 packed global compressed KV slot: 256 B (512 x E2M1) + 32 B (32 x E4M3) = 288 B (3.56x smaller!)
   static constexpr size_t COMP_KV_SLOT_BYTES = (HEAD_DIM / 2) + (HEAD_DIM / 16); // 288 B
+  // Wave 51 (W6-L6): Bit-exact 68 B packed FP4 E2M1+E8M0 indexer K slot: 64 B (128 x E2M1) + 4 B (4 x E8M0) = 68 B (3.76x smaller, -470 MiB @ 1M!)
+  static constexpr size_t IDX_K_SLOT_BYTES = (INDEX_HEAD_DIM / 2) + (INDEX_HEAD_DIM / 32); // 68 B
 
   static constexpr int compress_ratio(int layer) {
     if (layer < 2 || layer >= 40) return 0;

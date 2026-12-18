@@ -301,6 +301,8 @@ class FullBoxKernels {
                                      int T, int V_hot, int V_eff, int D);
   void fp4_act_quant_inplace(const FbBuf& x, int rows, int D, int block_size, bool e4m3_scale);
   void pack_nvfp4_kv(const FbBuf& dst_kv, size_t dst_off, const FbBuf& src_bf16, int lat_count, int D);
+  // Wave 51: Direct BF16 -> 68 B packed FP4 E2M1+E8M0 indexer K writer (replaces fp4_act_quant + copy_gpu, -470 MiB @ 1M!)
+  void pack_idx_k_fp4(const FbBuf& dst_idx_k, size_t dst_off, const FbBuf& src_bf16, int count);
   void compressor_pool2(const FbBuf& out, size_t out_off, const FbBuf& kv0, size_t kv0_off,
                         const FbBuf& kv1, size_t kv1_off, const FbBuf& sc0, size_t sc0_off,
                         const FbBuf& sc1, size_t sc1_off, const FbBuf& norm_w, int n_groups, int D, float eps);
@@ -549,6 +551,7 @@ class FullBoxKernels {
   FbKernel k_fp4_aq_;
   FbKernel k_fp4_aq_32_;
   FbKernel k_pack_nvfp4_kv_;
+  FbKernel k_pack_idx_k_fp4_;
   FbKernel k_comp_pool2_;
   FbKernel k_comp_pool2_batch_;
   FbKernel k_hc_mean_strided_;

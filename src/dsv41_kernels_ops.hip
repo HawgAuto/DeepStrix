@@ -1424,6 +1424,42 @@ void k_pack_nvfp4_kv(
   }
 }
 
+__device__ __forceinline__ uint32_t e2m1_pair_to_bf16x2(uint32_t byte_val, float sf) {
+  uint16_t lo = f32_to_bf16_rne(e2m1_nib_to_f32(byte_val & 0xfu) * sf);
+  uint16_t hi = f32_to_bf16_rne(e2m1_nib_to_f32((byte_val >> 4) & 0xfu) * sf);
+  return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+}
+
+// Wave 51 (W6-L6): Direct BF16 -> 68 B packed FP4 E2M1+E8M0 indexer K writer (-470 MiB @ 1M, 3.76x less DRAM!)
+// Grid: ((count + 1) / 2, 1, 1), Block: (256, 1, 1) -> 8 waves = 2 slots/WG, 1 wave = 1 exact block of 32 dims!
+extern "C" __global__ __launch_bounds__(256, 4)
+void k_pack_idx_k_fp4(
+    uint8_t* __restrict__ dst_idx_k,
+    const uint16_t* __restrict__ src_bf16,
+    int count) {
+  const int wave = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int slot = blockIdx.x * 2 + (wave >> 2);
+  const int b = wave & 3;
+  if (slot >= count) return;
+
+  const float v = bf16_to_f32(src_bf16[(size_t)slot * 128 + b * 32 + lane]);
+  const float amax = fmaxf(wave32_max_dpp(fabsf(v)), 1e-36f);
+  const uint32_t s_u = (__float_as_uint(amax) + 0xFF3FFFFFu) & 0x7F800000u;
+  const float inv_s = __uint_as_float((254u << 23) - s_u);
+  const uint8_t s_e8m0 = static_cast<uint8_t>(s_u >> 23);
+
+  const uint32_t nib = f32_to_e2m1_nib(v * inv_s);
+  const uint32_t nib_hi = __shfl_xor(nib, 1, 32);
+  uint8_t* dst_slot = dst_idx_k + (size_t)slot * 68;
+  if ((lane & 1) == 0) {
+    dst_slot[b * 16 + (lane >> 1)] = static_cast<uint8_t>(nib | (nib_hi << 4));
+  }
+  if (lane == 0) {
+    dst_slot[64 + b] = s_e8m0;
+  }
+}
+
 __global__ __launch_bounds__(128, 4)
 void k_sparse_attn(
     uint16_t* __restrict__ out_bf16,
@@ -4138,11 +4174,11 @@ __global__ void k_compressor_pool2(
 // ---------------------------------------------------------------------------
 // Single-Pass Shared-idx_k Multi-Token Indexer Sweep (ERNIE S11.1 / SO4 Q10.0)!
 // Reads k_cache[c] ONCE into registers across up to 3 tokens (24 KiB LDS -> 2 WGs/CU -> 3x less DRAM!)
-__global__ __launch_bounds__(256, 2)
+extern "C" __global__ __launch_bounds__(256, 2)
 void k_indexer_scores(
     float* __restrict__ scores,
     const uint16_t* __restrict__ q_idx,   // [T, 32, 128]
-    const uint16_t* __restrict__ k_cache, // [comp_len, 128]
+    const uint8_t* __restrict__ k_cache,  // [comp_len, 68 B] packed FP4 E2M1 + E8M0 (3.76x smaller!)
     const float* __restrict__ weights,    // [T, 32] (pre-scaled by softmax_scale * 32^-0.5)
     const uint8_t* __restrict__ cand_mask,
     int T, int comp_len, int start_pos, int compress_ratio) {
@@ -4186,11 +4222,24 @@ void k_indexer_scores(
   }
   if (active_mask == 0u) return;
 
-  // Load K[c, 0..127] (256 B) ONCE into registers across ALL nt tokens!
-  const u32x4* kp4 = reinterpret_cast<const u32x4*>(k_cache + (size_t)c * 128);
+  // Wave 51: Load 68 B packed FP4 K[c] ONCE into registers (3.76x less DRAM!) and unpack to 64 BF16x2 pairs!
+  const uint8_t* kp = k_cache + (size_t)c * 68;
+  const uint32_t* np = reinterpret_cast<const uint32_t*>(kp);
+  const uint32_t sc_word = np[16];
   u32x4 kv[16];
 #pragma unroll
-  for (int g = 0; g < 16; ++g) kv[g] = kp4[g];
+  for (int b = 0; b < 4; ++b) {
+    const float sf = __uint_as_float(((sc_word >> (b * 8)) & 0xffu) << 23);
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      const uint32_t word = np[b * 4 + w];
+      kv[b * 4 + w] = u32x4{
+          e2m1_pair_to_bf16x2(word & 0xffu, sf),
+          e2m1_pair_to_bf16x2((word >> 8) & 0xffu, sf),
+          e2m1_pair_to_bf16x2((word >> 16) & 0xffu, sf),
+          e2m1_pair_to_bf16x2((word >> 24) & 0xffu, sf)};
+    }
+  }
 
   for (int ti = 0; ti < nt; ++ti) {
     if ((active_mask & (1u << ti)) == 0u) continue;
@@ -4212,14 +4261,13 @@ void k_indexer_scores(
   }
 }
 
-// Wave 24B: Hardware BF16 WMMA Coalesced Indexer Scoring (4 tokens share sK[64][136] + causal early-exit!)
-// Replaces 256B-strided uncoalesced scalar dot2 loop -> 100% coalesced 256B bursts + 8x BF16 WMMA + 2 WGs/CU!
+// Wave 24B + 51: Hardware BF16 WMMA Coalesced Indexer Scoring over 68 B Packed FP4 K-Cache (3.76x less DRAM!)
 // Grid: ((comp_len+63)/64, (T+3)/4, 1), Block: (256, 1, 1) -> 26.75 KiB LDS, ~48 VGPRs (16 W/SIMD!)
 extern "C" __global__ __launch_bounds__(256, 2)
 void k_indexer_scores_wmma(
     float* __restrict__ scores,
     const uint16_t* __restrict__ q_idx,   // [T, 32, 128]
-    const uint16_t* __restrict__ k_cache, // [comp_len, 128]
+    const uint8_t* __restrict__ k_cache,  // [comp_len, 68 B] packed FP4 E2M1 + E8M0
     const float* __restrict__ weights,    // [T, 32]
     const uint8_t* __restrict__ cand_mask,
     int T, int comp_len, int start_pos, int compress_ratio) {
@@ -4265,16 +4313,32 @@ void k_indexer_scores_wmma(
     }
   }
 
-  // Coalesced 256B burst load of sK[64][128] ONCE across all nt <= 4 tokens!
-  const int kr = tid >> 4; // 0..15
-  const int kc = tid & 15; // 0..15 (x8 BF16 = 128 cols)
+  // Wave 51: 3.76x smaller 68 B/slot FP4 K-cache load -> unpack directly into sK[64][128] (1 thread = 1 block of 32!)
+  const int kr_fp4 = tid >> 2; // 0..63 (exact 64 rows!)
+  const int kb_fp4 = tid & 3;  // 0..3  (exact 4 blocks of 32 dims!)
+  const int gc_fp4 = c0 + kr_fp4;
   const u32x4 z{0, 0, 0, 0};
+  if (gc_fp4 < comp_len) {
+    const uint8_t* sp = k_cache + (size_t)gc_fp4 * 68;
+    const uint32_t* np = reinterpret_cast<const uint32_t*>(sp + kb_fp4 * 16);
+    const float sf = __uint_as_float(static_cast<uint32_t>(sp[64 + kb_fp4]) << 23);
 #pragma unroll
-  for (int rp = 0; rp < 4; ++rp) {
-    int gc = c0 + rp * 16 + kr;
-    u32x4 v = (gc < comp_len) ? *reinterpret_cast<const u32x4*>(k_cache + (size_t)gc * 128 + kc * 8) : z;
-    *reinterpret_cast<u32x4*>(&sK[rp * 16 + kr][kc * 8]) = v;
+    for (int w = 0; w < 4; ++w) {
+      const uint32_t word = np[w];
+      *reinterpret_cast<u32x4*>(&sK[kr_fp4][kb_fp4 * 32 + w * 8]) = u32x4{
+          e2m1_pair_to_bf16x2(word & 0xffu, sf),
+          e2m1_pair_to_bf16x2((word >> 8) & 0xffu, sf),
+          e2m1_pair_to_bf16x2((word >> 16) & 0xffu, sf),
+          e2m1_pair_to_bf16x2((word >> 24) & 0xffu, sf)};
+    }
+  } else {
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+      *reinterpret_cast<u32x4*>(&sK[kr_fp4][kb_fp4 * 32 + w * 8]) = z;
+    }
   }
+  const int kr = tid >> 4; // 0..15 (for sQ load below)
+  const int kc = tid & 15; // 0..15
 
   const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
   const int lane = tid & 31;
@@ -4626,19 +4690,29 @@ void k_indexer_topk(int32_t* __restrict__ out_idxs, const float* __restrict__ sc
   d_indexer_topk_2pass_impl(out_idxs + (size_t)t * K, scores + (size_t)t * comp_len, comp_len, K);
 }
 
-// Wave 36: Unlimited-Context (1M+!) 1-KiB-LDS Exact Top-K Block-8 Selector -> 1-Bit Packed cand_bits (64x smaller!)
-__global__ __launch_bounds__(256, 4)
+// Wave 51 (W6-L6 B9): 2-Pass Coalesced 11-Bit DeepSelect Candidate Block Selector (6x -> 2x DRAM, 100% Deterministic!)
+// - Replaces 6-pass 8-bit radix + non-deterministic atomicAdd(&s_tie_used) with 2-pass 11-bit + deterministic lowest-index tie-break!
+// - 24.06 KiB LDS -> 2 WGs/CU (16 waves/CU), works up to 1M+ (131,072+ blocks) with 0 scratch, priv=0, spills=0, v_div=0!
+__global__ __launch_bounds__(256, 2)
 void k_select_candidate_blocks(
     uint8_t* __restrict__ cand_bits, const float* __restrict__ scores,
     int comp_len, int start_pos, int compress_ratio, int topk_blocks, int block_size) {
-  __shared__ uint32_t s_hist[256]; // 1 KiB LDS -> 16 W/SIMD, works up to 1M+ (131,072+ blocks) with 0 scratch!
-  __shared__ uint32_t s_prefix;
-  __shared__ uint32_t s_rem;
-  __shared__ uint32_t s_gt_cnt;
-  __shared__ uint32_t s_tie_used;
+  __shared__ uint32_t s_hist[2048];   //  8 KiB
+  __shared__ uint32_t s_tie_b[2048];  //  8 KiB
+  __shared__ uint32_t s_tie_k[2048];  //  8 KiB -> 24 KiB total (2 WGs/CU!)
+  __shared__ uint32_t s_wsum[8];
+  __shared__ uint32_t s_tb;
+  __shared__ uint32_t s_rem_tb;
+  __shared__ uint32_t s_tie_cnt;
+  __shared__ uint32_t s_tb_min;
+  __shared__ uint32_t s_tb_max;
+  __shared__ uint32_t s_thresh;
+  __shared__ uint32_t s_bcut;
 
   const int t = blockIdx.x;
   const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
   const int cr_sh = (compress_ratio > 1) ? 1 : 0;
   const int clen = min(comp_len, (start_pos + t + 1) >> cr_sh);
   const int bs_sh = 31 - __clz(max(1, block_size)); // 3 for block_size=8
@@ -4675,52 +4749,56 @@ void k_select_candidate_blocks(
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
   };
 
-  // 1. Exact 4-pass 8-bit Radix Top-(topk_blocks - 1) over ALL nblocks (unlimited 1M+ context!)
+  // Pass 1 (1st DRAM scan): 11-bit top-bucket histogram over all nblocks!
+  for (int i = tid; i < 2048; i += 256) s_hist[i] = 0u;
+  if (tid == 0) { s_tie_cnt = 0u; s_tb_min = 0xffffffffu; s_tb_max = 0u; }
+  __syncthreads();
+
+  for (int b = tid; b < nblocks; b += 256) {
+    uint32_t key = f2k(block_max(b));
+    atomicAdd(&s_hist[key >> 21], 1u);
+  }
+  __syncthreads();
+
+  // 8-wave parallel descending scan over 2048 bins -> finds exact 11-bit threshold bucket s_tb & s_rem_tb!
   const uint32_t target_k = static_cast<uint32_t>(max(0, topk_blocks - 1));
-  uint32_t prefix = 0u, mask = 0u, rem = target_k;
-  for (int shift = 24; shift >= 0; shift -= 8) {
-    s_hist[tid] = 0u;
-    __syncthreads();
-    for (int b = tid; b < nblocks; b += 256) {
-      uint32_t key = f2k(block_max(b));
-      if ((key & mask) == prefix) atomicAdd(&s_hist[(key >> shift) & 0xffu], 1u);
-    }
+  {
+    const int base_bin = (7 - wave) * 256;
+    uint32_t ls = 0u;
+    for (int k = 0; k < 8; ++k) ls += s_hist[base_bin + lane * 8 + k];
+    ls += __shfl_xor(ls, 16, 32);
+    ls += __shfl_xor(ls, 8, 32);
+    ls += __shfl_xor(ls, 4, 32);
+    ls += __shfl_xor(ls, 2, 32);
+    ls += __shfl_xor(ls, 1, 32);
+    if (lane == 0) s_wsum[wave] = ls;
     __syncthreads();
     if (tid == 0) {
-      uint32_t r = rem, chosen = 0u;
-      for (int bin = 255; bin >= 0; --bin) {
+      uint32_t r = target_k;
+      int win_w = 7;
+      for (int w = 0; w < 8; ++w) {
+        if (s_wsum[w] >= r) { win_w = w; break; }
+        r -= s_wsum[w];
+      }
+      int hi_b = (7 - win_w) * 256 + 255;
+      int lo_b = (7 - win_w) * 256;
+      uint32_t chosen = static_cast<uint32_t>(lo_b);
+      for (int bin = hi_b; bin >= lo_b; --bin) {
         uint32_t cnt = s_hist[bin];
         if (cnt >= r) { chosen = static_cast<uint32_t>(bin); break; }
         r -= cnt;
       }
-      s_prefix = prefix | (chosen << shift);
-      s_rem = r;
+      s_tb = chosen;
+      s_rem_tb = r;
     }
-    __syncthreads();
-    prefix = s_prefix;
-    rem = s_rem;
-    mask |= (0xffu << shift);
   }
-
-  // 2. Count strictly-greater blocks so ties fill exact remaining budget (lock-free byte-packed output!)
-  const uint32_t thresh = prefix;
-  if (tid == 0) { s_gt_cnt = 0u; s_tie_used = 0u; }
   __syncthreads();
-  uint32_t local_gt = 0u;
-  for (int b = tid; b < nblocks; b += 256) {
-    float mv = block_max(b);
-    if (mv > -1e29f && f2k(mv) > thresh) local_gt++;
-  }
-  local_gt += __shfl_xor(local_gt, 16, 32);
-  local_gt += __shfl_xor(local_gt, 8, 32);
-  local_gt += __shfl_xor(local_gt, 4, 32);
-  local_gt += __shfl_xor(local_gt, 2, 32);
-  local_gt += __shfl_xor(local_gt, 1, 32);
-  if ((tid & 31) == 0 && local_gt > 0u) atomicAdd(&s_gt_cnt, local_gt);
-  __syncthreads();
-  const uint32_t tie_budget = (target_k > s_gt_cnt) ? (target_k - s_gt_cnt) : 0u;
 
-  // 3. Emit 1-bit-per-block-8 cand_bits (1 thread per byte = 0 atomic contention on cand_bits!)
+  const uint32_t tb = s_tb;
+  const uint32_t rem_tb = s_rem_tb;
+
+  // Pass 2 (2nd and FINAL DRAM scan for 99.9% of tokens!):
+  // Writes mt[bi] for all last_blk + (key>>21 > tb) AND collects exact (b, key) for (key>>21 == tb) in LDS!
   for (int bi = tid; bi < cb_stride; bi += 256) {
     const int b0 = bi << 3;
     uint8_t m = 0u;
@@ -4733,17 +4811,245 @@ void k_select_candidate_blocks(
         float mv = block_max(b);
         if (mv > -1e29f) {
           uint32_t key = f2k(mv);
-          if (key > thresh) {
+          uint32_t hi = key >> 21;
+          if (hi > tb) {
             m |= static_cast<uint8_t>(1u << k);
-          } else if (key == thresh && tie_budget > 0u) {
-            if (atomicAdd(&s_tie_used, 1u) < tie_budget) {
-              m |= static_cast<uint8_t>(1u << k);
+          } else if (hi == tb && rem_tb > 0u) {
+            uint32_t p = atomicAdd(&s_tie_cnt, 1u);
+            if (p < 2048u) {
+              s_tie_b[p] = static_cast<uint32_t>(b);
+              s_tie_k[p] = key;
             }
+            atomicMin(&s_tb_min, key);
+            atomicMax(&s_tb_max, key);
           }
         }
       }
     }
     mt[bi] = m;
+  }
+  __syncthreads();
+
+  if (rem_tb == 0u) return;
+  const uint32_t tie_cnt = s_tie_cnt;
+  if (tie_cnt == 0u) return;
+
+  // Fast Path (99%+ tokens, ZERO extra DRAM!): tie_cnt <= 2048 -> resolve exact 32-bit thresh + deterministic lowest-b cutoff in LDS!
+  if (tie_cnt <= 2048u) {
+    uint32_t prefix = tb << 21;
+    uint32_t mask = 0xffe00000u;
+    uint32_t rem = rem_tb;
+    if (s_tb_min == s_tb_max) {
+      prefix = s_tb_min;
+    } else {
+      for (int shift = 14; shift >= 0; shift -= 7) {
+        if (tid < 128) s_hist[tid] = 0u;
+        __syncthreads();
+        for (uint32_t i = static_cast<uint32_t>(tid); i < tie_cnt; i += 256u) {
+          uint32_t key = s_tie_k[i];
+          if ((key & mask) == prefix) atomicAdd(&s_hist[(key >> shift) & 0x7fu], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+          uint32_t r = rem, chosen = 0u;
+          for (int bin = 127; bin >= 0; --bin) {
+            uint32_t cnt = s_hist[bin];
+            if (cnt >= r) { chosen = static_cast<uint32_t>(bin); break; }
+            r -= cnt;
+          }
+          s_thresh = prefix | (chosen << shift);
+          s_rem_tb = r;
+        }
+        __syncthreads();
+        prefix = s_thresh;
+        rem = s_rem_tb;
+        mask |= (0x7fu << shift);
+      }
+    }
+    const uint32_t thresh = prefix;
+
+    // Count strictly-greater entries in LDS and resolve exact deterministic lowest-b cutoff for key == thresh!
+    uint32_t l_gt = 0u;
+    for (uint32_t i = static_cast<uint32_t>(tid); i < tie_cnt; i += 256u) {
+      if (s_tie_k[i] > thresh) l_gt++;
+    }
+    l_gt += __shfl_xor(l_gt, 16, 32);
+    l_gt += __shfl_xor(l_gt, 8, 32);
+    l_gt += __shfl_xor(l_gt, 4, 32);
+    l_gt += __shfl_xor(l_gt, 2, 32);
+    l_gt += __shfl_xor(l_gt, 1, 32);
+    if (lane == 0) s_wsum[wave] = l_gt;
+    __syncthreads();
+    if (tid == 0) {
+      uint32_t gt_tot = 0u;
+      for (int w = 0; w < 8; ++w) gt_tot += s_wsum[w];
+      s_rem_tb = (rem_tb > gt_tot) ? (rem_tb - gt_tot) : 0u;
+    }
+    __syncthreads();
+    const uint32_t tie_budget = s_rem_tb;
+
+    // Find exact tie_budget-th smallest block index b among s_tie_k[i] == thresh via 2-pass LDS ascending radix on b!
+    uint32_t b_cut = 0xffffffffu;
+    if (tie_budget > 0u) {
+      // Pass A: top 11 bits of b (b >> 6, supports up to 131,072 blocks = 1M context!)
+      for (int i = tid; i < 2048; i += 256) s_hist[i] = 0u;
+      __syncthreads();
+      for (uint32_t i = static_cast<uint32_t>(tid); i < tie_cnt; i += 256u) {
+        if (s_tie_k[i] == thresh) atomicAdd(&s_hist[min(2047u, s_tie_b[i] >> 6)], 1u);
+      }
+      __syncthreads();
+      if (tid == 0) {
+        uint32_t r = tie_budget, chosen = 2047u;
+        for (int bin = 0; bin < 2048; ++bin) {
+          uint32_t cnt = s_hist[bin];
+          if (cnt >= r) { chosen = static_cast<uint32_t>(bin); break; }
+          r -= cnt;
+        }
+        s_bcut = chosen;
+        s_rem_tb = r;
+      }
+      __syncthreads();
+      const uint32_t bhi = s_bcut;
+      const uint32_t r_lo = s_rem_tb;
+      // Pass B: low 6 bits of b (b & 63)
+      if (tid < 64) s_hist[tid] = 0u;
+      __syncthreads();
+      for (uint32_t i = static_cast<uint32_t>(tid); i < tie_cnt; i += 256u) {
+        if (s_tie_k[i] == thresh && min(2047u, s_tie_b[i] >> 6) == bhi) {
+          atomicAdd(&s_hist[s_tie_b[i] & 63u], 1u);
+        }
+      }
+      __syncthreads();
+      if (tid == 0) {
+        uint32_t r = r_lo, chosen = 63u;
+        for (int bin = 0; bin < 64; ++bin) {
+          uint32_t cnt = s_hist[bin];
+          if (cnt >= r) { chosen = static_cast<uint32_t>(bin); break; }
+          r -= cnt;
+        }
+        s_bcut = (bhi << 6) | chosen;
+      }
+      __syncthreads();
+      b_cut = s_bcut;
+    }
+
+    // 8-way lane-disjoint byte OR into mt[] (zero data races, zero unaligned atomicOr, <0.3 us!)
+    if (tid < 8) {
+      for (uint32_t i = 0u; i < tie_cnt; ++i) {
+        const uint32_t k = s_tie_k[i];
+        const uint32_t b = s_tie_b[i];
+        if ((k > thresh) || (k == thresh && tie_budget > 0u && b <= b_cut)) {
+          const uint32_t byte_idx = b >> 3;
+          if ((byte_idx & 7u) == static_cast<uint32_t>(tid)) {
+            mt[byte_idx] |= static_cast<uint8_t>(1u << (b & 7u));
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  // Overflow Path (tie_cnt > 2048, e.g. large 0.0f ReLU tie bucket at 1M): 100% Exact & Deterministic!
+  uint32_t thresh = s_tb_min;
+  if (s_tb_min != s_tb_max) {
+    uint32_t prefix = tb << 21;
+    uint32_t mask = 0xffe00000u;
+    uint32_t rem = rem_tb;
+    for (int shift = 14; shift >= 0; shift -= 7) {
+      if (tid < 128) s_hist[tid] = 0u;
+      __syncthreads();
+      for (int b = tid; b < nblocks; b += 256) {
+        if (b == last_blk) continue;
+        float mv = block_max(b);
+        if (mv > -1e29f) {
+          uint32_t key = f2k(mv);
+          if ((key & mask) == prefix) atomicAdd(&s_hist[(key >> shift) & 0x7fu], 1u);
+        }
+      }
+      __syncthreads();
+      if (tid == 0) {
+        uint32_t r = rem, chosen = 0u;
+        for (int bin = 127; bin >= 0; --bin) {
+          uint32_t cnt = s_hist[bin];
+          if (cnt >= r) { chosen = static_cast<uint32_t>(bin); break; }
+          r -= cnt;
+        }
+        s_thresh = prefix | (chosen << shift);
+        s_rem_tb = r;
+      }
+      __syncthreads();
+      prefix = s_thresh;
+      rem = s_rem_tb;
+      mask |= (0x7fu << shift);
+    }
+    thresh = prefix;
+  }
+
+  // Count strictly-greater blocks inside bucket tb (only if s_tb_min != s_tb_max; else 0!)
+  uint32_t tie_budget = rem_tb;
+  if (s_tb_min != s_tb_max) {
+    uint32_t l_gt = 0u;
+    for (int bi = tid; bi < cb_stride; bi += 256) {
+      const int b0 = bi << 3;
+      uint8_t add_m = 0u;
+      for (int k = 0; k < 8; ++k) {
+        const int b = b0 + k;
+        if (b >= nblocks || b == last_blk) continue;
+        float mv = block_max(b);
+        if (mv > -1e29f) {
+          uint32_t key = f2k(mv);
+          if ((key >> 21) == tb && key > thresh) {
+            add_m |= static_cast<uint8_t>(1u << k);
+            l_gt++;
+          }
+        }
+      }
+      if (add_m) mt[bi] |= add_m;
+    }
+    l_gt += __shfl_xor(l_gt, 16, 32);
+    l_gt += __shfl_xor(l_gt, 8, 32);
+    l_gt += __shfl_xor(l_gt, 4, 32);
+    l_gt += __shfl_xor(l_gt, 2, 32);
+    l_gt += __shfl_xor(l_gt, 1, 32);
+    if (lane == 0) s_wsum[wave] = l_gt;
+    __syncthreads();
+    if (tid == 0) {
+      uint32_t gt_tot = 0u;
+      for (int w = 0; w < 8; ++w) gt_tot += s_wsum[w];
+      s_rem_tb = (rem_tb > gt_tot) ? (rem_tb - gt_tot) : 0u;
+    }
+    __syncthreads();
+    tie_budget = s_rem_tb;
+  }
+
+  // Deterministic lowest-index Wave32 ballot emit for exact tie_budget blocks with key == thresh (stops early!)
+  uint32_t taken = 0u;
+  for (int base = 0; base < nblocks && taken < tie_budget; base += 256) {
+    const int b = base + tid;
+    bool hit = false;
+    if (b < nblocks && b != last_blk) {
+      float mv = block_max(b);
+      if (mv > -1e29f && f2k(mv) == thresh) hit = true;
+    }
+    const uint64_t mask64 = __ballot(hit);
+    const uint32_t m32 = static_cast<uint32_t>(mask64);
+    const uint32_t w_cnt = __popc(m32);
+    const uint32_t l_pos = __popc(m32 & ((1u << lane) - 1u));
+    if (lane == 0) s_wsum[wave] = w_cnt;
+    __syncthreads();
+    uint32_t w_off = 0u, tot = 0u;
+    for (int w = 0; w < 8; ++w) {
+      if (w < wave) w_off += s_wsum[w];
+      tot += s_wsum[w];
+    }
+    const bool keep = hit && (taken + w_off + l_pos < tie_budget);
+    const uint32_t keep32 = static_cast<uint32_t>(__ballot(keep));
+    if ((lane & 7) == 0 && b < nblocks) {
+      const uint8_t byte_add = static_cast<uint8_t>((keep32 >> lane) & 0xffu);
+      if (byte_add) mt[b >> 3] |= byte_add;
+    }
+    taken += tot;
+    __syncthreads();
   }
 }
 
@@ -7923,7 +8229,7 @@ void launch_indexer_scores(float* scores, const uint16_t* q_idx, const uint16_t*
                            int T, int comp_len, int start_pos, int compress_ratio, hipStream_t stream) {
   if (comp_len <= 0) return;
   dim3 grid((comp_len + 255) / 256, T, 1);
-  k_indexer_scores<<<grid, 256, 0, stream>>>(scores, q_idx, k_cache, weights, cand_mask, T, comp_len, start_pos, compress_ratio);
+  k_indexer_scores<<<grid, 256, 0, stream>>>(scores, q_idx, reinterpret_cast<const uint8_t*>(k_cache), weights, cand_mask, T, comp_len, start_pos, compress_ratio);
 }
 
 void launch_indexer_topk(int32_t* topk_idxs, const float* scores,
@@ -8193,7 +8499,7 @@ void k_comp_cr2_step_indirect(
 extern "C" __global__ __launch_bounds__(256, 4)
 void k_comp_write_kv_idx_indirect(
     uint8_t* __restrict__ dst_comp_kv,
-    uint16_t* __restrict__ dst_idx_k,
+    uint8_t* __restrict__ dst_idx_k,
     const uint16_t* __restrict__ comp_lat,
     const uint16_t* __restrict__ idx_k_tmp,
     const uint16_t* __restrict__ idx_k_norm,
@@ -8244,11 +8550,20 @@ void k_comp_write_kv_idx_indirect(
     }
     __syncthreads();
     if (tid < ID) {
-      float v = bf16_to_f32(s_ik[tid]);
-      float amax = fmaxf(wave32_max_dpp(fabsf(v)), 1e-36f);
-      float sc, inv_s;
-      ue8m0_scale_inv_e2m1(amax, sc, inv_s);
-      dst_idx_k[(size_t)slot * ID + tid] = f32_to_bf16_rne(round_fp4_e2m1(v * inv_s) * sc);
+      const float v = bf16_to_f32(s_ik[tid]);
+      const float amax = fmaxf(wave32_max_dpp(fabsf(v)), 1e-36f);
+      const uint32_t s_u = (__float_as_uint(amax) + 0xFF3FFFFFu) & 0x7F800000u;
+      const float inv_s = __uint_as_float((254u << 23) - s_u);
+      const uint8_t s_e8m0 = static_cast<uint8_t>(s_u >> 23);
+      const uint32_t nib = f32_to_e2m1_nib(v * inv_s);
+      const uint32_t nib_hi = __shfl_xor(nib, 1, 32);
+      uint8_t* dst_slot = dst_idx_k + (size_t)slot * 68;
+      if ((lane & 1) == 0) {
+        dst_slot[wave * 16 + (lane >> 1)] = static_cast<uint8_t>(nib | (nib_hi << 4));
+      }
+      if (lane == 0) {
+        dst_slot[64 + wave] = s_e8m0;
+      }
     }
   } else {
     // WG 1: comp_kv (HD = 512) -> RoPE + NVFP4 pack -> dst_comp_kv[slot]

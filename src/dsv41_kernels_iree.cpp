@@ -265,10 +265,11 @@ void FullBoxKernels::init(IreeFullBox& fb, const std::string& build_dir) {
   k_fp4_aq_          = fb.get_kernel(ex_ops, "_ZN5dsv4112_GLOBAL__N_123k_fp4_act_quant_inplaceEPtiib");
   k_fp4_aq_32_       = fb.get_kernel(ex_ops, "k_fp4_act_quant_32_e8m0");
   k_pack_nvfp4_kv_   = fb.get_kernel(ex_ops, "k_pack_nvfp4_kv");
+  k_pack_idx_k_fp4_  = fb.get_kernel(ex_ops, "k_pack_idx_k_fp4");
   k_comp_pool2_        = fb.get_kernel(ex_ops, "_ZN5dsv4112_GLOBAL__N_118k_compressor_pool2EPtPKfS3_S3_S3_PKtif");
   k_comp_pool2_batch_  = fb.get_kernel(ex_ops, "k_compressor_pool2_batch");
   k_hc_mean_strided_   = fb.get_kernel(ex_ops, "k_hc_mean_strided");
-  k_idx_scores_      = fb.get_kernel(ex_ops, "_ZN5dsv4112_GLOBAL__N_116k_indexer_scoresEPfPKtS3_PKfPKhiiii");
+  k_idx_scores_      = fb.get_kernel(ex_ops, "k_indexer_scores");
   k_idx_scores_wmma_ = fb.get_kernel(ex_ops, "k_indexer_scores_wmma");
   k_idx_topk_        = fb.get_kernel(ex_ops, "_ZN5dsv4112_GLOBAL__N_114k_indexer_topkEPiPKfii");
   k_idx_topk_causal_ = fb.get_kernel(ex_ops, "k_indexer_topk_causal");
@@ -1890,6 +1891,13 @@ void FullBoxKernels::pack_nvfp4_kv(const FbBuf& dst_kv, size_t dst_off, const Fb
   iree_hal_buffer_ref_t refs[2] = { dst_kv.ref(dst_off), src_bf16.ref() };
   int32_t c[2] = {lat_count, D};
   fb_->dispatch_gpu(k_pack_nvfp4_kv_, lat_count, 1, 1, 32, 1, 1, refs, 2, c, sizeof(c));
+}
+
+void FullBoxKernels::pack_idx_k_fp4(const FbBuf& dst_idx_k, size_t dst_off, const FbBuf& src_bf16, int count) {
+  if (count <= 0) return;
+  iree_hal_buffer_ref_t refs[2] = { dst_idx_k.ref(dst_off), src_bf16.ref() };
+  int32_t c = count;
+  fb_->dispatch_gpu(k_pack_idx_k_fp4_, (count + 1) / 2, 1, 1, 256, 1, 1, refs, 2, &c, sizeof(c));
 }
 
 void FullBoxKernels::compressor_pool2(const FbBuf& out, size_t out_off, const FbBuf& kv0, size_t kv0_off,

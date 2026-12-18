@@ -498,7 +498,7 @@ void Dsv41EngineFB::alloc_runtime_buffers() {
   for (int s = 0; s < 4; ++s) {
     int cap = (s < 3) ? (max_comp / 2 + 4) : max_comp;
     b_comp_kv_[s] = alloc_g((size_t)cap * Config::COMP_KV_SLOT_BYTES); // 288 B/slot NVFP4 (3.56x smaller!)
-    b_idx_k_[s]   = alloc_g((size_t)cap * Config::INDEX_HEAD_DIM * 2);
+    b_idx_k_[s]   = alloc_g((size_t)cap * Config::IDX_K_SLOT_BYTES);   // 68 B/slot FP4 E2M1+E8M0 (3.76x smaller, -470 MiB @ 1M!)
   }
   for (int s = 0; s < 3; ++s) {
     b_comp_kv_state_[s] = alloc_g(2 * Config::HEAD_DIM * 4);
@@ -1437,9 +1437,8 @@ void Dsv41EngineFB::run_layer_front(int l, int T, int start_pos) {
       kern_.rmsnorm(b_idx_k_tmp_, b_idx_k_tmp_, lw.idx_k_norm, lat_count, Config::INDEX_HEAD_DIM, Config::RMS_EPS);
       kern_.rope_inplace(b_idx_k_tmp_, b_cos_[1], b_sin_[1], lat_count, 1, Config::INDEX_HEAD_DIM,
                          Config::ROPE_DIM, lat_start_slot * cr, cr, false);
-      kern_.fp4_act_quant_inplace(b_idx_k_tmp_, lat_count, Config::INDEX_HEAD_DIM, 32, false);
-      fb_.copy_gpu(b_idx_k_[kv_src], (size_t)lat_start_slot * Config::INDEX_HEAD_DIM * 2,
-                   b_idx_k_tmp_, 0, (size_t)lat_count * Config::INDEX_HEAD_DIM * 2);
+      kern_.pack_idx_k_fp4(b_idx_k_[kv_src], (size_t)lat_start_slot * Config::IDX_K_SLOT_BYTES,
+                           b_idx_k_tmp_, lat_count);
     }
 
     // Wave 14A: Exact short-context indexer bypass (comp_len <= 512 -> ALL causal compressed slots selected!)
@@ -3515,9 +3514,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
           kern_.rmsnorm(p_ikt, p_ikt, lw.idx_k_norm, M, Config::INDEX_HEAD_DIM, Config::RMS_EPS);
           kern_.rope_inplace(p_ikt, b_cos_[1], b_sin_[1], M, 1, Config::INDEX_HEAD_DIM,
                              Config::ROPE_DIM, start_pos, 1, false);
-          kern_.fp4_act_quant_inplace(p_ikt, M, Config::INDEX_HEAD_DIM, 32, false);
-          fb_.copy_gpu(b_idx_k_[kv_src20], (size_t)start_pos * Config::INDEX_HEAD_DIM * 2,
-                       p_ikt, 0, (size_t)M * Config::INDEX_HEAD_DIM * 2);
+          kern_.pack_idx_k_fp4(b_idx_k_[kv_src20], (size_t)start_pos * Config::IDX_K_SLOT_BYTES, p_ikt, M);
         }
         kern_.rope_inplace(p_clat, b_cos_[1], b_sin_[1], M, 1, HD, Config::ROPE_DIM, start_pos, 1, false);
         kern_.pack_nvfp4_kv(b_comp_kv_[kv_src20], (size_t)start_pos * Config::COMP_KV_SLOT_BYTES,
@@ -3699,9 +3696,8 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
             kern_.rmsnorm(p_ikt, p_ikt, lw.idx_k_norm, lat_count, Config::INDEX_HEAD_DIM, Config::RMS_EPS);
             kern_.rope_inplace(p_ikt, b_cos_[1], b_sin_[1], lat_count, 1, Config::INDEX_HEAD_DIM,
                                Config::ROPE_DIM, lat_start_slot * cr, cr, false);
-            kern_.fp4_act_quant_inplace(p_ikt, lat_count, Config::INDEX_HEAD_DIM, 32, false);
-            fb_.copy_gpu(b_idx_k_[kv_src], (size_t)lat_start_slot * Config::INDEX_HEAD_DIM * 2,
-                         p_ikt, 0, (size_t)lat_count * Config::INDEX_HEAD_DIM * 2);
+            kern_.pack_idx_k_fp4(b_idx_k_[kv_src], (size_t)lat_start_slot * Config::IDX_K_SLOT_BYTES,
+                                 p_ikt, lat_count);
           }
           kern_.rope_inplace(p_clat, b_cos_[1], b_sin_[1], lat_count, 1, HD,
                              Config::ROPE_DIM, lat_start_slot * cr, cr, false);
@@ -4606,7 +4602,7 @@ int32_t Dsv41EngineFB::prefill_layerwise(const std::vector<int32_t>& prompt_toke
         for (int s = 0; s < 4; ++s) {
           int slots = (s < 3) ? (PrefixRingCacheFB::kBlockTokens / 2) : PrefixRingCacheFB::kBlockTokens;
           size_t kv_bytes = (size_t)slots * Config::COMP_KV_SLOT_BYTES;
-          size_t ik_bytes = (size_t)slots * Config::INDEX_HEAD_DIM * 2;
+          size_t ik_bytes = (size_t)slots * Config::IDX_K_SLOT_BYTES;
           blk->comp_kv[s].resize(kv_bytes);
           blk->idx_k[s].resize(ik_bytes);
           std::memcpy(blk->comp_kv[s].data(),
@@ -4969,9 +4965,7 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
             kern_.rmsnorm(p_ikt, p_ikt, lw.idx_k_norm, M, Config::INDEX_HEAD_DIM, Config::RMS_EPS);
             kern_.rope_inplace(p_ikt, b_cos_[1], b_sin_[1], M, 1, Config::INDEX_HEAD_DIM,
                                Config::ROPE_DIM, c_pos, 1, false);
-            kern_.fp4_act_quant_inplace(p_ikt, M, Config::INDEX_HEAD_DIM, 32, false);
-            fb_.copy_gpu(b_idx_k_[kv_src], (size_t)c_pos * Config::INDEX_HEAD_DIM * 2,
-                         p_ikt, 0, (size_t)M * Config::INDEX_HEAD_DIM * 2);
+            kern_.pack_idx_k_fp4(b_idx_k_[kv_src], (size_t)c_pos * Config::IDX_K_SLOT_BYTES, p_ikt, M);
           }
           kern_.rope_inplace(p_clat, b_cos_[1], b_sin_[1], M, 1, HD, Config::ROPE_DIM, c_pos, 1, false);
           kern_.pack_nvfp4_kv(b_comp_kv_[kv_src], (size_t)c_pos * Config::COMP_KV_SLOT_BYTES,
@@ -5069,9 +5063,8 @@ int32_t Dsv41EngineFB::prefill_layer_first(const std::vector<int32_t>& prompt_to
               kern_.rmsnorm(p_ikt, p_ikt, lw.idx_k_norm, lat_count, Config::INDEX_HEAD_DIM, Config::RMS_EPS);
               kern_.rope_inplace(p_ikt, b_cos_[1], b_sin_[1], lat_count, 1, Config::INDEX_HEAD_DIM,
                                  Config::ROPE_DIM, lat_start_slot * cr, cr, false);
-              kern_.fp4_act_quant_inplace(p_ikt, lat_count, Config::INDEX_HEAD_DIM, 32, false);
-              fb_.copy_gpu(b_idx_k_[kv_src], (size_t)lat_start_slot * Config::INDEX_HEAD_DIM * 2,
-                           p_ikt, 0, (size_t)lat_count * Config::INDEX_HEAD_DIM * 2);
+              kern_.pack_idx_k_fp4(b_idx_k_[kv_src], (size_t)lat_start_slot * Config::IDX_K_SLOT_BYTES,
+                                   p_ikt, lat_count);
             }
             kern_.rope_inplace(p_clat, b_cos_[1], b_sin_[1], lat_count, 1, HD,
                                Config::ROPE_DIM, lat_start_slot * cr, cr, false);
@@ -5627,7 +5620,7 @@ void Dsv41EngineFB::save_prefix_snapshot(const std::vector<int32_t>& prompt_toke
   if (prefix_len <= 0 || (prefix_len % PrefixRingCacheFB::kBlockTokens) != 0) return;
   // Wave 45A + 50 (B7a): Pre-check RAM budget BEFORE sync_gpu() or any 1.36 GiB allocation!
   const int n_blks = prefix_len / PrefixRingCacheFB::kBlockTokens;
-  const size_t est_leaf_bytes = static_cast<size_t>(n_blks) * 410000ULL + 8ULL * 1024 * 1024;
+  const size_t est_leaf_bytes = static_cast<size_t>(n_blks) * 175000ULL + 8ULL * 1024 * 1024;
   const size_t max_cache_bytes = static_cast<size_t>(std::max<size_t>(1, opts_.prefix_cache_mib)) * 1024ULL * 1024ULL;
   if (est_leaf_bytes > max_cache_bytes) return;
   fb_.sync_gpu();
@@ -5667,7 +5660,7 @@ void Dsv41EngineFB::save_prefix_snapshot(const std::vector<int32_t>& prompt_toke
     for (int s = 0; s < 4; ++s) {
       int slots = (s < 3) ? (PrefixRingCacheFB::kBlockTokens / 2) : PrefixRingCacheFB::kBlockTokens;
       size_t kv_bytes = (size_t)slots * Config::COMP_KV_SLOT_BYTES;
-      size_t ik_bytes = (size_t)slots * Config::INDEX_HEAD_DIM * 2;
+      size_t ik_bytes = (size_t)slots * Config::IDX_K_SLOT_BYTES;
       blk->comp_kv[s].resize(kv_bytes);
       blk->idx_k[s].resize(ik_bytes);
       std::memcpy(blk->comp_kv[s].data(),
@@ -5836,7 +5829,7 @@ int32_t Dsv41EngineFB::prefill(const std::vector<int32_t>& prompt_tokens,
   const int snap_base_n = (n >= PrefixRingCacheFB::kBlockTokens + 2 && (n % PrefixRingCacheFB::kBlockTokens) <= 1)
                               ? (n - 2) : n;
   const int aligned_n = (snap_base_n / PrefixRingCacheFB::kBlockTokens) * PrefixRingCacheFB::kBlockTokens;
-  const bool leaf_fits_cache = (static_cast<size_t>(aligned_n / PrefixRingCacheFB::kBlockTokens) * 410000ULL +
+  const bool leaf_fits_cache = (static_cast<size_t>(aligned_n / PrefixRingCacheFB::kBlockTokens) * 175000ULL +
                                 8ULL * 1024 * 1024) <=
                                (static_cast<size_t>(std::max<size_t>(1, opts_.prefix_cache_mib)) * 1024ULL * 1024ULL);
   if (opts_.enable_prefix_cache && leaf_fits_cache && aligned_n > start_offset && aligned_n < n &&
